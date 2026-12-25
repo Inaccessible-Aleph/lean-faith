@@ -15,7 +15,7 @@ from typing import Any
 
 from lean_faith.ir import DeclIR, Finding, SCIDimension, Severity
 
-_COMPLETE_LATTICE_HINTS = ("ENNReal", "EReal", "WithTop", "WithBot")
+_COMPLETE_LATTICE_HINTS = ("ENNReal", "ℝ≥0∞", "EReal", "WithTop", "WithBot")
 
 
 @dataclass(frozen=True)

@@ -153,6 +153,9 @@ class EquivalenceResult(BaseModel):
     forward_proved: bool = False
     backward_proved: bool = False
     separated_proved: bool = False
+    sa_pass: bool | None = None
+    sa_pass_soft: float | None = None
+    shadow_results: list[bool] = Field(default_factory=list)
     elapsed_ms: int = 0
     note: str = ""
 
@@ -206,9 +209,12 @@ class LLMVerdict(BaseModel):
     dealiased: bool = True
     samples: int = 1
     blind_translation: str = ""
-    verdict: Literal["ALIGNED", "SUSPICIOUS", "MISFORMALIZED", "UNSPECIFIED", "SKIPPED"] = "SKIPPED"
+    verdict: Literal[
+        "ALIGNED", "SUSPICIOUS", "MISFORMALIZED", "UNDECIDABLE", "UNSPECIFIED", "SKIPPED"
+    ] = "SKIPPED"
     sci_category: str = ""
     summary: str = ""
+    missing_context: list[str] = Field(default_factory=list)
     suggested_lean_signature: str | None = None
     fix_equivalence: EquivalenceResult | None = None
     fix_recheck: FixRecheckResult | None = None
@@ -223,6 +229,7 @@ class DeclAuditResult(BaseModel):
     lifecycle_stage: Literal["pre-proof", "post-proof"]
     fingerprint: str
     pretty_type: str
+    joint_roots: list[str] = Field(default_factory=list)
     spec_source: str | None = None
     spec_text: str | None = None
     blueprint_node_id: str | None = None
@@ -243,7 +250,7 @@ class DeclAuditResult(BaseModel):
 
 class AuditReport(BaseModel):
     tool: str = "lean-faith"
-    version: str = "1.0.0"
+    version: str = "1.1.0"
     lean_version: str = ""
     target: str
     results: list[DeclAuditResult] = Field(default_factory=list)

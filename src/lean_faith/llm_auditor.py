@@ -88,29 +88,31 @@ Mandatory 6-Point Mathematical Audit:
    - Also check for **vacuously contradictory hypotheses** (e.g., `Summable f` over an uncountable space like `ℝ^d` or `EuclideanSpace ℝ (Fin d)` combined with continuity/Schwartz and `f ≠ 0`, since Mathlib's `Summable` forces countable support, hence `f = 0`, contradicting `f ≠ 0` — classic vacuous truth `I-VacuousTruth`!).
 6. HARMLESS LEAN / BENCHMARK IDIOM FILTER (DO NOT falsely flag these — vs. REAL extra typeclass restrictions!):
    - **Harmless carrier/structural typeclasses**: Standard Mathlib carrier typeclasses required to state the theorem (`[TopologicalSpace X]`, `[PseudoMetricSpace α]`, `[NontriviallyNormedField 𝕜]`, `[AddCommGroup G]`, `[DecidableEq G]`, `[Fintype G]` when informal says "finite group", `variable`, `open`, `namespace`), Lean 4 unused `variable` scoping (a section `variable (A : Finset G)` is NOT added as a parameter to a theorem unless the theorem mentions `A`!), automatic properties from stronger typeclasses (e.g. `[CommRing S]` already implies commutativity without an extra `Commute` hypothesis), and idiomatic Mathlib generalization (omitting an unused hypothesis like `[Finite G']` on a codomain when the theorem holds without it — strictly stronger/more general is NOT a misformalization unless the informal spec specifically restricts the domain to avoid falsity!).
-   - **WARNING — UNMENTIONED EXTRA RESTRICTIVE TYPECLASS HYPOTHESES (`C-ExtraHypothesis`)**: Do NOT ignore substantive mathematical restriction typeclasses whose property is **completely absent** from the informal spec! For example, adding `[CompactSpace ...]`, `[Finite ...]`, `[CompleteSpace ...]`, `[ConnectedSpace ...]`, or `[SeparableSpace ...]` when the informal theorem never mentions compactness/finiteness/completeness (e.g., adding `[CompactSpace (ℕ → β)]` to a topological/metric-space theorem excludes Baire space `ℕ → ℕ`!) strictly WEAKENS the theorem and MUST be flagged as `MISFORMALIZED` (`C-ExtraHypothesis`). Conversely, do NOT falsely flag standard research-blueprint domain conventions for a property already named in the informal spec (such as `[Module (ZMod 2) G]` encoding "abelian 2-group" / elementary abelian 2-group in characteristic-2 additive-combinatorics papers).
+   - **WARNING — UNMENTIONED EXTRA RESTRICTIVE TYPECLASS HYPOTHESES (`C-ExtraHypothesis`)**: Do NOT ignore substantive mathematical restriction typeclasses whose property is **completely absent** from the informal spec! For example, adding `[CompactSpace ...]`, `[CompleteSpace ...]`, `[ConnectedSpace ...]`, or `[SeparableSpace ...]` when the informal theorem never mentions compactness/completeness (e.g., adding `[CompactSpace (ℕ → β)]` to a metric-space theorem excludes Baire space `ℕ → ℕ`!) strictly WEAKENS the theorem and MUST be flagged as `MISFORMALIZED` (`C-ExtraHypothesis`). Conversely, do NOT falsely flag standard research-blueprint domain conventions already implied by the informal setting: e.g., `[Module (ZMod 2) G]` for an abelian 2-group, `[FiniteRange Y]` / `[Fintype β]` / `[MeasurableSingletonClass β]` for discrete/finite-valued random variables in additive-combinatorics/PFR sections, or exact bijective index reparametrizations (such as filtering `x^k ∣ N` for `k`-th power divisors when counting/mapping `y = x^k`).
    - **Unbundled structures & generalized typeclasses**: Lean 4 / Mathlib projects routinely define lightweight unbundled data structures (e.g. a periodic map `ℝ → X` without bundling `Continuous`, or generalizing vector spaces `E, F` to `TopologicalSpace X, X'` when a purely topological definition like `closure {x | ¬ (γ x).is_const}` does not use linearity or continuity). Do NOT flag `S-BrokenLocalDef` merely because a supporting `structure` leaves regularity (`Continuous`, `Smooth`, `Measurable`) unbundled when the target definition/statement itself does not depend on that regularity!
-   - External/imported definitions: do NOT flag `C-IncompleteFormalization` merely because a helper definition is imported from another file or because the target theorem addresses one specific property from a multi-property paper section.
    - Mathematically equivalent Lean encodings: `Finset.range 64 → Finset.Icc 1 2017` + `Injective` for distinct ordered 64-tuples; piecewise `if i ≤ 1 then x i else i * x i` = `x_0 + x_1 + 2 x_2 + ...`; `∃ n : ℤ, a = ↑n` ↔ `a ≠ ⊤` on `WithTop ℤ`; expected-type coercion `(4 * m^2 / n : ℝ)` = real division `(4 * (m:ℝ)^2) / (n:ℝ)` (NOT `Nat.div`!) and `(a - b : ℤ)` = integer subtraction (NOT `Nat.sub`!); exact `Nat.div` when divisibility holds (e.g. `n * (n + 1) / 2`); proof placeholders (`:= by sorry` / `:= <proof>`); alpha-renaming.
    - Competition "Find X" problems (Putnam/IMO/miniF2F) where Lean asserts `X = <answer>` — do NOT flag merely because the answer is plugged in unless the constraints or formula are wrong!
+7. FAITHALIGN CONTEXT-GAP ABSTENTION (`UNDECIDABLE`):
+   - If the target theorem's alignment CANNOT be verified from the provided Lean snippet because its core mathematical content is hidden inside an **unexpanded opaque/imported predicate, record, or `type_of%` certificate** (e.g. `HasFullSpectrum`, `type_of% ExternalCert`, unexpanded `Facts` record) OR because essential informal section definitions are absent, DO NOT guess `MISFORMALIZED` or blindly rubber-stamp `ALIGNED` — return `"verdict": "UNDECIDABLE"` and list the exact missing symbol/convention names in `"missing_context"`!
 
 CONSISTENCY, CALIBRATION & WITNESS RULE:
-- If ANY mathematical clause in `clause_checks` is `MISMATCH`, verdict MUST be `MISFORMALIZED` or `SUSPICIOUS`.
+- If ANY mathematical clause in `clause_checks` is `MISMATCH`, verdict MUST be `MISFORMALIZED` or `SUSPICIOUS` (unless the clause itself is unverifiable due to missing context, in which case return `UNDECIDABLE`).
 - Every `MISFORMALIZED` / `SUSPICIOUS` verdict MUST provide a SPECIFIC, VERIFIABLE `diverging_witness.object_description`.
 - Set `confidence` honestly in `[0.0, 1.0]` (use `< 0.85` whenever subtle Mathlib definitions, research-level notation, or multi-part theorems leave any doubt).
 
 Return STRICT JSON matching:
 {
   "clause_checks": [
-    {"clause": "short clause", "status": "MATCH" | "MISMATCH", "note": "brief comparison"}
+    {"clause": "short clause", "status": "MATCH" | "MISMATCH" | "UNVERIFIABLE", "note": "brief comparison"}
   ],
-  "verdict": "ALIGNED" | "SUSPICIOUS" | "MISFORMALIZED",
+  "verdict": "ALIGNED" | "SUSPICIOUS" | "MISFORMALIZED" | "UNDECIDABLE",
   "confidence": 0.95,
-  "sci_category": "e.g. S-OperatorConfusion | S-SignError | S-BrokenLocalDef | C-IncompleteFormalization | S-QuantifierWeakening | S-ConclusionError | C-MissingHypothesis | I-NatSubTruncation | NONE",
-  "summary": "1-3 concise sentences explaining alignment or the exact divergence.",
+  "sci_category": "e.g. S-OperatorConfusion | S-SignError | S-BrokenLocalDef | C-IncompleteFormalization | S-QuantifierWeakening | S-ConclusionError | C-MissingHypothesis | I-NatSubTruncation | H-UndecidableContextGap | NONE",
+  "summary": "1-3 concise sentences explaining alignment, the exact divergence, or which missing definitions make the check undecidable.",
+  "missing_context": ["ExactSymbolOrConventionIfUndecidable"],
   "suggested_lean_signature": "Optional repaired Lean 4 proposition or null",
   "diverging_witness": {
-    "object_description": "Concrete counterexample OR exact mismatched Lean sub-expression vs informal clause (empty string if ALIGNED)",
+    "object_description": "Concrete counterexample OR exact mismatched Lean sub-expression vs informal clause (empty string if ALIGNED or UNDECIDABLE)",
     "lean_truth_value": "What the Lean statement asserts/evaluates to",
     "informal_truth_value": "What the informal statement asserts/evaluates to",
     "optional_lean_example": "Optional short Lean 4 `example ... := by ...` or null"
@@ -363,7 +365,8 @@ def run_llm_audit(
 
     verdicts_list = [
         str(jd.get("verdict", "ALIGNED")).upper()
-        if str(jd.get("verdict", "ALIGNED")).upper() in ("ALIGNED", "SUSPICIOUS", "MISFORMALIZED")
+        if str(jd.get("verdict", "ALIGNED")).upper()
+        in ("ALIGNED", "SUSPICIOUS", "MISFORMALIZED", "UNDECIDABLE")
         else "SUSPICIOUS"
         for _, _, jd in sample_runs
     ]
@@ -396,7 +399,7 @@ def run_llm_audit(
         total_in += e_in
         total_out += e_out
         arb_v = str(arb_data.get("verdict", "ALIGNED")).upper()
-        if arb_v not in ("ALIGNED", "SUSPICIOUS", "MISFORMALIZED"):
+        if arb_v not in ("ALIGNED", "SUSPICIOUS", "MISFORMALIZED", "UNDECIDABLE"):
             arb_v = "SUSPICIOUS"
         raw_verdict = arb_v
         judge_data = arb_data
@@ -429,6 +432,12 @@ def run_llm_audit(
 
     sci_cat = str(judge_data.get("sci_category", "NONE")).strip() or "NONE"
     summary = str(judge_data.get("summary", "")).strip()
+    raw_missing = judge_data.get("missing_context") or []
+    missing_context = [
+        str(x).strip()
+        for x in (raw_missing if isinstance(raw_missing, list) else [raw_missing])
+        if str(x).strip()
+    ]
     suggested_sig = (
         str(judge_data.get("suggested_lean_signature")).strip()
         if judge_data.get("suggested_lean_signature")
@@ -487,7 +496,25 @@ def run_llm_audit(
             project_cfg=project_cfg,
         )
 
-    if raw_verdict in ("SUSPICIOUS", "MISFORMALIZED"):
+    if raw_verdict == "UNDECIDABLE":
+        ctx_str = ", ".join(missing_context[:6]) if missing_context else "unexpanded external definitions or missing background context"
+        findings.append(
+            Finding(
+                rule_id="LSG304",
+                layer="L3-llm",
+                severity=Severity.INFO,
+                sci_dimension=SCIDimension.HYGIENE,
+                sci_category="H-UndecidableContextGap",
+                title="Alignment undecidable from current context slice (FaithAlign abstention)",
+                detail=(
+                    summary
+                    or "Insufficient formal/informal context to confirm or refute alignment; retrieve the missing definitions and re-audit."
+                ),
+                evidence=f"Missing context: {ctx_str}",
+                machine_verified=False,
+            )
+        )
+    elif raw_verdict in ("SUSPICIOUS", "MISFORMALIZED"):
         if witness.kernel_verified:
             sev = Severity.CRITICAL
             layer = "L3-witness"
@@ -538,9 +565,10 @@ def run_llm_audit(
         verdict=raw_verdict,
         sci_category=sci_cat,
         summary=summary,
-        suggested_lean_signature=suggested_sig if raw_verdict != "ALIGNED" else None,
+        missing_context=missing_context,
+        suggested_lean_signature=suggested_sig if raw_verdict not in ("ALIGNED", "UNDECIDABLE") else None,
         fix_equivalence=fix_equiv,
-        fix_recheck=fix_recheck if raw_verdict != "ALIGNED" else None,
+        fix_recheck=fix_recheck if raw_verdict not in ("ALIGNED", "UNDECIDABLE") else None,
         diverging_witness=witness if has_concrete_witness else None,
         prompt_tokens=total_in,
         completion_tokens=total_out,

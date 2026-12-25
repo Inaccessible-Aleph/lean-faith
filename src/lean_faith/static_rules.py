@@ -276,4 +276,49 @@ def evaluate_static_rules(
             )
         )
 
+    # LSG015: `formal-conjectures` / empty-set `sInf S = 0` and misplaced `answer(...)` patterns
+    ty_text = decl.prettyType or ""
+    has_nonempty_guard = bool(
+        re.search(r"\b(?:Set\.Nonempty|Nonempty|BddBelow|ENNReal|ℝ≥0∞)\b", ty_text)
+    )
+    if (
+        re.search(r"(?:Real\.sInf|\bsInf\b)\s*\{[^}]*\}\s*=\s*0\b|\b0\s*=\s*(?:Real\.sInf|\bsInf\b)\s*\{", ty_text)
+        and not has_nonempty_guard
+    ):
+        findings.append(
+            Finding(
+                rule_id="LSG015",
+                layer="L1-static",
+                severity=Severity.WARN,
+                sci_dimension=SCIDimension.IMPLEMENTATION,
+                sci_category="I-EmptySetInfZeroTrap",
+                title="Real `sInf {...} = 0` without `Nonempty`/`BddBelow` guard (empty-set junk trap)",
+                detail=(
+                    "In Mathlib, `sInf (∅ : Set ℝ) = 0`. Equating `sInf S = 0` without establishing "
+                    "`S.Nonempty` (or returning `Option`) allows the statement to hold vacuously via "
+                    "the empty-set junk default."
+                ),
+                evidence=ty_text[:180],
+            )
+        )
+    if re.search(r"\banswer\s*\(\s*(?:sorry|True|False)\s*\)\s*(?:→|->|↔|<->)", ty_text) or re.search(
+        r"(?:∀|∃)\s+[^,:]+,\s*answer\s*\(", ty_text
+    ):
+        findings.append(
+            Finding(
+                rule_id="LSG015",
+                layer="L1-static",
+                severity=Severity.HIGH,
+                sci_dimension=SCIDimension.SEMANTIC,
+                sci_category="S-MisplacedAnswerMacro",
+                title="Suspicious `answer(...)` placement inside quantifier or implication/biconditional",
+                detail=(
+                    "In `formal-conjectures` style files, `answer(sorry)` should wrap the top-level "
+                    "truth value (`theorem ... : ... ↔ answer(sorry)`), not sit inside a quantifier "
+                    "or on the LHS of an implication."
+                ),
+                evidence=ty_text[:180],
+            )
+        )
+
     return findings

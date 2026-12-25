@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lean-faith"
-version = "1.0.0"
+version = "1.1.0"
 description = "Semantic specification auditor for Lean 4 theorem statements — catches vacuous truths, totalisation traps, and informal-formal drift before and after proof search."
 readme = "README.md"
 license = { text = "MIT" }

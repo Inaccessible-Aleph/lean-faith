@@ -168,6 +168,10 @@ def render_markdown(report: AuditReport) -> str:
             lines.append(f"- **Spec ({r.spec_source})**: {r.spec_text}")
         if r.llm_verdict.ran and r.llm_verdict.blind_translation:
             lines.append(f"- **Blind Back-Translation**: {r.llm_verdict.blind_translation}")
+            if r.llm_verdict.verdict == "UNDECIDABLE" and r.llm_verdict.missing_context:
+                lines.append(
+                    f"- **FaithAlign Missing Context (`UNDECIDABLE`)**: `{', '.join(r.llm_verdict.missing_context)}`"
+                )
             if r.llm_verdict.diverging_witness:
                 w = r.llm_verdict.diverging_witness
                 lines.append(f"- **Diverging Witness**: {w.object_description}")

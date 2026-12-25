@@ -50,6 +50,7 @@ from lean_faith.static_rules import evaluate_static_rules
 @dataclass
 class AuditConfig:
     decl_name: str | None = None
+    roots: list[str] | None = None
     spec_path: Path | None = None
     inline_spec: str | None = None
     config_path: Path | None = None
@@ -350,22 +351,179 @@ def _attach_external_gates(report: AuditReport, target_path: Path, cfg: AuditCon
         _merge(pairs)
 
 
+def _audit_joint_roots(
+    file_path: Path,
+    probe: ProbeOutput,
+    roots: list[str],
+    cfg: AuditConfig,
+    project_cfg: ProjectConfig,
+    cache: VerdictCache | None = None,
+    block_cache: dict[Path, list[DeclBlock]] | None = None,
+    block_cache_lock: threading.Lock | None = None,
+) -> tuple[list[DeclAuditResult], list[str]]:
+    """Multi-Root joint audit: merge related root declarations + shared review cone into one verdict."""
+    errors: list[str] = []
+    if not probe.ok and not probe.declarations:
+        errors.append(probe.error or f"Failed to elaborate {file_path}")
+        return [], errors
+
+    matched_decls: list[DeclIR] = []
+    for root in roots:
+        hit = next(
+            (
+                d
+                for d in probe.declarations
+                if d.declName == root or d.declName.endswith("." + root)
+            ),
+            None,
+        )
+        if hit is not None and all(m.declName != hit.declName for m in matched_decls):
+            matched_decls.append(hit)
+
+    if not matched_decls:
+        errors.append(f"None of the requested --roots ({', '.join(roots)}) were found in {file_path}")
+        return [], errors
+
+    source_text = file_path.read_text(encoding="utf-8", errors="replace")
+    file_sup = parse_inline_suppressions(source_text)
+    joint_name = "; ".join(d.declName for d in matched_decls)
+
+    # Merge unique local definitions & signatures across all roots
+    seen_defs: set[str] = set()
+    merged_defs = []
+    for d in matched_decls:
+        for ld in d.localDefs:
+            if ld.name not in seen_defs:
+                seen_defs.add(ld.name)
+                merged_defs.append(ld)
+
+    merged_pretty = "\n\n".join(
+        f"-- Root declaration `{d.declName}` ({d.kind})\n{d.kind} {d.declName} : {d.prettyType}"
+        for d in matched_decls
+    )
+    joint_decl = DeclIR(
+        declName=joint_name,
+        kind=matched_decls[0].kind,
+        usesSorry=any(d.usesSorry for d in matched_decls),
+        axiomsUsed=sorted({ax for d in matched_decls for ax in d.axiomsUsed}),
+        docstring="\n\n".join(d.docstring for d in matched_decls if d.docstring) or None,
+        prettyType=merged_pretty,
+        localDefs=merged_defs,
+    )
+
+    spec_text, spec_source, bp_node_id = resolve_spec_with_blueprint(
+        decl=matched_decls[0],
+        file_path=file_path,
+        explicit_spec_path=cfg.spec_path,
+        inline_spec_text=cfg.inline_spec,
+    )
+    fp = compute_fingerprint(joint_decl, spec_text=spec_text)
+
+    findings: list[Finding] = []
+    for d in matched_decls:
+        findings.extend(evaluate_static_rules(d, custom_junk_rules=project_cfg.custom_junk_rules))
+
+    probe_timeout = cfg.probe_timeout_s if cfg.probe_timeout_s is not None else project_cfg.probe_timeout_s
+    plausible_on = cfg.enable_plausible and project_cfg.enable_plausible
+    probe_summary = DynamicProbeSummary(ran=False)
+    if cfg.run_probes:
+        batch_probes = run_dynamic_probes_batch(
+            file_path=file_path,
+            decls=matched_decls,
+            timeout_s=probe_timeout,
+            enable_plausible=plausible_on,
+        )
+        for d in matched_decls:
+            ps, pf = batch_probes[d.declName]
+            findings.extend(pf)
+            if ps.ran:
+                probe_summary = ps
+
+    local_block_cache = block_cache if block_cache is not None else {}
+    review_cone = _compute_project_review_cone(
+        file_path=file_path,
+        decl_name=joint_name,
+        block_cache=local_block_cache,
+        cache_lock=block_cache_lock,
+    )
+
+    llm_verdict = LLMVerdict(ran=False)
+    if cfg.run_llm:
+        cached_verdict = cache.get(fp) if (cache and cfg.use_cache) else None
+        if cached_verdict is not None:
+            llm_verdict = cached_verdict
+        else:
+            llm_verdict, llm_findings = run_llm_audit(
+                decl=joint_decl,
+                file_path=file_path,
+                spec_text=spec_text,
+                prior_findings=findings,
+                model=cfg.model,
+                judge_model=cfg.judge_model,
+                escalate_model=cfg.escalate_model,
+                provider=cfg.provider,
+                judge_provider=cfg.judge_provider,
+                base_url=cfg.base_url,
+                dealias=cfg.dealias,
+                verify_witness=cfg.verify_witness,
+                suggest_fix=cfg.suggest_fix,
+                numeric_check=cfg.numeric_check,
+                samples=cfg.samples,
+                project_cfg=project_cfg,
+            )
+            findings.extend(llm_findings)
+            if cache and cfg.use_cache:
+                cache.put(fp, llm_verdict)
+
+    filtered_findings, suppressed_rules = apply_config_and_suppressions(
+        decl_name=matched_decls[0].declName,
+        findings=findings,
+        project_cfg=project_cfg,
+        file_sup=file_sup,
+    )
+    lifecycle = "pre-proof" if joint_decl.usesSorry else "post-proof"
+    return [
+        DeclAuditResult(
+            decl_name=joint_name,
+            file_path=str(file_path),
+            lifecycle_stage=lifecycle,
+            fingerprint=fp,
+            pretty_type=merged_pretty,
+            joint_roots=[d.declName for d in matched_decls],
+            spec_source=spec_source,
+            spec_text=spec_text,
+            blueprint_node_id=bp_node_id,
+            local_defs=merged_defs,
+            review_cone=review_cone,
+            dynamic_probes=probe_summary,
+            llm_verdict=llm_verdict,
+            findings=filtered_findings,
+            suppressed_rules=suppressed_rules,
+        )
+    ], errors
+
+
 def audit_file(file_path: Path, cfg: AuditConfig) -> AuditReport:
-    """Audit all target declarations in a single `.lean` file."""
+    """Audit all target declarations (or joint `--roots`) in a single `.lean` file."""
     target = file_path.resolve()
     project_cfg = load_project_config(target, explicit_config=cfg.config_path)
     probe = extract_file_ir(
         target,
-        decl_name=cfg.decl_name,
+        decl_name=None if cfg.roots else cfg.decl_name,
         extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
         timeout_s=cfg.extract_timeout_s,
     )
     report = AuditReport(lean_version=probe.leanVersion, target=str(file_path))
     cache = VerdictCache(cfg.cache_dir) if (cfg.run_llm and cfg.use_cache) else None
-    results, skipped, errors = _audit_extracted_file(target, probe, cfg, project_cfg, cache=cache)
-    report.results.extend(results)
-    report.skipped_unchanged_decls += skipped
-    report.errors.extend(errors)
+    if cfg.roots:
+        results, errors = _audit_joint_roots(target, probe, cfg.roots, cfg, project_cfg, cache=cache)
+        report.results.extend(results)
+        report.errors.extend(errors)
+    else:
+        results, skipped, errors = _audit_extracted_file(target, probe, cfg, project_cfg, cache=cache)
+        report.results.extend(results)
+        report.skipped_unchanged_decls += skipped
+        report.errors.extend(errors)
     _attach_external_gates(report, target, cfg)
     return report
 

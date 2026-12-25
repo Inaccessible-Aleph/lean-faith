@@ -91,6 +91,7 @@ def version() -> None:
 def audit(
     target: Annotated[Path, typer.Argument(help="Path to a .lean file or directory.")],
     decl: Annotated[str | None, typer.Option("--decl", "-d", help="Specific declaration name to audit.")] = None,
+    roots: Annotated[str | None, typer.Option("--roots", help="Comma-separated multi-root declarations to audit jointly (unified Lean Compass cone).")] = None,
     spec: Annotated[Path | None, typer.Option("--spec", "-s", help="Informal spec (.md or .tex) file.")] = None,
     config: Annotated[Path | None, typer.Option("--config", "-c", help="Optional path to lean-faith.toml.")] = None,
     no_llm: Annotated[bool, typer.Option("--no-llm/--llm", help="Skip Layer 3 LLM audit (default: offline 0-token mode).")] = True,
@@ -125,8 +126,10 @@ def audit(
         console.print(f"[bold red]Target not found:[/bold red] {target}")
         raise typer.Exit(code=2)
 
+    parsed_roots = [r.strip() for r in roots.split(",") if r.strip()] if roots else None
     cfg = AuditConfig(
         decl_name=decl,
+        roots=parsed_roots,
         spec_path=spec,
         config_path=config,
         run_probes=not no_probes,
@@ -256,9 +259,92 @@ def equiv(
         console.print(f"  Forward  (Cand → Ref): {res.forward_proved}")
         console.print(f"  Backward (Ref → Cand): {res.backward_proved}")
         console.print(f"  Separated (¬ ↔)      : {res.separated_proved}")
+        if res.sa_pass_soft is not None:
+            console.print(f"  SA-Pass / SA-Pass_soft: {res.sa_pass} / {res.sa_pass_soft:.4f}")
         console.print(f"  Note: {res.note}")
     if res.relation in ("WEAKER", "SEPARATED", "ERROR"):
         raise typer.Exit(code=1)
+
+
+@app.command("shadow-gen")
+def shadow_gen(
+    target_prop: Annotated[str, typer.Argument(help="Target Lean 4 proposition to decompose into ShadowBench shadows.")],
+    spec: Annotated[Path | None, typer.Option("--spec", "-s", help="Optional informal specification file.")] = None,
+    context_file: Annotated[Path | None, typer.Option("--context", "-f", help="Optional .lean file providing local defs/imports.")] = None,
+    model: Annotated[str, typer.Option("--model", "-m", help="LLM model to draft candidate shadows.")] = "deepseek-chat",
+    provider: Annotated[str | None, typer.Option("--provider", help="LLM provider.")] = None,
+    base_url: Annotated[str | None, typer.Option("--base-url", help="Custom API base URL.")] = None,
+    out: Annotated[Path | None, typer.Option("--out", help="Write verified shadow set JSON to file.")] = None,
+) -> None:
+    """Draft a ShadowBench shadow theorem set via LLM and verify completeness in the Lean 4 kernel."""
+    from lean_faith.equiv import generate_verified_shadows
+
+    spec_text = spec.read_text(encoding="utf-8", errors="replace") if (spec and spec.is_file()) else None
+    result = generate_verified_shadows(
+        target_prop=target_prop,
+        informal_spec=spec_text,
+        context_file=context_file,
+        model=model,
+        provider=provider,
+        base_url=base_url,
+    )
+    rendered = json.dumps(result, indent=2, ensure_ascii=False)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(rendered, encoding="utf-8")
+    typer.echo(rendered)
+    if not result.get("complete"):
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def coverage(
+    target: Annotated[Path, typer.Argument(help="Lean 4 project directory or .lean file.")],
+    paper: Annotated[Path | None, typer.Option("--paper", "-p", help="Optional source LaTeX (.tex) or Markdown (.md) paper.")] = None,
+    probes: Annotated[bool, typer.Option("--probes/--no-probes", help="Run Layer 2 vacuity/falsifiability probes during coverage check.")] = False,
+    llm: Annotated[bool, typer.Option("--llm/--no-llm", help="Enable Layer 3 LLM alignment check.")] = False,
+    model: Annotated[str, typer.Option("--model", "-m", help="LLM model when --llm is set.")] = "deepseek-chat",
+    judge_model: Annotated[str | None, typer.Option("--judge-model", help="Optional judge model when --llm is set.")] = None,
+    provider: Annotated[str | None, typer.Option("--provider", help="LLM provider.")] = None,
+    base_url: Annotated[str | None, typer.Option("--base-url", help="Custom API base URL.")] = None,
+    export_tasks: Annotated[Path | None, typer.Option("--export-tasks", help="Export dependency-ordered AI Agent task queue JSON.")] = None,
+    json_out: Annotated[Path | None, typer.Option("--json-out", help="Write full coverage report JSON.")] = None,
+    markdown_out: Annotated[Path | None, typer.Option("--markdown-out", help="Write Markdown coverage matrix.")] = None,
+    quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal table.")] = False,
+) -> None:
+    """Compute LeanTrail 5-state Paper/Blueprint coverage matrix + Agent task queue."""
+    from lean_faith.coverage import (
+        audit_paper_coverage,
+        export_agent_task_queue,
+        render_coverage_markdown,
+        render_coverage_terminal,
+    )
+
+    if not target.exists():
+        console.print(f"[bold red]Target not found:[/bold red] {target}")
+        raise typer.Exit(code=2)
+
+    cov_report = audit_paper_coverage(
+        target_path=target,
+        paper_path=paper,
+        run_probes=probes,
+        run_llm=llm,
+        model=model,
+        judge_model=judge_model,
+        provider=provider,
+        base_url=base_url,
+    )
+    if not quiet:
+        render_coverage_terminal(cov_report, console=console)
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(cov_report.model_dump_json(indent=2), encoding="utf-8")
+    if markdown_out is not None:
+        markdown_out.parent.mkdir(parents=True, exist_ok=True)
+        markdown_out.write_text(render_coverage_markdown(cov_report), encoding="utf-8")
+    if export_tasks is not None:
+        export_tasks.parent.mkdir(parents=True, exist_ok=True)
+        export_tasks.write_text(export_agent_task_queue(cov_report), encoding="utf-8")
 
 
 @app.command()

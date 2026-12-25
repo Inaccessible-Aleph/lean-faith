@@ -39,15 +39,17 @@ def run_mcp_server() -> None:
     @server.tool()
     def audit_declaration(
         file_path: str,
-        decl_name: str,
+        decl_name: str = "",
+        roots: list[str] | None = None,
         spec_text: str | None = None,
         use_llm: bool = False,
         dealias: bool = True,
         verify_witness: bool = False,
     ) -> str:
-        """Audit a Lean 4 theorem declaration (works on sorry-stubbed and proved theorems)."""
+        """Audit a Lean 4 theorem declaration (or multi-root `roots` jointly; works on sorry-stubbed and proved theorems)."""
         cfg = AuditConfig(
-            decl_name=decl_name,
+            decl_name=decl_name or None,
+            roots=roots or None,
             inline_spec=spec_text,
             run_probes=True,
             run_llm=use_llm,
@@ -151,5 +153,26 @@ def run_mcp_server() -> None:
         cfg = AuditConfig(run_probes=True, run_llm=False, check_diff_equiv=True)
         report = audit_git_diff(base_ref, Path(repo_path).resolve(), cfg)
         return report.model_dump_json(indent=2)
+
+    @server.tool()
+    def audit_paper_coverage(
+        target_path: str,
+        paper_path: str | None = None,
+        include_task_queue: bool = True,
+    ) -> str:
+        """Compute LeanTrail 5-state Paper/Blueprint coverage matrix + dependency-ordered Agent task queue."""
+        from lean_faith.coverage import audit_paper_coverage as _run_cov
+        from lean_faith.coverage import export_agent_task_queue
+
+        cov = _run_cov(
+            target_path=Path(target_path),
+            paper_path=Path(paper_path) if paper_path else None,
+            run_probes=False,
+            run_llm=False,
+        )
+        payload = cov.model_dump()
+        if include_task_queue:
+            payload["task_queue"] = json.loads(export_agent_task_queue(cov))
+        return json.dumps(payload, indent=2, ensure_ascii=False)
 
     server.run()

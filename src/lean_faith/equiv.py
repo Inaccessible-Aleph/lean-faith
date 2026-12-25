@@ -145,6 +145,9 @@ def check_statement_equivalence(
         forward_proved=fwd,
         backward_proved=bwd,
         separated_proved=sep,
+        sa_pass=bool(fwd and bwd),
+        sa_pass_soft=round(((1 if fwd else 0) + (1 if bwd else 0)) / 2.0, 4),
+        shadow_results=[fwd],
         elapsed_ms=res.elapsed_ms,
         note=note,
     )
@@ -238,29 +241,118 @@ def check_shadow_alignment(
     bwd = hits.get("_LeanFaithSAPass._bwd", hits.get("_bwd", False))
     sep = hits.get("_LeanFaithSAPass._sep", hits.get("_sep", False))
     passed_fwd = sum(1 for x in fwd_results if x)
+    total_checks = len(cleaned_shadows) + 1
+    sa_pass = bool(fwd_all and bwd)
+    sa_pass_soft = round((passed_fwd + (1 if bwd else 0)) / total_checks, 4)
 
-    if fwd_all and bwd:
+    if sa_pass:
         rel = "EQUIVALENT"
-        note = f"SA-Pass PASSED: all {len(cleaned_shadows)}/{len(cleaned_shadows)} forward shadows + conjunctive backward proved."
+        note = (
+            f"SA-Pass PASSED (SA-Pass_soft={sa_pass_soft:.2f}): all "
+            f"{len(cleaned_shadows)}/{len(cleaned_shadows)} forward shadows + conjunctive backward proved."
+        )
     elif sep:
         rel = "SEPARATED"
-        note = f"SA-Pass SEPARATED: ¬(Cand ↔ ∧ shadows) proved ({passed_fwd}/{len(cleaned_shadows)} forward shadows held)."
+        note = (
+            f"SA-Pass SEPARATED (SA-Pass_soft={sa_pass_soft:.2f}): ¬(Cand ↔ ∧ shadows) proved "
+            f"({passed_fwd}/{len(cleaned_shadows)} forward shadows held)."
+        )
     elif fwd_all and not bwd:
         rel = "STRONGER"
-        note = f"SA-Pass STRONGER: all {passed_fwd}/{len(cleaned_shadows)} forward shadows proved, backward not closed."
+        note = (
+            f"SA-Pass STRONGER (SA-Pass_soft={sa_pass_soft:.2f}): all "
+            f"{passed_fwd}/{len(cleaned_shadows)} forward shadows proved, backward not closed."
+        )
     elif bwd and not fwd_all:
-        rel = "WEAKER"
         failed_idx = [i for i, ok in enumerate(fwd_results) if not ok]
-        note = f"SA-Pass WEAKER: backward proved, but forward shadow(s) {failed_idx} failed."
+        rel = "WEAKER"
+        note = (
+            f"SA-Pass WEAKER (SA-Pass_soft={sa_pass_soft:.2f}): backward proved, "
+            f"but forward shadow(s) {failed_idx} failed."
+        )
     else:
         rel = "INCOMPARABLE"
-        note = f"SA-Pass INCOMPARABLE: {passed_fwd}/{len(cleaned_shadows)} forward shadows proved, backward not closed."
+        note = (
+            f"SA-Pass INCOMPARABLE (SA-Pass_soft={sa_pass_soft:.2f}): "
+            f"{passed_fwd}/{len(cleaned_shadows)} forward shadows proved, backward not closed."
+        )
 
     return EquivalenceResult(
         relation=rel,
         forward_proved=fwd_all,
         backward_proved=bwd,
         separated_proved=sep,
+        sa_pass=sa_pass,
+        sa_pass_soft=sa_pass_soft,
+        shadow_results=fwd_results,
         elapsed_ms=res.elapsed_ms,
         note=note,
     )
+
+
+_SHADOW_GEN_SYSTEM_PROMPT = """You are a Lean 4 formal-verification engineer building a complete ShadowBench shadow theorem set.
+Given a target Lean 4 proposition `T` (and optional informal specification), decompose `T` into 2 to 5 simpler, atomic Lean 4 `Prop` statements `S_1, ..., S_k` (shadows) such that:
+  1. Every shadow is logically implied by `T`: `T → S_i` (provable by `omega`, `grind`, `simp_all`, `tauto`, `decide`, or direct term manipulation).
+  2. The conjunction of all shadows logically implies `T`: `(S_1 ∧ ... ∧ S_k) → T`.
+  3. Each shadow isolates one meaningful mathematical clause (e.g., splitting a conjunction `A ∧ B`, splitting a biconditional `P ↔ Q` into `P → Q` and `Q → P`, or splitting independent cases/bounds).
+
+Return STRICT JSON:
+{
+  "shadows": ["∀ ...", "∀ ..."],
+  "rationale": "Brief explanation of how the shadows cover T."
+}"""
+
+
+def generate_verified_shadows(
+    target_prop: str,
+    informal_spec: str | None = None,
+    context_file: Path | None = None,
+    model: str = "deepseek-chat",
+    provider: str | None = None,
+    base_url: str | None = None,
+    timeout_s: float = 25.0,
+) -> dict[str, object]:
+    """Draft a ShadowBench shadow set via LLM and mechanically verify completeness in the Lean 4 kernel."""
+    from lean_faith.providers import ProviderLLMClient, call_provider_json
+
+    client, norm_model = ProviderLLMClient.create(
+        model=model,
+        provider=provider,
+        base_url=base_url,
+    )
+    user_lines = [f"### Target Lean 4 Proposition\n```lean\n{target_prop.strip()}\n```"]
+    if informal_spec and informal_spec.strip():
+        user_lines.append(f"\n### Informal Specification\n{informal_spec.strip()}")
+    if context_file is not None and context_file.is_file():
+        ctx_excerpt = context_file.read_text(encoding="utf-8", errors="replace")[:4000]
+        user_lines.append(f"\n### File Context Excerpt\n```lean\n{ctx_excerpt}\n```")
+
+    data, in_tok, out_tok = call_provider_json(
+        client=client,
+        model=norm_model,
+        system_prompt=_SHADOW_GEN_SYSTEM_PROMPT,
+        user_prompt="\n".join(user_lines),
+    )
+    raw_shadows = data.get("shadows") or []
+    shadows = [str(s).strip() for s in raw_shadows if str(s).strip()]
+    rationale = str(data.get("rationale") or "").strip()
+
+    verification = (
+        check_shadow_alignment(
+            candidate_prop=target_prop,
+            shadow_props=shadows,
+            context_file=context_file,
+            timeout_s=timeout_s,
+        )
+        if shadows
+        else EquivalenceResult(relation="ERROR", sa_pass=False, sa_pass_soft=0.0, note="LLM returned no shadows.")
+    )
+    return {
+        "target_prop": target_prop,
+        "model": f"{client.provider}:{norm_model}",
+        "shadows": shadows,
+        "rationale": rationale,
+        "complete": bool(verification.sa_pass),
+        "verification": verification.model_dump(),
+        "tokens": in_tok + out_tok,
+    }

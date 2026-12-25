@@ -65,6 +65,10 @@ inputs:
     description: "Optional path to write a Markdown summary for PR comments."
     required: false
     default: "lean-faith-report.md"
+  post-pr-comment:
+    description: "Upsert the Markdown report (with GitHub one-click suggestion blocks) as a PR comment."
+    required: false
+    default: "false"
   fail-on:
     description: "Minimum severity to exit non-zero: none, warn, high, critical."
     required: false
@@ -134,3 +138,19 @@ runs:
         fi
         ARGS+=(--fail-on "${{ inputs.fail-on }}")
         uv run --from "${{ github.action_path }}" lean-faith "$CMD" "${ARGS[@]}"
+
+    - name: Post or update PR comment (with inline suggestion blocks)
+      if: ${{ always() && inputs.post-pr-comment == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        MD="${{ inputs.markdown-output }}"
+        if [ -f "$MD" ]; then
+          EXISTING=$(gh pr view "${{ github.event.pull_request.number }}" --json comments --jq '.comments[] | select(.body | contains("<!-- lean-faith-report -->")) | .id' | head -n 1 || true)
+          if [ -n "$EXISTING" ]; then
+            gh pr comment "${{ github.event.pull_request.number }}" --edit-last --body-file "$MD" || gh pr comment "${{ github.event.pull_request.number }}" --body-file "$MD"
+          else
+            gh pr comment "${{ github.event.pull_request.number }}" --body-file "$MD"
+          fi
+        fi
