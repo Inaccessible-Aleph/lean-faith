@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from typer.testing import CliRunner
 
 from lean_faith.cli import app
@@ -234,6 +236,7 @@ def test_render_blueprint_summary_markdown_and_html() -> None:
     assert "SHADOWS STD" in html_doc
 
 
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
 def test_live_audit_and_cli_blueprint_out(tmp_path: Path) -> None:
     """Live Lean 4 audit wires blueprint_node_id, review_cone, and `--blueprint-out` end-to-end."""
     bp_dir = tmp_path / "blueprint"
