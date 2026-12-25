@@ -5,9 +5,10 @@
 > _Disambiguation: `lean-faith` is specifically a Lean 4 formal-mathematics specification auditor (distinct from `LeanSpec` SDD tooling and SWE-bench `SpecGuard`)._
 
 [![CI](https://github.com/Inaccessible-Aleph/lean-faith/actions/workflows/ci.yml/badge.svg)](https://github.com/Inaccessible-Aleph/lean-faith/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/lean-faith.svg)](https://pypi.org/project/lean-faith/)
 [![Release](https://img.shields.io/github/v/release/Inaccessible-Aleph/lean-faith)](https://github.com/Inaccessible-Aleph/lean-faith/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/pyproject.toml)
 
 ---
 
@@ -24,9 +25,9 @@ theorem nat_sub_underflow (a b : Nat) : a - b + b = a := sorry
 ```
 
 ```text
-$ uvx --from git+https://github.com/Inaccessible-Aleph/lean-faith lean-faith audit demo.lean
+$ uvx lean-faith audit demo.lean
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ lean-faith v1.0.0 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
+│ lean-faith v1.1.1 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
 └─────────────────────────────────────────────────────────────────────────────┘
 ┌───────────────────────┬────────────┬──────────┬─────────────────────────────┐
 │ Declaration           │ Stage      │ Risk     │ Findings / Verdict          │
@@ -49,8 +50,8 @@ $ uvx --from git+https://github.com/Inaccessible-Aleph/lean-faith lean-faith aud
 
 | Layer | Mechanism | Cost | What It Catches |
 | --- | --- | --- | --- |
-| **Layer 0** | Zero-Mathlib Lean 4 metaprogramming ([Extract.lean](src/lean_faith/lean_probe/Extract.lean): `runFrontend` + `importModules`, auto-cached native binary, multi-core parallel batching) + **Lean Compass Asymmetric Review-Cone Slicer** ([dep_slicer.py](src/lean_faith/dep_slicer.py)) + live **`verso-blueprint`** query (`lake exe vbp query metadata`) | 0 tokens | Exact kernel `Expr`, `Not`-safe binder decomposition, `Nat.sub`/`HDiv` operand extraction, transitive axiom audit, local `def` closure + `LocalDef_k` de-aliasing, asymmetric theorem proof-body pruning (`-94.5%` across 194 real projects), prioritized `key_local_defs` checklist, and Blueprint node attribution (`--blueprint-out`) |
-| **Layer 1** | 15 deterministic rules (`LSG001`–`LSG015`, mapped to **FormalRx SCI** taxonomy) backed by a **declarative Guard-Aware Junk-Value Registry** ([junk_registry.toml](src/lean_faith/junk_registry.toml), calibrated across 15,193 real Mathlib 4 theorems & extensible via `lean-faith.toml`) + **native Lean 4 IDE Linter** ([LeanFaithLinter.lean](lean/LeanFaithLinter.lean)) + `LSG010` `@[csimp]`/`@[implemented_by]` TCB-expansion audit + optional `axiom-audit`, `SafeVerify` & **`lake comparator` (`nanoda`)** gates | 0 tokens | Unguarded `Nat.sub`, div-by-0, `sSup`/`tsum`, `Real.log`/`sqrt`, `deriv`/`fderiv`, `tprod`, Bochner `integral`, panicking `head!`/`get!`, `formal-conjectures` `sInf ∅ = 0` & misplaced `answer(...)` (`LSG015`), ghost binders, unused hyps, shadowed `def`s, untrusted axioms, and **`@[csimp]`/`@[implemented_by]` + `native_decide` axiom smuggling (`LSG010`)** |
+| **Layer 0** | Zero-Mathlib Lean 4 metaprogramming ([Extract.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/lean_probe/Extract.lean): `runFrontend` + `importModules`, auto-cached native binary, multi-core parallel batching) + **Lean Compass Asymmetric Review-Cone Slicer** ([dep_slicer.py](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/dep_slicer.py)) + live **`verso-blueprint`** query (`lake exe vbp query metadata`) | 0 tokens | Exact kernel `Expr`, `Not`-safe binder decomposition, `Nat.sub`/`HDiv` operand extraction, transitive axiom audit, local `def` closure + `LocalDef_k` de-aliasing, asymmetric theorem proof-body pruning (`-94.5%` across 194 real projects), prioritized `key_local_defs` checklist, and Blueprint node attribution (`--blueprint-out`) |
+| **Layer 1** | 15 deterministic rules (`LSG001`–`LSG015`, mapped to **FormalRx SCI** taxonomy) backed by a **declarative Guard-Aware Junk-Value Registry** ([junk_registry.toml](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/junk_registry.toml), calibrated across 15,193 real Mathlib 4 theorems & extensible via `lean-faith.toml`) + **native Lean 4 IDE Linter** ([LeanFaithLinter.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/lean/LeanFaithLinter.lean)) + `LSG010` `@[csimp]`/`@[implemented_by]` TCB-expansion audit + optional `axiom-audit`, `SafeVerify` & **`lake comparator` (`nanoda`)** gates | 0 tokens | Unguarded `Nat.sub`, div-by-0, `sSup`/`tsum`, `Real.log`/`sqrt`, `deriv`/`fderiv`, `tprod`, Bochner `integral`, panicking `head!`/`get!`, `formal-conjectures` `sInf ∅ = 0` & misplaced `answer(...)` (`LSG015`), ghost binders, unused hyps, shadowed `def`s, untrusted axioms, and **`@[csimp]`/`@[implemented_by]` + `native_decide` axiom smuggling (`LSG010`)** |
 | **Layer 2** | Single-process batched `#print axioms` probes (`LSG201`–`LSG207`) + `.olean` `import` reuse + auto-detected `Plausible` (`LSG204`) + **`BEq+` & ShadowBench `SA-Pass` / `SA-Pass_soft` Engine (`lean-faith equiv --shadow`, `lean-faith shadow-gen`)** | 0 tokens | Vacuous premises (`LSG201`), pre-proof falsifiability (`LSG202`), no-hypothesis triviality (`LSG203`), Plausible shrunk counterexamples (`LSG204`), leave-one-out redundant hypotheses (`LSG205`), machine-proved reachable `Nat.sub`/div-by-0 traps (`LSG206`), PR statement weakening (`LSG207`), and continuous `SA-Pass_soft ∈ [0, 1]` shadow completeness |
 | **Layer 3 + 3b** | **Provider-Agnostic Asymmetric 2-Call Hybrid** (OpenAI, DeepSeek, Anthropic, Gemini, OpenRouter, Ollama, `--base-url`) + **Multi-Root Joint Audit (`--roots`)** + **`FaithAlign` 3-State Abstention (`UNDECIDABLE` / `LSG304`)** + **Hardened Sandboxed Python Numerical Falsifier (`num_falsifier.py`)** + **Kernel Refutation Lifter (`--verify-witness`)** + **Minimal Correction L0–2 Re-Audit (`--suggest-fix`)** | On-demand (cached) | Contravariant quantifier-scope traps (`S-QuantifierScope`), model-erasing over-abstraction (`C-IncompleteFormalization`), unmentioned extra typeclass restrictions (`C-ExtraHypothesis`), context-gap abstention with exact `missing_context` retrieval targets (`LSG304`), deep analytic sign bugs, kernel-certified lifted refutations (`LSG301`), and L0–2 verified minimal signature diffs. |
 | **Coverage** | **`LeanTrail`-Inspired 5-State Paper/Blueprint Coverage Engine (`lean-faith coverage`)** | 0 tokens (optional `--llm`) | Maps every theorem/lemma/definition in a LaTeX paper or Verso Blueprint to `Formalized` / `Partial` / `Statement only` / `Blueprint only` / `Missing` + TCB/axiom taint (`LSG009`/`LSG010`), and exports a dependency-ordered **AI Agent Task Queue** (`--export-tasks tasks.json`). |
@@ -62,35 +63,34 @@ $ uvx --from git+https://github.com/Inaccessible-Aleph/lean-faith lean-faith aud
 Requires **Lean 4** (`elan`/`lean`, CI-tested across Lean `v4.33.1`, `v4.34.1`, and `stable` on Ubuntu & Windows) and **Python 3.11+**.
 
 ```bash
-# Zero-install run via uvx
-uvx --from git+https://github.com/Inaccessible-Aleph/lean-faith lean-faith audit Foo.lean
+# Zero-install run via uvx (recommended)
+uvx lean-faith audit Foo.lean
 
-# Or install from source for local development
-git clone https://github.com/Inaccessible-Aleph/lean-faith.git
-cd lean-faith
-uv sync --extra dev
+# Or install via pip / uv
+pip install lean-faith          # core offline Layers 0–2 + native REST Layer 3
+pip install "lean-faith[all]"   # adds OpenAI SDK, MCP server, and benchmark extras
 
 # 1. Run 0-token offline audit (Layers 0–2), multi-root joint audit, or Blueprint export
-uv run lean-faith audit benchmarks/seed_cases/01_vacuous_contradictory_bounds.lean --blueprint-out bp.json
-uv run lean-faith audit MyProject.lean --roots MainThm,HelperPred --spec paper.tex --llm
+lean-faith audit Foo.lean --blueprint-out bp.json
+lean-faith audit MyProject.lean --roots MainThm,HelperPred --spec paper.tex --llm
 
 # 2. Machine-check equivalence (`BEq+`), ShadowBench `SA-Pass` / `SA-Pass_soft`, or generate verified shadows
-uv run lean-faith equiv "∀ a b : Nat, a + b = b + a" "∀ x y : Nat, y + x = x + y"
-uv run lean-faith equiv "∀ n : Nat, n = 0 ↔ n + n = 0" \
+lean-faith equiv "∀ a b : Nat, a + b = b + a" "∀ x y : Nat, y + x = x + y"
+lean-faith equiv "∀ n : Nat, n = 0 ↔ n + n = 0" \
   --shadow "∀ x : Nat, x = 0 → x + x = 0" \
   --shadow "∀ y : Nat, y + y = 0 → y = 0"
-uv run lean-faith shadow-gen "∀ n : Nat, n = 0 ↔ n + n = 0" --provider deepseek --model deepseek-chat
+lean-faith shadow-gen "∀ n : Nat, n = 0 ↔ n + n = 0" --provider deepseek --model deepseek-chat
 
 # 3. Paper/Blueprint 5-state coverage matrix (`LeanTrail`) + dependency-ordered Agent Task Queue
-uv run lean-faith coverage ./my-lean-repo --paper paper.tex --export-tasks tasks.json
+lean-faith coverage ./my-lean-repo --paper paper.tex --export-tasks tasks.json
 
-# 4. Run the 26-case offline regression benchmark (16 misformalized + 10 aligned, 0 tokens)
+# 4. Run the 26-case offline regression benchmark from a git checkout (0 tokens)
 uv run lean-faith bench --dataset seed
 ```
 
 ### Native Lean 4 IDE Linter (Live VS Code Infoview Squiggles)
 
-Drop [lean/LeanFaithLinter.lean](lean/LeanFaithLinter.lean) into any Lean 4 project and add `import LeanFaithLinter` to get instant zero-token Infoview warnings (`LSG001`/`002`/`003`/`007`/`011`/`012`/`014`) as you type (toggle with `set_option linter.leanFaith false`).
+Drop [lean/LeanFaithLinter.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/lean/LeanFaithLinter.lean) into any Lean 4 project and add `import LeanFaithLinter` to get instant zero-token Infoview warnings (`LSG001`/`002`/`003`/`007`/`011`/`012`/`014`) as you type (toggle with `set_option linter.leanFaith false`).
 
 ---
 
@@ -101,7 +101,7 @@ Drop [lean/LeanFaithLinter.lean](lean/LeanFaithLinter.lean) into any Lean 4 proj
 ### Claude Code
 
 ```bash
-claude mcp add lean-faith -- uvx --from "git+https://github.com/Inaccessible-Aleph/lean-faith[mcp]" lean-faith mcp
+claude mcp add lean-faith -- uvx --from "lean-faith[mcp]" lean-faith mcp
 ```
 
 ### Codex CLI (`~/.codex/config.toml`)
@@ -109,7 +109,7 @@ claude mcp add lean-faith -- uvx --from "git+https://github.com/Inaccessible-Ale
 ```toml
 [mcp_servers.lean-faith]
 command = "uvx"
-args = ["--from", "git+https://github.com/Inaccessible-Aleph/lean-faith[mcp]", "lean-faith", "mcp"]
+args = ["--from", "lean-faith[mcp]", "lean-faith", "mcp"]
 ```
 
 ### Antigravity (`mcp_config.json`)
@@ -119,13 +119,13 @@ args = ["--from", "git+https://github.com/Inaccessible-Aleph/lean-faith[mcp]", "
   "mcpServers": {
     "lean-faith": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/Inaccessible-Aleph/lean-faith[mcp]", "lean-faith", "mcp"]
+      "args": ["--from", "lean-faith[mcp]", "lean-faith", "mcp"]
     }
   }
 }
 ```
 
-Pair with [skills/lean-faith/SKILL.md](skills/lean-faith/SKILL.md) alongside `lean-lsp-mcp` so coding agents self-check `sorry` stubs before proof search.
+Pair with [skills/lean-faith/SKILL.md](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/skills/lean-faith/SKILL.md) alongside `lean-lsp-mcp` so coding agents self-check `sorry` stubs before proof search.
 
 ---
 
@@ -252,7 +252,7 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v1.1.0
+- uses: Inaccessible-Aleph/lean-faith@v1.1.1
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating
@@ -317,4 +317,4 @@ uv run lean-faith bench --dataset leanreviewbench --provider deepseek --model de
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Contributions of real-world misformalization cases are warmly welcomed (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+MIT — see [LICENSE](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/LICENSE). Contributions of real-world misformalization cases are warmly welcomed (see [CONTRIBUTING.md](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/CONTRIBUTING.md)).
