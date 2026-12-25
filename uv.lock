@@ -485,9 +485,10 @@ wheels = [
 
 [[package]]
 name = "lean-faith"
-version = "1.1.1"
+version = "1.1.2"
 source = { editable = "." }
 dependencies = [
+    { name = "mcp" },
     { name = "pydantic" },
     { name = "rich" },
     { name = "typer" },
@@ -520,6 +521,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'all'", specifier = ">=0.27.0" },
     { name = "httpx", marker = "extra == 'bench'", specifier = ">=0.27.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
+    { name = "mcp", specifier = ">=1.2.0" },
     { name = "mcp", marker = "extra == 'all'", specifier = ">=1.2.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2.0" },
     { name = "openai", marker = "extra == 'all'", specifier = ">=1.60.0" },

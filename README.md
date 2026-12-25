@@ -1,3 +1,5 @@
+<!-- mcp-name: io.github.Inaccessible-Aleph/lean-faith -->
+
 # `lean-faith`
 
 > **Semantic specification auditor for Lean 4 theorem statements** — catches vacuous truths, provably false `sorry` stubs, totalisation traps (`Nat.sub`, `x / 0 = 0`, unbounded `sSup`, unguarded `deriv`/`∫`/`Real.log`), `@[csimp]` axiom smuggling, shadowed local definitions, and informal-formal drift before and after proof search.
@@ -27,7 +29,7 @@ theorem nat_sub_underflow (a b : Nat) : a - b + b = a := sorry
 ```text
 $ uvx lean-faith audit demo.lean
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ lean-faith v1.1.1 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
+│ lean-faith v1.1.2 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
 └─────────────────────────────────────────────────────────────────────────────┘
 ┌───────────────────────┬────────────┬──────────┬─────────────────────────────┐
 │ Declaration           │ Stage      │ Risk     │ Findings / Verdict          │
@@ -90,18 +92,29 @@ uv run lean-faith bench --dataset seed
 
 ### Native Lean 4 IDE Linter (Live VS Code Infoview Squiggles)
 
-Drop [lean/LeanFaithLinter.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/lean/LeanFaithLinter.lean) into any Lean 4 project and add `import LeanFaithLinter` to get instant zero-token Infoview warnings (`LSG001`/`002`/`003`/`007`/`011`/`012`/`014`) as you type (toggle with `set_option linter.leanFaith false`).
+Require `LeanFaithLinter` directly via Lake (zero Mathlib dependency):
+
+```toml
+# lakefile.toml
+[[require]]
+name = "LeanFaithLinter"
+git = "https://github.com/Inaccessible-Aleph/lean-faith"
+rev = "v1.1.2"
+subDir = "lean"
+```
+
+Then add `import LeanFaithLinter` to get instant zero-token Infoview warnings (`LSG001`/`002`/`003`/`007`/`011`/`012`/`014`) as you type (toggle with `set_option linter.leanFaith false`). Or copy [lean/LeanFaithLinter.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/lean/LeanFaithLinter.lean) directly.
 
 ---
 
 ## Agent & MCP Setup (Claude Code / Codex CLI / Antigravity)
 
-`lean-faith mcp` exposes **6 strictly read-only, token-minimal tools**: `audit_declaration` (supports multi-root `roots`), `check_vacuity_and_negation`, `extract_spec_slice` (returns Lean Compass `review_cone` + `project_slice` + `blueprint_node_id`), `check_equivalence` (supports `BEq+` & ShadowBench `SA-Pass` / `SA-Pass_soft` `shadows`), `audit_project_diff`, and `audit_paper_coverage` (`LeanTrail` 5-state matrix + Agent task queue).
+`lean-faith mcp` exposes **6 strictly read-only, token-minimal tools** (`audit_declaration`, `check_vacuity_and_negation`, `extract_spec_slice`, `check_equivalence`, `audit_project_diff`, `audit_paper_coverage`) and ships with an Official MCP Registry manifest ([server.json](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/server.json), `io.github.Inaccessible-Aleph/lean-faith`).
 
 ### Claude Code
 
 ```bash
-claude mcp add lean-faith -- uvx --from "lean-faith[mcp]" lean-faith mcp
+claude mcp add lean-faith -- uvx lean-faith mcp
 ```
 
 ### Codex CLI (`~/.codex/config.toml`)
@@ -109,7 +122,7 @@ claude mcp add lean-faith -- uvx --from "lean-faith[mcp]" lean-faith mcp
 ```toml
 [mcp_servers.lean-faith]
 command = "uvx"
-args = ["--from", "lean-faith[mcp]", "lean-faith", "mcp"]
+args = ["lean-faith", "mcp"]
 ```
 
 ### Antigravity (`mcp_config.json`)
@@ -119,7 +132,7 @@ args = ["--from", "lean-faith[mcp]", "lean-faith", "mcp"]
   "mcpServers": {
     "lean-faith": {
       "command": "uvx",
-      "args": ["--from", "lean-faith[mcp]", "lean-faith", "mcp"]
+      "args": ["lean-faith", "mcp"]
     }
   }
 }
@@ -252,7 +265,7 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v1.1.1
+- uses: Inaccessible-Aleph/lean-faith@v1.1.2
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating
@@ -260,7 +273,7 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
     model: deepseek-chat
     judge-model: deepseek-reasoner
     suggest-fix: "true"       # Generate L0-2 verified minimal signature diffs
-    post-pr-comment: "true"   # Upsert PR comment with one-click GitHub suggestion blocks
+    post-pr-comment: "true"   # Upsert PR summary comment with fix suggestions & review cone
     numeric-check: "false"    # Keep false on untrusted external PRs
     fail-on: critical
 ```
@@ -278,10 +291,12 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 | `seed_v0` (offline regression) | Layers 0–2 (**0 tokens**) | **26 / 26** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | **0** |
 | **Held-Out Public Suite (`seed=2026`)** | **OpenAI** (`gpt-5.4-mini` + `gpt-5.5`) + Dep Slicer + L3b | **50 / 50** | **98.0%** | **96.3%** | **100.0%** | **98.1%** | **4.2%** | 10,386 |
 | **Held-Out Public Suite (`seed=2026`)** | **DeepSeek** (`deepseek-chat` + `deepseek-reasoner`) + Dep Slicer + L3b | **50 / 50** | **90.0%** | **100.0%** | **80.8%** | **89.4%** | **0.0%** | 15,614 |
-| **Full `MechMath/LeanReviewBench`** _(18 real repos)_ | **DeepSeek** (`deepseek-chat` + `deepseek-reasoner`) + Lean Compass | **197 / 197** | **74.6%** | **83.7%** | **70.7%** | **76.6%** | 19.8% | 20,341 |
+| **Full `MechMath/LeanReviewBench` (`v1.0.0`, binary)** | **DeepSeek** (`deepseek-chat` + `deepseek-reasoner`) + Lean Compass | **197 / 197** | **74.6%** | **83.7%** | **70.7%** | **76.6%** | 19.8% | 20,341 |
+| **Full `MechMath/LeanReviewBench` (`v1.1.2`, 3-state overall)** | **DeepSeek** (`FaithAlign` `UNDECIDABLE` = non-flag; 19.8% abstention) | **197 / 197** | **72.6%** | **86.0%** | **63.8%** | **73.3%** | **14.8%** | 20,385 |
+| ↳ **`v1.1.2` Selective on Decided Cases** _(80.2% coverage)_ | **DeepSeek** (excluding 39 `UNDECIDABLE` context-gap items) | **158 / 158** | **80.4%** | **86.0%** | **79.6%** | **82.7%** | 18.5% | — |
 | _Reference: `LeanReviewBench` paper baseline_ | _GPT-6.1 Sol (proprietary frontier)_ | _197 / 197_ | _82.7%_ | — | — | _84.4%_ | — | — |
 
-_Full 197-case `LeanReviewBench` analysis: open-weight DeepSeek (`v1.0.0`) hits **83.7% precision** and **0 errors** across all 197 multi-file real projects (including **92.3%** accuracy on 40 `pnt` projects and **88.0%** on 30 `applied-modeling-lib` projects). On an A/B re-test of all 16 former false positives with `v1.1.0` (`FaithAlign` `UNDECIDABLE` + standing-convention Rule 6), **6 / 16 FPs (-37.5%) were eliminated** (3 flipped to `ALIGNED`, 3 abstained as `UNDECIDABLE` with exact missing symbols), projecting FP rate down from **19.8% → 12.3%** and precision up to **89.1%**._
+_Full 197-case `LeanReviewBench` `v1.1.2` breakdown (0 errors): enabling `FaithAlign` 3-state abstention (`UNDECIDABLE`, `39 / 197 = 19.8%`: 16 aligned, 23 misformalized) cuts overall FP rate from **19.8% → 14.8%**, raises precision from **83.7% → 86.0%**, and achieves **80.4% accuracy / 82.7% F1** on the 158 decided cases while surfacing exact `missing_context` symbols on opaque `type_of%` / unexpanded external predicates for Agent retrieval._
 
 ### 2. Real-World Large-Corpus False-Positive Stress Tests (18,025 Production Theorems · 0 Tokens)
 
@@ -304,6 +319,17 @@ Pruning kernel-verified theorem proof bodies while recursively retaining semanti
 | `arklib/kzg-binding-after` | `KZG.CommitmentScheme.binding` | `715 → 18` | **-97.5%** | 140 | 17 |
 | `coarse-degiorgi/CDG-L94` | `CoarseDeGiorgi.Harnack.Iteration` | `371 → 28` | **-92.5%** | 82 | 27 |
 | **Aggregate (194 real projects)** | — | **`35,764 → 1,967`** | **-94.5%** | **3,012** | — |
+
+### 4. `ShadowBench` `shadow-gen` + `SA-Pass` / `SA-Pass_soft` Benchmark (30 Cases · Lean 4.34.1 + DeepSeek)
+
+Evaluated across 30 true Lean 4 reference theorems (15 structurally distinct equivalent candidate reformulations vs. 15 subtly weakened/mutated misaligned candidates), drafting shadow sets automatically with `lean-faith shadow-gen` (`deepseek-chat`, avg **416 tokens/case**) and verifying in the Lean 4.34.1 kernel:
+
+| Metric | Result |
+| --- | --- |
+| **`SA-Pass` Ground-Truth Agreement** | **30 / 30 (100.0%)** |
+| **`shadow-gen` First-Try Kernel Completeness** (`T → S_i` & `∧ S_i → T`) | **28 / 30 (93.3%)** |
+| **Mean `SA-Pass_soft` on Equivalent Reformulations (`n = 15`)** | **1.000** |
+| **Mean `SA-Pass_soft` on Misaligned Mutants (`n = 15`)** | **0.561** |
 
 ```bash
 # Reproduce all benchmarks locally

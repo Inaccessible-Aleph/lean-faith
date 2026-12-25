@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Inaccessible-Aleph/lean-faith",
+  "title": "lean-faith — Lean 4 Semantic Specification Auditor",
+  "description": "Read-only Lean 4 semantic specification auditor MCP server: detects vacuous truths, provably false sorry stubs, totalisation traps, @[csimp] axiom smuggling, Lean Compass review cones, ShadowBench SA-Pass equivalence, and LeanTrail paper coverage.",
+  "version": "1.1.2",
+  "repository": {
+    "url": "https://github.com/Inaccessible-Aleph/lean-faith",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/Inaccessible-Aleph/lean-faith",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "lean-faith",
+      "version": "1.1.2",
+      "runtimeHint": "uvx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

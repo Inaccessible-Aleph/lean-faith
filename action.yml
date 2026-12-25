@@ -66,7 +66,7 @@ inputs:
     required: false
     default: "lean-faith-report.md"
   post-pr-comment:
-    description: "Upsert the Markdown report (with GitHub one-click suggestion blocks) as a PR comment."
+    description: "Upsert the Markdown audit summary (with fix suggestions and review cone) as a top-level PR comment."
     required: false
     default: "false"
   fail-on:
@@ -86,7 +86,7 @@ runs:
   using: "composite"
   steps:
     - name: Install uv
-      uses: astral-sh/setup-uv@v5
+      uses: astral-sh/setup-uv@v10
 
     - name: Run lean-faith
       shell: bash
@@ -139,7 +139,7 @@ runs:
         ARGS+=(--fail-on "${{ inputs.fail-on }}")
         uv run --from "${{ github.action_path }}" lean-faith "$CMD" "${ARGS[@]}"
 
-    - name: Post or update PR comment (with inline suggestion blocks)
+    - name: Post or update PR summary comment (with fix suggestions & review cone)
       if: ${{ always() && inputs.post-pr-comment == 'true' && github.event_name == 'pull_request' }}
       shell: bash
       env:

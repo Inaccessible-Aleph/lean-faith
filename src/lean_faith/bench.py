@@ -926,6 +926,7 @@ def run_leanreviewbench_full(
                 "verdict": verdict.verdict,
                 "model_used": verdict.model,
                 "sci_pred": verdict.sci_category,
+                "missing_context": verdict.missing_context,
                 "summary": (verdict.summary or "")[:360],
                 "outcome": outcome,
                 "tokens": tokens,
