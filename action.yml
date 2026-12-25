@@ -46,7 +46,11 @@ inputs:
     required: false
     default: "true"
   verify-witness:
-    description: "Verify candidate Lean counterexample witnesses via the Lean 4 kernel."
+    description: "Verify & lift candidate Lean counterexample witnesses into kernel-certified refutations (LSG301)."
+    required: false
+    default: "false"
+  suggest-fix:
+    description: "Generate minimal repaired Lean signature + re-audit it through Layers 0-2."
     required: false
     default: "false"
   numeric-check:
@@ -118,6 +122,9 @@ runs:
         fi
         if [ "${{ inputs.verify-witness }}" = "true" ]; then
           ARGS+=(--verify-witness)
+        fi
+        if [ "${{ inputs.suggest-fix }}" = "true" ]; then
+          ARGS+=(--suggest-fix)
         fi
         if [ -n "${{ inputs.sarif-output }}" ]; then
           ARGS+=(--sarif-out "${{ inputs.sarif-output }}")

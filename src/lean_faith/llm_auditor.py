@@ -20,21 +20,23 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from lean_faith.config import ProjectConfig
 from lean_faith.equiv import check_statement_equivalence
 from lean_faith.ir import (
     DeclIR,
     DivergingWitness,
     EquivalenceResult,
     Finding,
+    FixRecheckResult,
     LLMVerdict,
     SCIDimension,
     Severity,
     compact_lean_for_llm,
     render_dealiased_declaration,
 )
-from lean_faith.lean_runner import find_lake_root, run_lean_snippet
 from lean_faith.num_falsifier import run_analytic_numeric_falsifier, should_run_numeric_check
 from lean_faith.providers import ProviderLLMClient, call_provider_json
+from lean_faith.witness_lifter import lift_witness_to_lean_refutation, recheck_suggested_fix
 
 _BLIND_SYSTEM_PROMPT = """You are a literal, ultra-precise Lean 4 semantics translator and algebraic auditor.
 You are given ONLY a compacted Lean 4 declaration snippet (possibly with helper definitions whose names may be masked as LocalDef_1, LocalDef_2, etc.) and deterministic type-trap annotations.
@@ -215,32 +217,6 @@ def _call_openai_json(
     )
 
 
-def _verify_lean_witness_snippet(
-    file_path: Path,
-    witness_code: str,
-    timeout_s: float = 15.0,
-) -> tuple[bool, str]:
-    """FormalRx-CC Lite: verify a candidate Lean 4 counterexample witness with zero sorry."""
-    forbidden = re.compile(r"\b(sorry|admit|axiom|unsafe|implemented_by)\b")
-    if forbidden.search(witness_code):
-        return False, "Rejected witness snippet containing forbidden keyword (sorry/admit/axiom)."
-
-    target = file_path.resolve()
-    lake_root = find_lake_root(target)
-    source_text = target.read_text(encoding="utf-8", errors="replace")
-    full_code = (
-        f"{source_text.rstrip()}\n\n"
-        "set_option maxHeartbeats 50000\n"
-        "set_option maxRecDepth 512\n"
-        f"{witness_code.strip()}\n"
-    )
-    res = run_lean_snippet(full_code, cwd=target.parent, lake_root=lake_root, timeout_s=timeout_s)
-    if res.returncode == 0 and not res.timed_out:
-        return True, f"Verified by Lean 4 kernel in {res.elapsed_ms} ms (0 sorry)."
-    err_excerpt = (res.stderr or res.stdout).strip().splitlines()[:3]
-    return False, f"Kernel witness check did not pass: {' | '.join(err_excerpt)}"
-
-
 def _sci_dim_from_category(cat: str) -> SCIDimension:
     up = (cat or "").strip().upper()
     if up.startswith("S"):
@@ -297,10 +273,12 @@ def run_llm_audit(
     judge_provider: str | None = None,
     dealias: bool = True,
     verify_witness: bool = False,
+    suggest_fix: bool = False,
     numeric_check: bool = True,
     samples: int = 1,
     api_key: str | None = None,
     base_url: str | None = None,
+    project_cfg: ProjectConfig | None = None,
 ) -> tuple[LLMVerdict, list[Finding]]:
     """Execute cost-optimized multi-provider Layer 3 + Layer 3b audit with FormalRx-CC checks."""
     blind_client, norm_model = ProviderLLMClient.create(
@@ -366,6 +344,13 @@ def run_llm_audit(
             return verdict, []
 
         judge_prompt = _build_judge_user_prompt(decl, spec_text, bt_full, prior_findings)
+        if suggest_fix:
+            judge_prompt += (
+                "\n\n### Minimal Correction Requirement (`--suggest-fix`)\n"
+                "If verdict is `MISFORMALIZED` or `SUSPICIOUS`, you MUST provide a minimal, "
+                "syntactically valid repaired Lean 4 proposition in `suggested_lean_signature` "
+                "(preserving existing binder names and types wherever possible)."
+            )
         judge_data, in_b, out_b = _call_openai_json(
             judge_client,
             model=norm_judge_model,
@@ -465,12 +450,19 @@ def run_llm_audit(
     findings: list[Finding] = []
     has_concrete_witness = len(witness.object_description) >= 8
     fix_equiv: EquivalenceResult | None = None
+    fix_recheck: FixRecheckResult | None = None
 
     if verify_witness and raw_verdict in ("SUSPICIOUS", "MISFORMALIZED"):
-        if witness.optional_lean_example:
-            ok, note = _verify_lean_witness_snippet(file_path, witness.optional_lean_example)
-            witness.kernel_verified = ok
-            witness.kernel_check_note = note
+        ok, note, lifted_snippet = lift_witness_to_lean_refutation(
+            decl=decl,
+            file_path=file_path,
+            witness=witness,
+        )
+        witness.kernel_verified = ok
+        witness.kernel_check_note = note
+        if ok and lifted_snippet and not witness.optional_lean_example:
+            witness.optional_lean_example = lifted_snippet
+
         if suggested_sig:
             fix_equiv = check_statement_equivalence(
                 candidate_prop=decl.prettyType,
@@ -486,6 +478,14 @@ def run_llm_audit(
             elif fix_equiv.relation in ("SEPARATED", "WEAKER") and not witness.kernel_verified:
                 witness.kernel_verified = True
                 witness.kernel_check_note = f"Equiv kernel check: {fix_equiv.relation} — {fix_equiv.note}"
+
+    if suggest_fix and raw_verdict in ("SUSPICIOUS", "MISFORMALIZED") and suggested_sig:
+        fix_recheck = recheck_suggested_fix(
+            decl=decl,
+            file_path=file_path,
+            suggested_signature=suggested_sig,
+            project_cfg=project_cfg,
+        )
 
     if raw_verdict in ("SUSPICIOUS", "MISFORMALIZED"):
         if witness.kernel_verified:
@@ -540,6 +540,7 @@ def run_llm_audit(
         summary=summary,
         suggested_lean_signature=suggested_sig if raw_verdict != "ALIGNED" else None,
         fix_equivalence=fix_equiv,
+        fix_recheck=fix_recheck if raw_verdict != "ALIGNED" else None,
         diverging_witness=witness if has_concrete_witness else None,
         prompt_tokens=total_in,
         completion_tokens=total_out,

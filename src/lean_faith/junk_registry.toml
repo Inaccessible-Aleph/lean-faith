@@ -1,0 +1,117 @@
+# Declarative Guard-Aware Junk-Value Registry for Lean 4 & Mathlib 4.
+#
+# Inspired by Guard-Aware Junk-Value Linting (NeurIPS 2026): Lean totalises partial
+# mathematical operators by returning default "junk values" outside their classical domain.
+# Each entry declares exact constant names (or short suffixes), expected guard predicates
+# in hypotheses, and whether complete-lattice domains (ENNReal/EReal/WithTop/WithBot)
+# downgrade severity to informational.
+#
+# Users can add custom domain-specific entries in `lean-faith.toml` under `[[junk_values]]`.
+
+[[entry]]
+id = "real_log_sign"
+rule_id = "LSG007"
+severity = "warn"
+sci_dimension = "I"
+sci_category = "I-DomainTruncationCoercion"
+constants = ["Real.log"]
+guard_constants = ["Pos", "Set.Ioi"]
+guard_patterns = ["0\\s*<", ">\\s*0", "0\\s*<=", "0\\s*≤", "≥\\s*0", "Ioi\\s+0"]
+title = "Real.log used without positivity guard (returns 0 at 0 and log |x| for x < 0)"
+detail = "`Real.log` in Mathlib returns `0` at `0` and `log |x|` on negative inputs. Ensure a positivity premise (`0 < x`) is stated if intended."
+
+[[entry]]
+id = "real_sqrt_sign"
+rule_id = "LSG007"
+severity = "warn"
+sci_dimension = "I"
+sci_category = "I-DomainTruncationCoercion"
+constants = ["Real.sqrt"]
+guard_constants = ["NNReal", "Pos"]
+guard_patterns = ["0\\s*≤", "0\\s*<=", "≥\\s*0", "0\\s*<", ">\\s*0"]
+title = "Real.sqrt used without non-negativity guard (clamps negative inputs to 0)"
+detail = "`Real.sqrt x` evaluates to `0` for all `x ≤ 0`. Add an explicit `0 ≤ x` premise if non-negativity is intended."
+
+[[entry]]
+id = "int_tonat_floor_clamp"
+rule_id = "LSG007"
+severity = "warn"
+sci_dimension = "I"
+sci_category = "I-DomainTruncationCoercion"
+constants = ["Int.toNat", "Nat.floor", "Int.natAbs"]
+guard_constants = ["Pos"]
+guard_patterns = ["0\\s*≤", "0\\s*<=", "≥\\s*0", "0\\s*<", ">\\s*0"]
+title = "Truncating coercion (`Int.toNat` / `Nat.floor`) used without sign guard"
+detail = "Truncating coercions silently clamp negative values to `0` (or take absolute value). Confirm the intended domain sign constraint is stated."
+
+[[entry]]
+id = "deriv_fderiv_junk"
+rule_id = "LSG011"
+severity = "warn"
+sci_dimension = "C"
+sci_category = "C-MissingDifferentiability"
+constants = ["deriv", "fderiv", "derivWithin", "fderivWithin"]
+guard_constants = [
+  "Differentiable", "DifferentiableAt", "DifferentiableOn", "DifferentiableWithinAt",
+  "HasDerivAt", "HasDerivWithinAt", "HasFDerivAt", "HasFDerivWithinAt",
+  "ContDiff", "ContDiffAt", "ContDiffOn", "ContDiffWithinAt",
+  "AnalyticAt", "AnalyticOn", "MDifferentiable"
+]
+guard_patterns = ["Differentiable", "HasDeriv", "HasFDeriv", "ContDiff"]
+title = "Derivative operator (`deriv`/`fderiv`) used without differentiability premise"
+detail = "In Mathlib, `deriv f x` and `fderiv 𝕜 f x` evaluate to `0` whenever `f` is not differentiable at `x`. Add a `DifferentiableAt`/`HasDerivAt`/`ContDiff` hypothesis unless zero-by-junk is intentional."
+
+[[entry]]
+id = "tprod_junk"
+rule_id = "LSG012"
+severity = "high"
+sci_dimension = "C"
+sci_category = "C-MissingMultipliability"
+constants = ["tprod", "MeasureTheory.tprod"]
+guard_constants = ["Multipliable", "HasProd", "Finite", "Fintype", "Set.Finite"]
+guard_patterns = ["Multipliable", "HasProd", "Finite", "Fintype"]
+title = "Infinite product (`tprod`) used without `Multipliable` / finiteness premise"
+detail = "`tprod` (`∏' i, f i`) returns the junk default `1` (not `0`!) whenever the product fails to converge. Add a `Multipliable` or finiteness premise."
+
+[[entry]]
+id = "bochner_integral_junk"
+rule_id = "LSG013"
+severity = "warn"
+sci_dimension = "C"
+sci_category = "C-MissingIntegrability"
+constants = ["MeasureTheory.integral", "intervalIntegral.intervalIntegral"]
+guard_constants = [
+  "MeasureTheory.Integrable", "Integrable", "IntegrableOn", "IntervalIntegrable",
+  "HasIntegral", "ContinuousOn", "Continuous", "CompactSpace", "IsCompact", "MemLp", "MeasureTheory.MemLp"
+]
+guard_patterns = ["Integrable", "IntervalIntegrable", "ContinuousOn", "MemLp"]
+title = "Bochner/interval integral used without integrability premise"
+detail = "In Mathlib, `∫ x, f x ∂μ` returns `0` whenever `f` is not integrable. Confirm that an `Integrable`/`IntervalIntegrable` hypothesis is present so non-integrable functions cannot satisfy the bound trivially."
+
+[[entry]]
+id = "real_ssup_sinf_junk"
+rule_id = "LSG003"
+severity = "high"
+sci_dimension = "C"
+sci_category = "C-MissingBoundedness"
+constants = ["Real.sSup", "Real.sInf", "sSup", "sInf", "iSup", "iInf", "tsum"]
+guard_constants = [
+  "BddAbove", "BddBelow", "Summable", "HasSum", "Finite", "Fintype", "Set.Finite",
+  "IsCompact", "Bornology.IsBounded", "IsBounded"
+]
+guard_patterns = ["BddAbove", "BddBelow", "Summable", "HasSum", "IsCompact", "IsBounded"]
+complete_lattice_exempt = true
+title = "Supremum/infimum/tsum used without boundedness or summability premise"
+detail = "Operators like `sSup`, `iSup`, `sInf`, `iInf`, `Real.sSup`, `Real.sInf`, and `tsum` return a junk default value (`0` on `ℝ`) when unbounded, empty, or non-summable."
+
+[[entry]]
+id = "panic_default_getters"
+rule_id = "LSG014"
+severity = "warn"
+sci_dimension = "I"
+sci_category = "I-PanicDefaultValue"
+constants = ["List.head!", "List.get!", "List.getLast!", "Array.get!", "Option.get!"]
+guard_constants = ["Ne", "LT.lt", "Option.isSome"]
+guard_patterns = ["≠\\s*\\[\\]", "isSome", "length", "size", "0\\s*<", "<\\s*"]
+title = "Panicking/default-returning getter (`head!`/`get!`) used without bounds/nonempty guard"
+detail = "Bang-suffixed getters (`List.head!`, `Array.get!`, `Option.get!`) evaluate to `Inhabited.default` on empty/out-of-bounds inputs in Lean's logic. Prefer total proof-carrying indexing (`xs[i]`, `head`) or add an explicit bounds/nonempty guard."

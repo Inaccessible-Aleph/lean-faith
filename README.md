@@ -31,9 +31,9 @@ theorem vacuous_bounds (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
 | Layer | Mechanism | Cost | What It Catches |
 | --- | --- | --- | --- |
 | **Layer 0** | Zero-Mathlib Lean 4 metaprogramming ([Extract.lean](src/lean_faith/lean_probe/Extract.lean): `runFrontend` + `importModules`, auto-cached native binary, multi-core parallel batching) + **Static Transitive Dependency-Closure Slicer** ([dep_slicer.py](src/lean_faith/dep_slicer.py)) | 0 tokens | Exact kernel `Expr`, `Not`-safe binder decomposition, `Nat.sub`/`HDiv` operand extraction, transitive axiom audit, local `def` closure + `LocalDef_k` de-aliasing, full Unicode/subscript/prime identifiers, `section`/`namespace` scope-stack tracking, multiline `variable` continuations & import-graph BFS |
-| **Layer 1** | 9 deterministic rules (`LSG001`–`LSG009`, mapped to **FormalRx SCI** taxonomy) + `lean-faith.toml` & inline `-- lean-faith: ignore` + optional `axiom-audit --json` & `SafeVerify` gates | 0 tokens | Unguarded `Nat.sub`, division by zero, unbounded `sSup`/`iSup`/`tsum`, ghost binders, unused proof hyps, shadowed local `def`s, `Int.toNat`/`Real.sqrt` clamping, `Nat` non-negativity tautologies (`LSG008`), and non-standard/compiler-trust axioms (`LSG009`) |
+| **Layer 1** | 14 deterministic rules (`LSG001`–`LSG014`, mapped to **FormalRx SCI** taxonomy) backed by a **declarative Guard-Aware Junk-Value Registry** ([junk_registry.toml](src/lean_faith/junk_registry.toml), extensible via `lean-faith.toml`) + `LSG010` `@[csimp]`/`@[implemented_by]` TCB-expansion audit + optional `axiom-audit`, `SafeVerify` & **`lake comparator` (`nanoda`)** gates | 0 tokens | Unguarded `Nat.sub`, div-by-0, `sSup`/`tsum`, `Real.log`/`sqrt`, `deriv`/`fderiv`, `tprod`, Bochner `integral`, panicking `head!`/`get!`, ghost binders, unused hyps, shadowed `def`s, `Nat` non-negativity tautologies, untrusted axioms, and **`@[csimp]`/`@[implemented_by]` + `native_decide` axiom smuggling (`LSG010`)** |
 | **Layer 2** | Single-process batched `#print axioms` probes (`LSG201`–`LSG207`) + `.olean` `import` reuse + auto-detected `Plausible` (`LSG204`) + **`BEq+` / ShadowBench SA-Pass Equivalence Engine (`lean-faith equiv`)** | 0 tokens | Vacuous premises (`LSG201`), pre-proof falsifiability (`LSG202`), no-hypothesis triviality (`LSG203`), Plausible shrunk counterexamples (`LSG204`), leave-one-out redundant hypotheses (`LSG205`), machine-proved reachable `Nat.sub`/div-by-0 traps (`LSG206`), and PR statement weakening (`LSG207`) |
-| **Layer 3 + 3b** | **Provider-Agnostic Asymmetric 2-Call Hybrid** (OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama, or any OpenAI-compatible `--base-url`) + docstring-isolated Blind Back-Translation + **Hardened Sandboxed Python Numerical Falsifier (`num_falsifier.py`)** + `--verify-witness` | On-demand (cached) | Contravariant quantifier-scope traps (`S-QuantifierScope`), model-erasing over-abstraction (`C-IncompleteFormalization`), unmentioned extra typeclass restrictions (`C-ExtraHypothesis`), deep analytic/contour-integral sign bugs (via AST-guarded, env-scrubbed, resource-limited `-I -S` numerical verification). Proof-body edits (`:= by ...`) hit SHA-256 cache for **0 tokens**. |
+| **Layer 3 + 3b** | **Provider-Agnostic Asymmetric 2-Call Hybrid** (OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama, or any OpenAI-compatible `--base-url`) + docstring-isolated Blind Back-Translation + **Hardened Sandboxed Python Numerical Falsifier (`num_falsifier.py`)** + **Kernel Refutation Lifter (`--verify-witness`)** + **Minimal Correction L0–2 Re-Audit (`--suggest-fix`)** | On-demand (cached) | Contravariant quantifier-scope traps (`S-QuantifierScope`), model-erasing over-abstraction (`C-IncompleteFormalization`), unmentioned extra typeclass restrictions (`C-ExtraHypothesis`), deep analytic/contour-integral sign bugs, kernel-certified lifted refutations (`LSG301`), and L0–2 verified minimal signature diffs. Proof-body edits (`:= by ...`) hit SHA-256 cache for **0 tokens**. |
 
 ---
 
@@ -130,6 +130,12 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG007` | L1 Static | `warn` | `I-DomainTruncationCoercion` | `Int.toNat`, `Real.sqrt`, `Real.log`, or `floor` without non-negativity guard |
 | `LSG008` | L1 Static | `high` | `S-NatNonnegTautology` / `S-SyntacticTautology` | Trivially true `0 ≤ e` on `Nat` or syntactic tautology (`True`, `x = x`, `P ↔ P`) |
 | `LSG009` | L1 Static | `critical` | `H-UntrustedAxioms` | Transitive dependency on non-standard or compiler-trust axioms (`Lean.ofReduceBool`, custom `axiom`) |
+| `LSG010` | L1 Static | `critical` / `high` | `H-CSimpAxiomSmuggling` / `H-TCBExpansion` | Project-local `@[csimp]`, `@[implemented_by]`, `@[extern]`, or `unsafe`/`partial` in transitive closure; **`critical`** if hiding `sorryAx`/untrusted axioms or co-occurring with `native_decide` |
+| `LSG011` | L1 Registry | `warn` | `C-MissingDifferentiability` | `deriv`/`fderiv`/`derivWithin`/`fderivWithin` without `DifferentiableAt`/`HasDerivAt`/`ContDiff` guard (returns `0` when non-differentiable) |
+| `LSG012` | L1 Registry | `high` | `C-MissingMultipliability` | Infinite product `tprod` without `Multipliable`/`HasProd`/`Finite` guard (returns junk `1` when divergent) |
+| `LSG013` | L1 Registry | `warn` | `C-MissingIntegrability` | Bochner/interval `MeasureTheory.integral` without `Integrable`/`ContinuousOn`/`MemLp` guard (returns `0` when non-integrable) |
+| `LSG014` | L1 Registry | `warn` | `I-PanicDefaultValue` | Bang getters (`List.head!`, `List.get!`, `Array.get!`, `Option.get!`) without nonempty/bounds guard |
+| `EXT-COMPARATOR` | External | `critical` | `H-IndependentKernelFailure` | External `lake comparator` / `nanoda` Rust independent kernel replay rejection (`--comparator-config`) |
 | `LSG201` | L2 Kernel | `critical` | `I-VacuousTruth` | Kernel proved premises imply `False` (`Not`-safe; skips legitimate `¬ P` / `→ False` theorems) |
 | `LSG202` | L2 Kernel | `critical` | `S-ProvablyFalse` | Kernel proved negation of a `sorry` stub (statement is provably false before proof search!) |
 | `LSG203` | L2 Kernel | `high` | `C-TrivialWithoutHyps` | Kernel proved conclusion directly after stripping all `Prop` hypotheses |
@@ -159,6 +165,17 @@ exclude = ["Archive/**", "Scratch/**"]
 [probes]
 enable_plausible = true
 timeout_seconds = 15
+
+# Optional: add custom domain-specific Guard-Aware junk-value rules
+[[junk_values]]
+id = "custom_partial_op"
+rule_id = "LSG099"
+severity = "warn"
+sci_dimension = "I"
+sci_category = "I-CustomJunkValue"
+constants = ["MyLib.partialDiv"]
+guard_constants = ["MyLib.Valid"]
+title = "MyLib.partialDiv used without MyLib.Valid guard"
 ```
 
 ```lean
@@ -175,7 +192,7 @@ theorem nat_div_zero_identity (n : Nat) : n / 0 = 0 := by simp
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v0.8.2
+- uses: Inaccessible-Aleph/lean-faith@v0.9.0
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating
@@ -220,7 +237,7 @@ Measured directly via `Extract.lean --mode olean` + Layer 1 rules (`LSG001`–`L
 | `Init.Data.List.Lemmas` | 709 | 0 (0.0%) | 0 (0.0%) | 15 (2.1%) | `LSG001`: 25 |
 | `Init.Data.Nat.Basic` _(defines `Nat.sub` identities)_ | 312 | 0 (0.0%) | 0 (0.0%) | 35 (11.2%) | `LSG001`: 75 |
 | `Init.Data.Nat.Div.Basic` _(defines `Nat.div` identities)_ | 68 | 0 (0.0%) | 0 (0.0%) | 28 (41.2%) | `LSG002`: 23, `LSG001`: 16 |
-| **Total Production Corpus** | **2,832** | **0 (0.00%)** | **1 (0.04%)** | **94 (3.32%)** | **`LSG005`: 0, `LSG009`: 0** |
+| **Total Production Corpus (`v0.9.0`, `LSG001`–`LSG014`)** | **2,832** | **0 (0.00%)** | **1 (0.04%)** | **118 (4.17%)** | **`LSG005`: 0, `LSG009`: 0, `LSG010`: 0** |
 
 **Key takeaway for CI maintainers**:
 - `fail-on: critical` yields **0.00% false positives** (`0 / 2,832`), and `fail-on: high` yields **0.04%** (`1 / 2,832`).

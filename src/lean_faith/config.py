@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from lean_faith.ir import Severity
+from lean_faith.junk_registry import JunkValueRule, parse_junk_rule_dict
 
 _INLINE_IGNORE_RE = re.compile(
     r"--\s*lean-faith:\s*ignore(?P<scope>-file|-all)?(?P<rules>[^;\r\n]*)",
@@ -30,6 +31,7 @@ class ProjectConfig:
     exclude_globs: list[str] = field(default_factory=list)
     enable_plausible: bool = True
     probe_timeout_s: float = 15.0
+    custom_junk_rules: list[JunkValueRule] = field(default_factory=list)
     source_path: Path | None = None
 
     def is_path_excluded(self, file_path: Path, base_dir: Path | None = None) -> bool:
@@ -82,6 +84,13 @@ def load_project_config(start_path: Path, explicit_config: Path | None = None) -
     enable_plausible = bool(probes_tbl.get("enable_plausible", True))
     probe_timeout = float(probes_tbl.get("timeout_seconds", 15.0))
 
+    custom_junk: list[JunkValueRule] = []
+    for entry in raw.get("junk_values") or []:
+        if isinstance(entry, dict):
+            parsed = parse_junk_rule_dict(entry)
+            if parsed is not None:
+                custom_junk.append(parsed)
+
     return ProjectConfig(
         disabled_rules=disabled,
         severity_overrides=sev_overrides,
@@ -89,6 +98,7 @@ def load_project_config(start_path: Path, explicit_config: Path | None = None) -
         exclude_globs=excludes,
         enable_plausible=enable_plausible,
         probe_timeout_s=probe_timeout,
+        custom_junk_rules=custom_junk,
         source_path=cfg_path,
     )
 

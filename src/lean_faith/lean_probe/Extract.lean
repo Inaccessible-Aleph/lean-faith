@@ -48,6 +48,13 @@ structure AstSignals where
   conclusionIsNatNonneg : Bool
   conclusionIsTautology : Bool
   untrustedAxioms : Array String
+  usedConstants : Array String
+  premiseConstants : Array String
+  implementedByDecls : Array String
+  csimpDecls : Array String
+  localExternDecls : Array String
+  unsafeDecls : Array String
+  csimpSmuggledAxioms : Array String
   deriving ToJson
 
 structure DeclIR where
@@ -490,8 +497,97 @@ private def isSyntacticTautology (concl : Expr) : Bool :=
 private def trustedAxioms : List String :=
   ["propext", "Classical.choice", "Quot.sound", "sorryAx"]
 
+private def strictFoundationalAxioms : List String :=
+  ["propext", "Classical.choice", "Quot.sound"]
+
 private def filterUntrustedAxioms (axioms : Array String) : Array String :=
   axioms.filter fun ax => !trustedAxioms.contains ax
+
+private structure TcbSignals where
+  implementedByDecls : Array String := #[]
+  csimpDecls : Array String := #[]
+  localExternDecls : Array String := #[]
+  unsafeDecls : Array String := #[]
+  csimpSmuggledAxioms : Array String := #[]
+
+private partial def collectTcbSignals
+    (env : Environment)
+    (extraRoots : List Name)
+    (root : Name) : TcbSignals := Id.run do
+  let csimpMap := (Compiler.CSimp.ext.getState env).map
+  let mut visited : Std.HashSet Name := {}
+  let mut stack : Array Name := #[root]
+  let mut implBy : Std.HashSet String := {}
+  let mut csimpSet : Std.HashSet String := {}
+  let mut externSet : Std.HashSet String := {}
+  let mut unsafeSet : Std.HashSet String := {}
+  let mut smuggled : Std.HashSet String := {}
+  while !stack.isEmpty do
+    let curr := stack.back!
+    stack := stack.pop
+    if visited.contains curr then
+      continue
+    visited := visited.insert curr
+
+    let currIsLocal := isLocalDecl env extraRoots curr
+
+    -- Check @[implemented_by target] (also catches `partial def` via `_unsafe_rec`)
+    if let some impName := Compiler.getImplementedBy? env curr then
+      if currIsLocal || isLocalDecl env extraRoots impName then
+        implBy := implBy.insert s!"{curr} -> {impName}"
+        let impAxioms := collectAxioms env impName
+        for ax in impAxioms do
+          if !strictFoundationalAxioms.contains ax then
+            smuggled := smuggled.insert s!"{impName}: {ax}"
+        if !visited.contains impName then
+          stack := stack.push impName
+
+    -- Check @[csimp] replacement rules (catches csimp + native_decide axiom smuggling)
+    if let some entry := csimpMap.find? curr then
+      let entryIsLocal :=
+        currIsLocal || isLocalDecl env extraRoots entry.thmName || isLocalDecl env extraRoots entry.toDeclName
+      if entryIsLocal then
+        csimpSet := csimpSet.insert s!"{curr} -> {entry.toDeclName} (via {entry.thmName})"
+        for targetDecl in #[entry.thmName, entry.toDeclName] do
+          let subAxioms := collectAxioms env targetDecl
+          for ax in subAxioms do
+            if !strictFoundationalAxioms.contains ax then
+              smuggled := smuggled.insert s!"{targetDecl}: {ax}"
+          if !visited.contains targetDecl then
+            stack := stack.push targetDecl
+
+    -- Check project-local @[extern]
+    if currIsLocal && isExtern env curr then
+      externSet := externSet.insert curr.toString
+
+    match env.find? curr with
+    | some cinfo =>
+      if currIsLocal && cinfo.isUnsafe then
+        unsafeSet := unsafeSet.insert curr.toString
+      -- Traverse transitive dependencies (walk into local decls and direct roots)
+      if curr == root || currIsLocal then
+        for c in cinfo.type.getUsedConstants do
+          if !visited.contains c then stack := stack.push c
+        if let some v := cinfo.value? (allowOpaque := true) then
+          for c in v.getUsedConstants do
+            if !visited.contains c then stack := stack.push c
+    | none => pure ()
+
+  return {
+    implementedByDecls := implBy.toArray.qsort (· < ·)
+    csimpDecls := csimpSet.toArray.qsort (· < ·)
+    localExternDecls := externSet.toArray.qsort (· < ·)
+    unsafeDecls := unsafeSet.toArray.qsort (· < ·)
+    csimpSmuggledAxioms := smuggled.toArray.qsort (· < ·)
+  }
+
+private def collectUniqueConstants (exprs : Array Expr) : Array String := Id.run do
+  let mut seen : Std.HashSet String := {}
+  for e in exprs do
+    for c in e.getUsedConstants do
+      if !c.isInternal && !c.isInternalDetail then
+        seen := seen.insert c.toString
+  return seen.toArray.qsort (· < ·)
 
 private def inspectDeclaration
     (env : Environment)
@@ -520,13 +616,18 @@ private def inspectDeclaration
   let unusedHyps := detectUnusedProofHyps env bindersFull proofOpt usesSorry
   let (hasSupBound, hasNatOrder) := checkPremiseSignals bindersFull
   let (localDefs, localBodies) ← collectLocalDefs env extraRoots cinfo.type.getUsedConstants
+  let tcb := collectTcbSignals env extraRoots name
+  let usedConsts := collectUniqueConstants (#[cinfo.type] ++ localBodies)
+  let premiseExprs := bindersFull.filterMap fun (_, binfo, dom) =>
+    if binfo.isProp then some dom else none
+  let premiseConsts := collectUniqueConstants premiseExprs
   let mut scanSt : ScanState := {}
   scanSt ← scanExpr cinfo.type scanSt
   for b in localBodies do
     scanSt ← scanExpr b scanSt
   let binderIRs := bindersFull.map fun (_, b, _) => b
   return {
-    schemaVersion := "0.3"
+    schemaVersion := "0.4"
     declName := name.toString
     kind := kind
     usesSorry := usesSorry
@@ -552,6 +653,13 @@ private def inspectDeclaration
       conclusionIsNatNonneg := conclIsNatNonneg
       conclusionIsTautology := conclIsTaut
       untrustedAxioms := untrusted
+      usedConstants := usedConsts
+      premiseConstants := premiseConsts
+      implementedByDecls := tcb.implementedByDecls
+      csimpDecls := tcb.csimpDecls
+      localExternDecls := tcb.localExternDecls
+      unsafeDecls := tcb.unsafeDecls
+      csimpSmuggledAxioms := tcb.csimpSmuggledAxioms
     }
   }
 

@@ -155,6 +155,12 @@ def render_markdown(report: AuditReport) -> str:
                     r.llm_verdict.suggested_lean_signature,
                     "```",
                 ])
+                if r.llm_verdict.fix_recheck and r.llm_verdict.fix_recheck.ran:
+                    rc = r.llm_verdict.fix_recheck
+                    badge = "L0-2 VERIFIED CLEAN" if rc.l0_2_clean else ("COMPILES WITH WARNINGS" if rc.compiles else "FAILED TO COMPILE")
+                    lines.append(f"- **Fix L0-2 Re-Audit**: `{badge}` — {rc.note}")
+                    if rc.unified_diff:
+                        lines.extend(["```diff", rc.unified_diff, "```"])
         if r.local_defs:
             lines.append("- **Expanded Local Definitions**:")
             for d in r.local_defs:

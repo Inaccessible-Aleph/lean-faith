@@ -18,7 +18,7 @@ from lean_faith.config import (
     parse_inline_suppressions,
 )
 from lean_faith.dynamic_probes import run_dynamic_probes_batch
-from lean_faith.ecosystem import run_axiom_audit_gate, run_safeverify_gate
+from lean_faith.ecosystem import run_axiom_audit_gate, run_comparator_gate, run_safeverify_gate
 from lean_faith.equiv import check_statement_equivalence
 from lean_faith.ir import (
     AuditReport,
@@ -56,12 +56,15 @@ class AuditConfig:
     base_url: str | None = None
     dealias: bool = True
     verify_witness: bool = False
+    suggest_fix: bool = False
     numeric_check: bool = True
     samples: int = 1
     use_cache: bool = True
     cache_dir: Path | None = None
     with_axiom_audit: bool = False
     safeverify_spec: Path | None = None
+    comparator_config: Path | None = None
+    comparator_paranoid: bool = False
     check_diff_equiv: bool = True
     probe_timeout_s: float | None = None
     extract_timeout_s: float = 90.0
@@ -145,7 +148,7 @@ def _audit_extracted_file(
     for decl, spec_text, spec_source, fp in active_decls:
         lifecycle = "pre-proof" if decl.usesSorry else "post-proof"
         findings: list[Finding] = []
-        findings.extend(evaluate_static_rules(decl))
+        findings.extend(evaluate_static_rules(decl, custom_junk_rules=project_cfg.custom_junk_rules))
         probe_summary, probe_findings = batch_probes[decl.declName]
         findings.extend(probe_findings)
 
@@ -213,8 +216,10 @@ def _audit_extracted_file(
                     base_url=cfg.base_url,
                     dealias=cfg.dealias,
                     verify_witness=cfg.verify_witness,
+                    suggest_fix=cfg.suggest_fix,
                     numeric_check=cfg.numeric_check,
                     samples=cfg.samples,
+                    project_cfg=project_cfg,
                 )
                 findings.extend(llm_findings)
                 if cache and cfg.use_cache:
@@ -271,6 +276,15 @@ def _attach_external_gates(report: AuditReport, target_path: Path, cfg: AuditCon
 
     if cfg.safeverify_spec is not None and target_path.is_file():
         pairs, note = run_safeverify_gate(cfg.safeverify_spec, target_path, lake_root)
+        report.external_gate_notes.append(note)
+        _merge(pairs)
+
+    if cfg.comparator_config is not None:
+        pairs, note = run_comparator_gate(
+            cfg.comparator_config,
+            lake_root,
+            paranoid=cfg.comparator_paranoid,
+        )
         report.external_gate_notes.append(note)
         _merge(pairs)
 

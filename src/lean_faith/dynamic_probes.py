@@ -44,8 +44,15 @@ class _ProbeSpec:
     meta_label: str = ""
 
 
+_VALID_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*$")
+
+
 def _format_binder(name: str, ty: str, kind: str) -> str:
-    clean_name = name if name and not name.startswith("✝") else "_"
+    clean_name = (
+        name
+        if name and not name.startswith(("✝", "[")) and _VALID_IDENT_RE.match(name)
+        else "_"
+    )
     if kind == "implicit":
         return f"{{{clean_name} : {ty}}}"
     if kind == "strict_implicit":

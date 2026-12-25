@@ -161,3 +161,80 @@ def run_safeverify_gate(
         if tmp_path is not None and tmp_path.exists():
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
+
+
+def parse_comparator_output(stdout: str, stderr: str, returncode: int) -> list[tuple[str, Finding]]:
+    """Parse `lake comparator` / `nanoda` replay output into `(decl_name, Finding)` pairs."""
+    if returncode == 0:
+        return []
+    combined = (stderr + "\n" + stdout).strip()
+    excerpt_lines = [ln.strip() for ln in combined.splitlines() if ln.strip()][-6:]
+    evidence = " | ".join(excerpt_lines)[:400] if excerpt_lines else f"exit code {returncode}"
+    return [
+        (
+            "<comparator>",
+            Finding(
+                rule_id="EXT-COMPARATOR",
+                layer="L1-static",
+                severity=Severity.CRITICAL,
+                sci_dimension=SCIDimension.HYGIENE,
+                sci_category="H-IndependentKernelFailure",
+                title="External `lake comparator` / `nanoda` independent kernel check failed",
+                detail=(
+                    "Independent kernel replay (`lake comparator` / `nanoda`) rejected the "
+                    "solution environment, axioms, or declaration equivalence."
+                ),
+                evidence=evidence,
+                machine_verified=True,
+            ),
+        )
+    ]
+
+
+def run_comparator_gate(
+    config_path: Path,
+    project_dir: Path,
+    paranoid: bool = False,
+    timeout_s: float = 180.0,
+) -> tuple[list[tuple[str, Finding]], str]:
+    """Invoke `lake comparator --config=<config.json>` (Lean 4.35+, fallback `lake exe comparator`)."""
+    if shutil.which("lake") is None:
+        return [], "comparator skipped: `lake` not found on PATH."
+    cfg_abs = config_path.resolve()
+    if not cfg_abs.is_file():
+        return [], f"comparator skipped: config file not found ({cfg_abs})."
+
+    cmd = ["lake", "comparator", f"--config={cfg_abs}"]
+    if paranoid:
+        cmd.append("--paranoid")
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(project_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+        # Fallback for Lean < 4.35 where comparator is a standalone Lake executable
+        combined_err = (proc.stderr or "") + (proc.stdout or "")
+        if proc.returncode != 0 and "unknown command 'comparator'" in combined_err.lower():
+            fallback_cmd = ["lake", "exe", "comparator", str(cfg_abs)]
+            proc = subprocess.run(
+                fallback_cmd,
+                cwd=str(project_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+            )
+    except Exception as exc:
+        return [], f"comparator failed to run: {exc}"
+
+    findings = parse_comparator_output(proc.stdout, proc.stderr, proc.returncode)
+    if proc.returncode == 0:
+        mode_tag = " (--paranoid)" if paranoid else ""
+        return [], f"comparator{mode_tag}: PASS (independent kernel replay verified)."
+    return findings, f"comparator: FAILED (exit {proc.returncode})."

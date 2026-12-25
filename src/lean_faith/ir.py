@@ -78,6 +78,13 @@ class AstSignals(BaseModel):
     conclusionIsNatNonneg: bool = False
     conclusionIsTautology: bool = False
     untrustedAxioms: list[str] = Field(default_factory=list)
+    usedConstants: list[str] = Field(default_factory=list)
+    premiseConstants: list[str] = Field(default_factory=list)
+    implementedByDecls: list[str] = Field(default_factory=list)
+    csimpDecls: list[str] = Field(default_factory=list)
+    localExternDecls: list[str] = Field(default_factory=list)
+    unsafeDecls: list[str] = Field(default_factory=list)
+    csimpSmuggledAxioms: list[str] = Field(default_factory=list)
 
 
 class DeclIR(BaseModel):
@@ -159,6 +166,17 @@ class DivergingWitness(BaseModel):
     kernel_check_note: str | None = None
 
 
+class FixRecheckResult(BaseModel):
+    """Result of re-auditing a Layer 3 minimal suggested fix through Layers 0-2."""
+
+    ran: bool = False
+    compiles: bool = False
+    l0_2_clean: bool = False
+    remaining_findings: list[str] = Field(default_factory=list)
+    unified_diff: str = ""
+    note: str = ""
+
+
 class LLMVerdict(BaseModel):
     ran: bool = False
     cached: bool = False
@@ -171,6 +189,7 @@ class LLMVerdict(BaseModel):
     summary: str = ""
     suggested_lean_signature: str | None = None
     fix_equivalence: EquivalenceResult | None = None
+    fix_recheck: FixRecheckResult | None = None
     diverging_witness: DivergingWitness | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -200,7 +219,7 @@ class DeclAuditResult(BaseModel):
 
 class AuditReport(BaseModel):
     tool: str = "lean-faith"
-    version: str = "0.8.2"
+    version: str = "0.9.0"
     lean_version: str = ""
     target: str
     results: list[DeclAuditResult] = Field(default_factory=list)

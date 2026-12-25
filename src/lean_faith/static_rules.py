@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 
 from lean_faith.ir import DeclIR, Finding, SCIDimension, Severity
+from lean_faith.junk_registry import JunkValueRule, evaluate_junk_registry
 
-_COMPLETE_LATTICE_HINTS = ("ENNReal", "EReal", "WithTop", "WithBot")
+_COMPILER_TRUST_AXIOMS = frozenset({"Lean.ofReduceBool", "Lean.trustCompiler"})
 
 
 def _has_denom_guard(decl: DeclIR, denom_pretty: str) -> bool:
@@ -36,22 +37,11 @@ def _has_denom_guard(decl: DeclIR, denom_pretty: str) -> bool:
     return False
 
 
-def _has_nonneg_or_pos_guard(decl: DeclIR) -> bool:
-    for b in decl.binders:
-        if not b.isProp:
-            continue
-        t = b.prettyType
-        if any(tok in t for tok in ("0 ≤", "0 <", "≥ 0", "> 0", "0 <=")):
-            return True
-    return False
-
-
-def _mentions_complete_lattice_domain(decl: DeclIR) -> bool:
-    return any(tok in decl.prettyType for tok in _COMPLETE_LATTICE_HINTS)
-
-
-def evaluate_static_rules(decl: DeclIR) -> list[Finding]:
-    """Run Layer 1 deterministic rules LSG001-LSG007 over a DeclarationIR."""
+def evaluate_static_rules(
+    decl: DeclIR,
+    custom_junk_rules: list[JunkValueRule] | tuple[JunkValueRule, ...] = (),
+) -> list[Finding]:
+    """Run Layer 1 deterministic rules (LSG001-LSG014 + custom Guard-Aware junk registry)."""
     findings: list[Finding] = []
     sig = decl.astSignals
 
@@ -116,25 +106,8 @@ def evaluate_static_rules(decl: DeclIR) -> list[Finding]:
             )
         )
 
-    # LSG003: Unbounded sSup / iSup / sInf / iInf / tsum
-    if sig.unboundedSupInf and not sig.hasSupBoundHyp:
-        sev = Severity.INFO if _mentions_complete_lattice_domain(decl) else Severity.HIGH
-        findings.append(
-            Finding(
-                rule_id="LSG003",
-                layer="L1-static",
-                severity=sev,
-                sci_dimension=SCIDimension.CONSTRAINT,
-                sci_category="C-MissingBoundedness",
-                title="Supremum/infimum/tsum used without boundedness or summability premise",
-                detail=(
-                    "Operators like `sSup`, `iSup`, `sInf`, `iInf`, and `tsum` return a junk "
-                    "default value (`0` on `ℝ`) when unbounded or non-summable. Add `BddAbove`, "
-                    "`BddBelow`, `Summable`, or `Finite` premises if intended."
-                ),
-                evidence=", ".join(sig.unboundedSupInf),
-            )
-        )
+    # LSG003, LSG007, LSG011-LSG014 + custom user rules via declarative Guard-Aware Junk-Value Registry
+    findings.extend(evaluate_junk_registry(decl, custom_rules=custom_junk_rules))
 
     # LSG004: Unused explicit non-Prop type binder (ghost quantifier variable)
     if sig.unusedTypeBinders:
@@ -194,25 +167,6 @@ def evaluate_static_rules(decl: DeclIR) -> list[Finding]:
             )
         )
 
-    # LSG007: Domain-restricted / truncating coercions without non-negativity guard
-    if sig.suspiciousCoercions and not _has_nonneg_or_pos_guard(decl):
-        findings.append(
-            Finding(
-                rule_id="LSG007",
-                layer="L1-static",
-                severity=Severity.WARN,
-                sci_dimension=SCIDimension.IMPLEMENTATION,
-                sci_category="I-DomainTruncationCoercion",
-                title="Truncating coercion or domain-restricted function without sign guard",
-                detail=(
-                    "Functions such as `Int.toNat`, `Real.sqrt`, `Real.log`, or `Nat.floor` "
-                    "silently clamp negative inputs to `0` in Lean. Confirm the intended domain "
-                    "constraint is explicitly stated."
-                ),
-                evidence=", ".join(sig.suspiciousCoercions),
-            )
-        )
-
     # LSG008: Tautological conclusion or trivially true Nat non-negativity (0 ≤ n / n ≥ 0 on Nat)
     if sig.conclusionIsNatNonneg:
         findings.append(
@@ -264,6 +218,60 @@ def evaluate_static_rules(decl: DeclIR) -> list[Finding]:
                     "(from `native_decide`) or custom `axiom` declarations."
                 ),
                 evidence=", ".join(sig.untrustedAxioms),
+                machine_verified=True,
+            )
+        )
+
+    # LSG010: TCB expansion & @[csimp] / @[implemented_by] / @[extern] / unsafe axiom smuggling
+    tcb_parts: list[str] = []
+    if sig.csimpDecls:
+        tcb_parts.append(f"@[csimp]: {', '.join(sig.csimpDecls[:3])}")
+    if sig.implementedByDecls:
+        tcb_parts.append(f"@[implemented_by]: {', '.join(sig.implementedByDecls[:3])}")
+    if sig.localExternDecls:
+        tcb_parts.append(f"@[extern]: {', '.join(sig.localExternDecls[:3])}")
+    if sig.unsafeDecls:
+        tcb_parts.append(f"unsafe: {', '.join(sig.unsafeDecls[:3])}")
+
+    uses_compiler_trust = any(ax in _COMPILER_TRUST_AXIOMS for ax in decl.axiomsUsed)
+    if sig.csimpSmuggledAxioms or (uses_compiler_trust and tcb_parts):
+        ev_items = list(tcb_parts)
+        if sig.csimpSmuggledAxioms:
+            ev_items.append(f"smuggled axioms: {', '.join(sig.csimpSmuggledAxioms[:4])}")
+        if uses_compiler_trust:
+            ev_items.append("co-occurs with `native_decide`/compiler-trust axiom")
+        findings.append(
+            Finding(
+                rule_id="LSG010",
+                layer="L1-static",
+                severity=Severity.CRITICAL,
+                sci_dimension=SCIDimension.HYGIENE,
+                sci_category="H-CSimpAxiomSmuggling",
+                title="Critical TCB expansion / `@[csimp]` or `@[implemented_by]` axiom smuggling detected",
+                detail=(
+                    "A transitive dependency uses `@[csimp]`, `@[implemented_by]`, `@[extern]`, or "
+                    "`unsafe` alongside `native_decide` or a `sorry`/untrusted axiom hidden inside "
+                    "the compiler replacement lemma/target (bypassing standard `#print axioms`)."
+                ),
+                evidence=" | ".join(ev_items),
+                machine_verified=True,
+            )
+        )
+    elif tcb_parts:
+        findings.append(
+            Finding(
+                rule_id="LSG010",
+                layer="L1-static",
+                severity=Severity.HIGH,
+                sci_dimension=SCIDimension.HYGIENE,
+                sci_category="H-TCBExpansion",
+                title="Declaration transitively depends on project-local TCB-expanding attributes",
+                detail=(
+                    "Detected project-local `@[csimp]`, `@[implemented_by]`, `@[extern]`, or "
+                    "`unsafe` declarations in the transitive dependency closure. Verify these "
+                    "compiler overrides do not introduce unsoundness when combined with codegen."
+                ),
+                evidence=" | ".join(tcb_parts),
                 machine_verified=True,
             )
         )
