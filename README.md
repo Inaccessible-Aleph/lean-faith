@@ -30,7 +30,7 @@ theorem vacuous_bounds (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
 
 | Layer | Mechanism | Cost | What It Catches |
 | --- | --- | --- | --- |
-| **Layer 0** | Zero-Mathlib Lean 4 metaprogramming ([Extract.lean](src/lean_faith/lean_probe/Extract.lean): `runFrontend` + `importModules`, auto-cached native binary, multi-core parallel batching) + **Static Transitive Dependency-Closure Slicer** ([dep_slicer.py](src/lean_faith/dep_slicer.py)) | 0 tokens | Exact kernel `Expr`, `Not`-safe binder decomposition, `Nat.sub`/`HDiv` operand extraction, transitive axiom audit, local `def` closure + `LocalDef_k` de-aliasing, full Unicode/subscript/prime identifiers, `section`/`namespace` scope-stack tracking, multiline `variable` continuations & import-graph BFS |
+| **Layer 0** | Zero-Mathlib Lean 4 metaprogramming ([Extract.lean](src/lean_faith/lean_probe/Extract.lean): `runFrontend` + `importModules`, auto-cached native binary, multi-core parallel batching) + **Lean Compass Asymmetric Review-Cone Slicer** ([dep_slicer.py](src/lean_faith/dep_slicer.py)) + live **`verso-blueprint`** query (`lake exe vbp query metadata`) | 0 tokens | Exact kernel `Expr`, `Not`-safe binder decomposition, `Nat.sub`/`HDiv` operand extraction, transitive axiom audit, local `def` closure + `LocalDef_k` de-aliasing, asymmetric theorem proof-body pruning (`-94.5%` across 194 real projects), prioritized `key_local_defs` checklist, and Blueprint node attribution (`--blueprint-out`) |
 | **Layer 1** | 14 deterministic rules (`LSG001`–`LSG014`, mapped to **FormalRx SCI** taxonomy) backed by a **declarative Guard-Aware Junk-Value Registry** ([junk_registry.toml](src/lean_faith/junk_registry.toml), extensible via `lean-faith.toml`) + `LSG010` `@[csimp]`/`@[implemented_by]` TCB-expansion audit + optional `axiom-audit`, `SafeVerify` & **`lake comparator` (`nanoda`)** gates | 0 tokens | Unguarded `Nat.sub`, div-by-0, `sSup`/`tsum`, `Real.log`/`sqrt`, `deriv`/`fderiv`, `tprod`, Bochner `integral`, panicking `head!`/`get!`, ghost binders, unused hyps, shadowed `def`s, `Nat` non-negativity tautologies, untrusted axioms, and **`@[csimp]`/`@[implemented_by]` + `native_decide` axiom smuggling (`LSG010`)** |
 | **Layer 2** | Single-process batched `#print axioms` probes (`LSG201`–`LSG207`) + `.olean` `import` reuse + auto-detected `Plausible` (`LSG204`) + **`BEq+` / ShadowBench SA-Pass Equivalence Engine (`lean-faith equiv`)** | 0 tokens | Vacuous premises (`LSG201`), pre-proof falsifiability (`LSG202`), no-hypothesis triviality (`LSG203`), Plausible shrunk counterexamples (`LSG204`), leave-one-out redundant hypotheses (`LSG205`), machine-proved reachable `Nat.sub`/div-by-0 traps (`LSG206`), and PR statement weakening (`LSG207`) |
 | **Layer 3 + 3b** | **Provider-Agnostic Asymmetric 2-Call Hybrid** (OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama, or any OpenAI-compatible `--base-url`) + docstring-isolated Blind Back-Translation + **Hardened Sandboxed Python Numerical Falsifier (`num_falsifier.py`)** + **Kernel Refutation Lifter (`--verify-witness`)** + **Minimal Correction L0–2 Re-Audit (`--suggest-fix`)** | On-demand (cached) | Contravariant quantifier-scope traps (`S-QuantifierScope`), model-erasing over-abstraction (`C-IncompleteFormalization`), unmentioned extra typeclass restrictions (`C-ExtraHypothesis`), deep analytic/contour-integral sign bugs, kernel-certified lifted refutations (`LSG301`), and L0–2 verified minimal signature diffs. Proof-body edits (`:= by ...`) hit SHA-256 cache for **0 tokens**. |
@@ -192,7 +192,7 @@ theorem nat_div_zero_identity (n : Nat) : n / 0 = 0 := by simp
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v0.9.0
+- uses: Inaccessible-Aleph/lean-faith@v0.9.1
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating
@@ -203,9 +203,9 @@ theorem nat_div_zero_identity (n : Nat) : n / 0 = 0 := by simp
     fail-on: critical
 ```
 
-- **5 Read-Only MCP Tools** (`uv run lean-faith mcp`): `audit_declaration`, `check_vacuity_and_negation`, `extract_spec_slice`, `check_equivalence`, `audit_project_diff`.
+- **5 Read-Only MCP Tools** (`uv run lean-faith mcp`): `audit_declaration`, `check_vacuity_and_negation`, `extract_spec_slice` (now returns Lean Compass `review_cone` compression metrics + `project_slice` + `blueprint_node_id`), `check_equivalence`, `audit_project_diff`.
 - **Agent Skill**: Install [skills/lean-faith/SKILL.md](skills/lean-faith/SKILL.md) alongside `lean-lsp-mcp` so coding agents self-check `sorry` stubs before proof search.
-- **Reports**: Terminal table, JSON, SARIF 2.1.0, GitHub PR Markdown with one-click `suggestion` blocks, and interactive HTML dashboard (`--html-out`).
+- **Reports**: Terminal table, JSON, SARIF 2.1.0, GitHub PR Markdown with one-click `suggestion` blocks & Lean Compass review-cone checklist, interactive HTML dashboard (`--html-out`), and **`verso-blueprint` node-grouped JSON export (`--blueprint-out`)**.
 
 ---
 
@@ -242,6 +242,19 @@ Measured directly via `Extract.lean --mode olean` + Layer 1 rules (`LSG001`–`L
 **Key takeaway for CI maintainers**:
 - `fail-on: critical` yields **0.00% false positives** (`0 / 2,832`), and `fail-on: high` yields **0.04%** (`1 / 2,832`).
 - Outside arithmetic-defining modules (`Nat.Basic`/`Nat.Div.Basic`), `WARN+` is only **1.26%** (`31 / 2,452`); inside `Nat` arithmetic modules, `LSG001`/`LSG002` accurately surface intentional `Nat.sub`/`x / 0 = 0` conventions at `WARN` without blocking CI and can be silenced per-file via `lean-faith.toml`.
+
+### 3. Lean Compass Asymmetric Review-Cone Compression (194 Real Lean 4 Projects · 0 Tokens)
+
+Measured across `MechMath/LeanReviewBench` (`194 / 197` matched real-world formalization projects): pruning kernel-verified theorem proof bodies while recursively retaining semantic definitions (`def`/`abbrev`/`structure`/`inductive`/`class`) collapses **35,764 project declarations into 1,967 review-cone nodes (`-94.5%` pruned; `-95.2%` on `n = 106` multi-declaration projects)** and prunes **3,012 kernel-verified theorems**:
+
+| Real-World Lean 4 Project | Target Declaration | Project Decls → Review Cone | Pruned | Theorems Pruned | Priority Local Defs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `equational-theories/etp-law-coverage` | `laws_complete'` | `9,486 → 10` | **-99.9%** | 19 | 9 |
+| `equational-theories/etp-endtoend` | `EndToEnd.end_to_end1` | `10,242 → 34` | **-99.7%** | 138 | 33 |
+| `arklib/sumcheck-full-rbr-after` | `Sumcheck.Spec.oracleVerifier` | `867 → 18` | **-97.9%** | 112 | 17 |
+| `arklib/kzg-binding-after` | `KZG.CommitmentScheme.binding` | `715 → 18` | **-97.5%** | 140 | 17 |
+| `coarse-degiorgi/CDG-L94` | `CoarseDeGiorgi.Harnack.Iteration` | `371 → 28` | **-92.5%** | 82 | 27 |
+| **Aggregate (194 real projects)** | — | **`35,764 → 1,967`** | **-94.5%** | **3,012** | — |
 
 ```bash
 # Reproduce benchmarks locally

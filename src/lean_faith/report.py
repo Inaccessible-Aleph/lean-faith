@@ -10,7 +10,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from lean_faith.ir import AuditReport, Severity
+from lean_faith.ir import AuditReport, DeclAuditResult, Severity
+from lean_faith.spec_resolver import BlueprintNode
 
 _SEV_STYLE = {
     Severity.CRITICAL: "bold red",
@@ -76,6 +77,15 @@ def render_terminal(report: AuditReport, console: Console | None = None) -> None
             notes.append(
                 f"[dim]LLM{cache_tag}: {r.llm_verdict.verdict} — {r.llm_verdict.blind_translation[:160]}[/dim]"
             )
+        if r.blueprint_node_id:
+            notes.append(f"[dim]Blueprint node: {r.blueprint_node_id}[/dim]")
+        if r.review_cone and r.review_cone.total_project_decls > 1:
+            rc = r.review_cone
+            notes.append(
+                f"[dim]Review cone: {rc.review_cone_nodes}/{rc.total_project_decls} nodes "
+                f"(-{rc.compression_ratio * 100:.1f}%, {rc.pruned_theorem_count} thms pruned, "
+                f"{len(rc.key_local_defs)} local defs)[/dim]"
+            )
         if r.suppressed_rules:
             notes.append(f"[dim]Suppressed: {', '.join(r.suppressed_rules)}[/dim]")
         if not notes:
@@ -131,11 +141,25 @@ def render_markdown(report: AuditReport) -> str:
         lines.append(f"| `{r.decl_name}` | `{r.lifecycle_stage}` | `{risk}` | {finding_col} |")
 
     for r in report.results:
-        if not r.findings and not r.llm_verdict.ran and r.diff_equivalence is None:
+        has_cone_info = bool(r.review_cone and (r.review_cone.key_local_defs or r.review_cone.pruned_theorem_count > 0))
+        if not r.findings and not r.llm_verdict.ran and r.diff_equivalence is None and not r.blueprint_node_id and not has_cone_info:
             continue
         lines.extend(["", f"<details><summary>Details for <code>{r.decl_name}</code></summary>", ""])
         lines.append(f"- **Fingerprint**: `{r.fingerprint[:24]}...`")
         lines.append(f"- **Signature**: `{r.pretty_type}`")
+        if r.blueprint_node_id:
+            lines.append(f"- **Blueprint Node**: `{r.blueprint_node_id}`")
+        if r.review_cone:
+            c = r.review_cone
+            lines.append(
+                f"- **Semantic Review Cone (Lean Compass)**: `{c.review_cone_nodes}/{c.total_project_decls}` nodes "
+                f"(`-{c.compression_ratio * 100:.1f}%` pruned; `{c.pruned_theorem_count}` kernel-verified theorems pruned)"
+            )
+            if c.key_local_defs:
+                lines.append("- **Priority Project Definitions to Review**:")
+                for d in c.key_local_defs:
+                    shadow = " `[SHADOWS STD]`" if d.shadows_standard else ""
+                    lines.append(f"  - `{d.name}` ({d.kind}, `{d.file}`, depth {d.depth}){shadow}")
         if r.diff_equivalence is not None:
             lines.append(
                 f"- **Base-vs-Head Equivalence**: `{r.diff_equivalence.relation}` — {r.diff_equivalence.note}"
@@ -262,6 +286,30 @@ def render_html(report: AuditReport) -> str:
                 f'<div><h4>Blind Back-Translation</h4><p>{html.escape(r.llm_verdict.blind_translation)}</p></div>'
                 f'</div>'
             )
+        if r.llm_verdict.fix_recheck and r.llm_verdict.fix_recheck.ran:
+            rc = r.llm_verdict.fix_recheck
+            rc_badge = "L0-2 VERIFIED CLEAN" if rc.l0_2_clean else ("COMPILES WITH WARNINGS" if rc.compiles else "FAILED")
+            diff_pre = f'<pre class="sig">{html.escape(rc.unified_diff)}</pre>' if rc.unified_diff else ""
+            extra_blocks += (
+                f'<div class="finding sev-{"pass" if rc.l0_2_clean else "warn"}">'
+                f'<strong>Fix L0-2 Re-Audit</strong> <span class="badge kernel">{rc_badge}</span> — '
+                f'{html.escape(rc.note)}{diff_pre}</div>'
+            )
+        if r.review_cone and (r.review_cone.key_local_defs or r.review_cone.total_project_decls > 1):
+            c = r.review_cone
+            shadow_badge = ' <span class="pill sev-warn">SHADOWS STD</span>'
+            cone_li = "".join(
+                f'<li><code>{html.escape(d.name)}</code> ({html.escape(d.kind)}, '
+                f'<code>{html.escape(d.file)}</code>, depth {d.depth})'
+                f'{shadow_badge if d.shadows_standard else ""}</li>'
+                for d in c.key_local_defs
+            )
+            cone_body = f"<ul>{cone_li}</ul>" if cone_li else "<p class=\"ev\">No transitive local definitions outside target.</p>"
+            extra_blocks += (
+                f"<details><summary>Lean Compass Review Cone ({c.review_cone_nodes}/{c.total_project_decls} nodes, "
+                f"-{c.compression_ratio * 100:.1f}% pruned · {c.pruned_theorem_count} theorems pruned · "
+                f"{len(c.key_local_defs)} local defs)</summary>{cone_body}</details>"
+            )
         if r.local_defs:
             defs_li = "".join(
                 f"<li><code>{html.escape(d.name)}</code> ({html.escape(d.alias)}): "
@@ -270,11 +318,21 @@ def render_html(report: AuditReport) -> str:
             )
             extra_blocks += f"<details><summary>Local Definitions ({len(r.local_defs)})</summary><ul>{defs_li}</ul></details>"
 
+        meta_pills = [f'<span class="pill">{html.escape(r.lifecycle_stage)}</span>']
+        if r.blueprint_node_id:
+            meta_pills.append(f'<span class="pill bp">BP: {html.escape(r.blueprint_node_id)}</span>')
+        if r.review_cone and r.review_cone.total_project_decls > 1:
+            c = r.review_cone
+            meta_pills.append(
+                f'<span class="pill cone">Cone {c.review_cone_nodes}/{c.total_project_decls} '
+                f'(-{c.compression_ratio * 100:.0f}%)</span>'
+            )
+        meta_pills.append(f'<span class="pill sev-{sev_key}">{sev_key.upper()}</span>')
+
         cards.append(
             f'<section class="card" data-sev="{sev_key}">'
             f'<div class="card-head"><h3>{html.escape(r.decl_name)}</h3>'
-            f'<div><span class="pill">{html.escape(r.lifecycle_stage)}</span> '
-            f'<span class="pill sev-{sev_key}">{sev_key.upper()}</span></div></div>'
+            f'<div>{" ".join(meta_pills)}</div></div>'
             f'<pre class="sig">{html.escape(r.pretty_type)}</pre>'
             f'{findings_html}{extra_blocks}</section>'
         )
@@ -303,6 +361,8 @@ header {{ display:flex; justify-content:space-between; align-items:center; flex-
 .pill.sev-high {{ color:var(--high); border-color:var(--high); }}
 .pill.sev-warn {{ color:var(--warn); border-color:var(--warn); }}
 .pill.sev-pass {{ color:var(--pass); border-color:var(--pass); }}
+.pill.bp {{ color:var(--info); border-color:var(--info); }}
+.pill.cone {{ color:var(--kern); border-color:var(--kern); }}
 .finding {{ padding:8px 10px; border-left:3px solid var(--border); margin:6px 0; background:#0f141b; border-radius:4px; font-size:13px; }}
 .finding.sev-critical {{ border-left-color:var(--crit); }}
 .finding.sev-high {{ border-left-color:var(--high); }}
@@ -343,3 +403,90 @@ function filterCards(sev, btn) {{
 </script>
 </body>
 </html>"""
+
+
+def render_blueprint_summary(
+    report: AuditReport,
+    blueprint_nodes: list[BlueprintNode] | None = None,
+) -> str:
+    """Export audit findings grouped by `verso-blueprint` / LaTeX Blueprint node."""
+    nodes_by_id: dict[str, BlueprintNode] = {}
+    for n in blueprint_nodes or []:
+        nodes_by_id[n.node_id] = n
+
+    node_results: dict[str, list[DeclAuditResult]] = {nid: [] for nid in nodes_by_id}
+    unmapped: list[DeclAuditResult] = []
+
+    for r in report.results:
+        matched_ids: list[str] = []
+        if r.blueprint_node_id:
+            matched_ids.append(r.blueprint_node_id)
+            if r.blueprint_node_id not in node_results:
+                node_results[r.blueprint_node_id] = []
+        else:
+            for nid, node in nodes_by_id.items():
+                if node.matches_decl(r.decl_name):
+                    matched_ids.append(nid)
+        if not matched_ids:
+            unmapped.append(r)
+        else:
+            for nid in dict.fromkeys(matched_ids):
+                node_results[nid].append(r)
+
+    def _decl_entry(r: DeclAuditResult) -> dict[str, Any]:
+        return {
+            "decl_name": r.decl_name,
+            "file_path": r.file_path,
+            "lifecycle_stage": r.lifecycle_stage,
+            "max_severity": r.max_severity.value if r.max_severity else "pass",
+            "finding_rules": [f.rule_id for f in r.findings],
+            "review_cone_compression": (
+                r.review_cone.compression_ratio if r.review_cone else None
+            ),
+        }
+
+    grouped_nodes: list[dict[str, Any]] = []
+    audited_nodes = 0
+    failing_nodes = 0
+    for nid, decls in node_results.items():
+        bp = nodes_by_id.get(nid)
+        sevs = [d.max_severity for d in decls if d.max_severity is not None]
+        max_sev = max(sevs, key=lambda s: s.rank()) if sevs else None
+        if not decls:
+            status = "UNAUDITED"
+        elif max_sev is None:
+            status = "PASS"
+            audited_nodes += 1
+        elif max_sev.rank() >= Severity.HIGH.rank():
+            status = "FAIL"
+            audited_nodes += 1
+            failing_nodes += 1
+        else:
+            status = "WARN"
+            audited_nodes += 1
+
+        grouped_nodes.append(
+            {
+                "node_id": nid,
+                "title": bp.title if bp else nid,
+                "source": bp.source if bp else "declaration",
+                "uses": list(bp.uses) if bp else [],
+                "declared_lean_decls": list(bp.lean_decls) if bp else [d.decl_name for d in decls],
+                "status": status,
+                "max_severity": max_sev.value if max_sev else ("unaudited" if not decls else "pass"),
+                "finding_count": sum(len(d.findings) for d in decls),
+                "declarations": [_decl_entry(d) for d in decls],
+            }
+        )
+
+    payload = {
+        "tool": report.tool,
+        "version": report.version,
+        "target": report.target,
+        "total_nodes": len(grouped_nodes),
+        "audited_nodes": audited_nodes,
+        "failing_nodes": failing_nodes,
+        "nodes": grouped_nodes,
+        "unmapped_declarations": [_decl_entry(r) for r in unmapped],
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)

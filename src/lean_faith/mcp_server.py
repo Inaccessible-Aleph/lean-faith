@@ -13,11 +13,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from lean_faith.dep_slicer import extract_review_cone
 from lean_faith.dynamic_probes import run_dynamic_probes
 from lean_faith.equiv import check_statement_equivalence
 from lean_faith.ir import render_dealiased_declaration
-from lean_faith.lean_runner import extract_file_ir
+from lean_faith.lean_runner import extract_file_ir, find_lake_root
 from lean_faith.pipeline import AuditConfig, audit_file, audit_git_diff
+from lean_faith.spec_resolver import resolve_spec_with_blueprint
 
 
 def run_mcp_server() -> None:
@@ -70,21 +72,40 @@ def run_mcp_server() -> None:
         )
 
     @server.tool()
-    def extract_spec_slice(file_path: str, decl_name: str, dealias: bool = False) -> str:
-        """Return a token-minimal slice: declaration type + expanded local definitions only."""
-        probe = extract_file_ir(Path(file_path), decl_name=decl_name)
+    def extract_spec_slice(
+        file_path: str,
+        decl_name: str,
+        dealias: bool = False,
+        max_chars: int = 14000,
+    ) -> str:
+        """Return a token-minimal Lean Compass review cone: type + semantic local definitions (proof bodies pruned)."""
+        path = Path(file_path).resolve()
+        probe = extract_file_ir(path, decl_name=decl_name)
         if not probe.declarations:
             return json.dumps({"ok": False, "error": probe.error or "Declaration not found"})
         decl = probe.declarations[0]
         sig_text, defs = render_dealiased_declaration(decl, dealias=dealias)
+        spec_text, spec_source, bp_node_id = resolve_spec_with_blueprint(decl, path)
+        proj_root = find_lake_root(path) or path.parent
+        cone_code, cone_summary = extract_review_cone(
+            proj_root,
+            proj_root,
+            decl.declName,
+            max_chars=max_chars,
+        )
         return json.dumps(
             {
                 "ok": True,
                 "decl_name": decl.declName,
                 "uses_sorry": decl.usesSorry,
                 "docstring": decl.docstring,
+                "spec_source": spec_source,
+                "spec_text": spec_text,
+                "blueprint_node_id": bp_node_id,
                 "signature": sig_text,
                 "local_defs": defs,
+                "review_cone": cone_summary.model_dump() if cone_summary else None,
+                "project_slice": cone_code,
                 "ast_signals": decl.astSignals.model_dump(),
             },
             indent=2,

@@ -177,6 +177,28 @@ class FixRecheckResult(BaseModel):
     note: str = ""
 
 
+class ReviewConeDef(BaseModel):
+    """A project-local semantic definition retained inside the Lean Compass review cone."""
+
+    name: str
+    kind: str
+    file: str
+    depth: int
+    shadows_standard: bool = False
+
+
+class ReviewConeSummary(BaseModel):
+    """Lean Compass asymmetric type/value dependency pruning metrics for a declaration."""
+
+    root_decl: str
+    total_project_decls: int
+    total_project_defs: int
+    pruned_theorem_count: int
+    review_cone_nodes: int
+    compression_ratio: float
+    key_local_defs: list[ReviewConeDef] = Field(default_factory=list)
+
+
 class LLMVerdict(BaseModel):
     ran: bool = False
     cached: bool = False
@@ -203,7 +225,9 @@ class DeclAuditResult(BaseModel):
     pretty_type: str
     spec_source: str | None = None
     spec_text: str | None = None
+    blueprint_node_id: str | None = None
     local_defs: list[LocalDefIR] = Field(default_factory=list)
+    review_cone: ReviewConeSummary | None = None
     dynamic_probes: DynamicProbeSummary = Field(default_factory=DynamicProbeSummary)
     diff_equivalence: EquivalenceResult | None = None
     llm_verdict: LLMVerdict = Field(default_factory=LLMVerdict)
@@ -219,7 +243,7 @@ class DeclAuditResult(BaseModel):
 
 class AuditReport(BaseModel):
     tool: str = "lean-faith"
-    version: str = "0.9.0"
+    version: str = "0.9.1"
     lean_version: str = ""
     target: str
     results: list[DeclAuditResult] = Field(default_factory=list)

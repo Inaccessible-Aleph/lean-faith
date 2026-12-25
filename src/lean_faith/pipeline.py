@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from lean_faith.config import (
     load_project_config,
     parse_inline_suppressions,
 )
+from lean_faith.dep_slicer import DeclBlock, extract_review_cone_from_blocks, parse_project_blocks
 from lean_faith.dynamic_probes import run_dynamic_probes_batch
 from lean_faith.ecosystem import run_axiom_audit_gate, run_comparator_gate, run_safeverify_gate
 from lean_faith.equiv import check_statement_equivalence
@@ -29,13 +31,14 @@ from lean_faith.ir import (
     Finding,
     LLMVerdict,
     ProbeOutput,
+    ReviewConeSummary,
     SCIDimension,
     Severity,
     compute_fingerprint,
 )
 from lean_faith.lean_runner import extract_file_ir, extract_files_batch, find_lake_root
 from lean_faith.llm_auditor import run_llm_audit
-from lean_faith.spec_resolver import resolve_spec
+from lean_faith.spec_resolver import resolve_spec, resolve_spec_with_blueprint
 from lean_faith.static_rules import evaluate_static_rules
 
 
@@ -92,6 +95,37 @@ def apply_config_and_suppressions(
     return kept, sorted(set(suppressed))
 
 
+def _compute_project_review_cone(
+    file_path: Path,
+    decl_name: str,
+    block_cache: dict[Path, list[DeclBlock]],
+    cache_lock: threading.Lock | None = None,
+) -> ReviewConeSummary | None:
+    """Compute Lean Compass asymmetric review cone using a per-run parsed project block cache."""
+    resolved = file_path.resolve()
+    project_root = find_lake_root(resolved) or resolved.parent
+    blocks: list[DeclBlock] | None
+    if cache_lock is not None:
+        with cache_lock:
+            blocks = block_cache.get(project_root)
+    else:
+        blocks = block_cache.get(project_root)
+
+    if blocks is None:
+        parsed = parse_project_blocks(project_root, project_root)
+        if cache_lock is not None:
+            with cache_lock:
+                blocks = block_cache.setdefault(project_root, parsed)
+        else:
+            block_cache[project_root] = parsed
+            blocks = parsed
+
+    if not blocks:
+        return None
+    _, summary = extract_review_cone_from_blocks(blocks, decl_name)
+    return summary
+
+
 def _audit_extracted_file(
     file_path: Path,
     probe: ProbeOutput,
@@ -100,6 +134,8 @@ def _audit_extracted_file(
     cache: VerdictCache | None = None,
     base_fingerprints: dict[str, str] | None = None,
     base_types: dict[str, str] | None = None,
+    block_cache: dict[Path, list[DeclBlock]] | None = None,
+    block_cache_lock: threading.Lock | None = None,
 ) -> tuple[list[DeclAuditResult], int, list[str]]:
     """Run Layers 1 -> 2 (batched) -> Diff Equiv -> Suppressions -> 3 on already-extracted IR."""
     errors: list[str] = []
@@ -112,10 +148,10 @@ def _audit_extracted_file(
     source_text = file_path.read_text(encoding="utf-8", errors="replace")
     file_sup = parse_inline_suppressions(source_text)
 
-    active_decls: list[tuple[DeclIR, str | None, str | None, str]] = []
+    active_decls: list[tuple[DeclIR, str | None, str | None, str | None, str]] = []
     skipped_unchanged = 0
     for decl in probe.declarations:
-        spec_text, spec_source = resolve_spec(
+        spec_text, spec_source, bp_node_id = resolve_spec_with_blueprint(
             decl=decl,
             file_path=file_path,
             explicit_spec_path=cfg.spec_path,
@@ -125,7 +161,7 @@ def _audit_extracted_file(
         if base_fingerprints is not None and base_fingerprints.get(decl.declName) == fp:
             skipped_unchanged += 1
             continue
-        active_decls.append((decl, spec_text, spec_source, fp))
+        active_decls.append((decl, spec_text, spec_source, bp_node_id, fp))
 
     if not active_decls:
         return [], skipped_unchanged, errors
@@ -135,22 +171,29 @@ def _audit_extracted_file(
     if cfg.run_probes:
         batch_probes = run_dynamic_probes_batch(
             file_path=file_path,
-            decls=[d for d, _, _, _ in active_decls],
+            decls=[d for d, _, _, _, _ in active_decls],
             timeout_s=probe_timeout,
             enable_plausible=plausible_on,
         )
     else:
         batch_probes = {
-            d.declName: (DynamicProbeSummary(ran=False), []) for d, _, _, _ in active_decls
+            d.declName: (DynamicProbeSummary(ran=False), []) for d, _, _, _, _ in active_decls
         }
 
+    local_block_cache = block_cache if block_cache is not None else {}
     results: list[DeclAuditResult] = []
-    for decl, spec_text, spec_source, fp in active_decls:
+    for decl, spec_text, spec_source, bp_node_id, fp in active_decls:
         lifecycle = "pre-proof" if decl.usesSorry else "post-proof"
         findings: list[Finding] = []
         findings.extend(evaluate_static_rules(decl, custom_junk_rules=project_cfg.custom_junk_rules))
         probe_summary, probe_findings = batch_probes[decl.declName]
         findings.extend(probe_findings)
+        review_cone = _compute_project_review_cone(
+            file_path=file_path,
+            decl_name=decl.declName,
+            block_cache=local_block_cache,
+            cache_lock=block_cache_lock,
+        )
 
         # Automatic BASE-vs-HEAD semantic equivalence check on modified declarations
         diff_eq: EquivalenceResult | None = None
@@ -241,7 +284,9 @@ def _audit_extracted_file(
                 pretty_type=decl.prettyType,
                 spec_source=spec_source,
                 spec_text=spec_text,
+                blueprint_node_id=bp_node_id,
                 local_defs=decl.localDefs,
+                review_cone=review_cone,
                 dynamic_probes=probe_summary,
                 diff_equivalence=diff_eq,
                 llm_verdict=llm_verdict,
@@ -334,10 +379,20 @@ def audit_path(target_path: Path, cfg: AuditConfig) -> AuditReport:
         timeout_s=max(cfg.extract_timeout_s, 180.0),
     )
     cache = VerdictCache(cfg.cache_dir) if (cfg.run_llm and cfg.use_cache) else None
+    block_cache: dict[Path, list[DeclBlock]] = {}
+    block_cache_lock = threading.Lock()
 
     def _run_one_file(lf: Path) -> tuple[str, list[DeclAuditResult], int, list[str]]:
         probe = batch_ir[lf.resolve()]
-        res, sk, errs = _audit_extracted_file(lf.resolve(), probe, cfg, project_cfg, cache=cache)
+        res, sk, errs = _audit_extracted_file(
+            lf.resolve(),
+            probe,
+            cfg,
+            project_cfg,
+            cache=cache,
+            block_cache=block_cache,
+            block_cache_lock=block_cache_lock,
+        )
         return probe.leanVersion, res, sk, errs
 
     workers = min(len(lean_files), max(2, min(6, os.cpu_count() or 4)))
@@ -485,6 +540,8 @@ def audit_git_diff(base_ref: str, repo_dir: Path, cfg: AuditConfig) -> AuditRepo
         base_ref, changed, repo, cfg, project_cfg
     )
     cache = VerdictCache(cfg.cache_dir) if (cfg.run_llm and cfg.use_cache) else None
+    block_cache: dict[Path, list[DeclBlock]] = {}
+    block_cache_lock = threading.Lock()
 
     def _run_diff_file(lf: Path) -> tuple[str, list[DeclAuditResult], int, list[str]]:
         probe = head_ir[lf.resolve()]
@@ -496,6 +553,8 @@ def audit_git_diff(base_ref: str, repo_dir: Path, cfg: AuditConfig) -> AuditRepo
             cache=cache,
             base_fingerprints=base_fps_by_file.get(lf.resolve()),
             base_types=base_types_by_file.get(lf.resolve()),
+            block_cache=block_cache,
+            block_cache_lock=block_cache_lock,
         )
         return probe.leanVersion, res, sk, errs
 

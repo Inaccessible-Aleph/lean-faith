@@ -12,7 +12,14 @@ from rich.console import Console
 from lean_faith import __version__
 from lean_faith.ir import AuditReport, Severity
 from lean_faith.pipeline import AuditConfig, audit_git_diff, audit_path
-from lean_faith.report import render_html, render_markdown, render_sarif, render_terminal
+from lean_faith.report import (
+    render_blueprint_summary,
+    render_html,
+    render_markdown,
+    render_sarif,
+    render_terminal,
+)
+from lean_faith.spec_resolver import collect_project_blueprint_nodes
 
 app = typer.Typer(
     name="lean-faith",
@@ -36,6 +43,8 @@ def _write_outputs(
     sarif_out: Path | None,
     html_out: Path | None,
     quiet: bool,
+    blueprint_out: Path | None = None,
+    blueprint_root: Path | None = None,
 ) -> None:
     if not quiet:
         render_terminal(report, console=console)
@@ -51,6 +60,13 @@ def _write_outputs(
     if html_out is not None:
         html_out.parent.mkdir(parents=True, exist_ok=True)
         html_out.write_text(render_html(report), encoding="utf-8")
+    if blueprint_out is not None:
+        blueprint_out.parent.mkdir(parents=True, exist_ok=True)
+        bp_nodes = collect_project_blueprint_nodes(blueprint_root) if blueprint_root else []
+        blueprint_out.write_text(
+            render_blueprint_summary(report, blueprint_nodes=bp_nodes),
+            encoding="utf-8",
+        )
 
 
 def _check_exit_code(report: AuditReport, fail_on: str) -> None:
@@ -100,6 +116,7 @@ def audit(
     markdown_out: Annotated[Path | None, typer.Option("--markdown-out", help="Write Markdown PR comment.")] = None,
     sarif_out: Annotated[Path | None, typer.Option("--sarif-out", help="Write SARIF 2.1.0 report.")] = None,
     html_out: Annotated[Path | None, typer.Option("--html-out", help="Write interactive HTML audit dashboard.")] = None,
+    blueprint_out: Annotated[Path | None, typer.Option("--blueprint-out", help="Write Blueprint-node-grouped JSON audit summary.")] = None,
     fail_on: Annotated[str, typer.Option("--fail-on", help="Fail threshold: none, info, warn, high, critical.")] = "none",
     quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal table output.")] = False,
 ) -> None:
@@ -133,7 +150,16 @@ def audit(
         use_cache=not no_cache,
     )
     report = audit_path(target, cfg)
-    _write_outputs(report, json_out, markdown_out, sarif_out, html_out, quiet)
+    _write_outputs(
+        report,
+        json_out,
+        markdown_out,
+        sarif_out,
+        html_out,
+        quiet,
+        blueprint_out=blueprint_out,
+        blueprint_root=target.resolve(),
+    )
     _check_exit_code(report, fail_on)
 
 
@@ -164,6 +190,7 @@ def diff(
     markdown_out: Annotated[Path | None, typer.Option("--markdown-out", help="Write Markdown report.")] = None,
     sarif_out: Annotated[Path | None, typer.Option("--sarif-out", help="Write SARIF report.")] = None,
     html_out: Annotated[Path | None, typer.Option("--html-out", help="Write interactive HTML dashboard.")] = None,
+    blueprint_out: Annotated[Path | None, typer.Option("--blueprint-out", help="Write Blueprint-node-grouped JSON audit summary.")] = None,
     fail_on: Annotated[str, typer.Option("--fail-on", help="Fail threshold.")] = "critical",
     quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal output.")] = False,
 ) -> None:
@@ -191,7 +218,16 @@ def diff(
         comparator_paranoid=comparator_paranoid,
     )
     report = audit_git_diff(base, repo.resolve(), cfg)
-    _write_outputs(report, json_out, markdown_out, sarif_out, html_out, quiet)
+    _write_outputs(
+        report,
+        json_out,
+        markdown_out,
+        sarif_out,
+        html_out,
+        quiet,
+        blueprint_out=blueprint_out,
+        blueprint_root=repo.resolve(),
+    )
     _check_exit_code(report, fail_on)
 
 

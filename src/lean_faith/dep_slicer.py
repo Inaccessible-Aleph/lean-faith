@@ -18,7 +18,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from lean_faith.ir import compact_lean_for_llm
+from lean_faith.ir import ReviewConeDef, ReviewConeSummary, compact_lean_for_llm
 
 # Full Lean 4 identifier character classes: Unicode letters, subscripts/superscripts, primes.
 _ID_CONT = r"[\w'\u2070-\u209f\u00b2\u00b3\u00b9]"
@@ -40,6 +40,17 @@ _IDENT_RE = re.compile(rf"(?<!{_ID_CONT}){_QUAL_ID}(?!{_ID_CONT})")
 _NAMED_ARG_RE = re.compile(rf"(?<!{_ID_CONT})({_ID_SEG})\s*:=(?!=)")
 
 _DEF_KINDS = frozenset({"def", "abbrev", "structure", "inductive", "class", "axiom", "opaque"})
+_THM_KINDS = frozenset({"theorem", "lemma"})
+_STANDARD_MATH_NAMES = frozenset(
+    {
+        "Continuous", "IsContinuous", "Prime", "IsPrime", "Monotone", "StrictMono",
+        "Antitone", "StrictAnti", "Convex", "IsCompact", "Compact", "Bounded",
+        "BddAbove", "BddBelow", "Converges", "Tendsto", "Limit", "Injective",
+        "Surjective", "Bijective", "Differentiable", "Integrable", "Measurable",
+        "IsLinear", "LinearMap", "Subgroup", "Ideal", "Connected", "IsOpen",
+        "IsClosed", "Even", "Odd", "Coprime", "Symmetric", "Reflexive", "Transitive",
+    }
+)
 _CTX_PREFIXES = ("open ", "variable ", "universe ", "local notation", "scoped notation", "notation ")
 _UPPER_SINGLE_VARS = frozenset("ABCDEFGHKLMNOPQRSTUVWXYZ")
 _STDLIB_SHORT_NAMES = frozenset(
@@ -441,10 +452,52 @@ def _build_transitive_imports(all_blocks: list[DeclBlock]) -> dict[str, set[str]
     return closure
 
 
+def _strip_theorem_proof_body(code: str) -> str:
+    """Lean Compass asymmetric pruning: strip a theorem/lemma's proof term after top-level `:=`.
+
+    Proof bodies are verified by the Lean kernel and do NOT alter the theorem's statement semantics;
+    stripping everything after `:=` prevents proof-only helper lemmas/defs from polluting the cone.
+    """
+    depth_paren = 0
+    depth_brack = 0
+    depth_brace = 0
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "(":
+            depth_paren += 1
+        elif ch == ")" and depth_paren > 0:
+            depth_paren -= 1
+        elif ch == "[":
+            depth_brack += 1
+        elif ch == "]" and depth_brack > 0:
+            depth_brack -= 1
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}" and depth_brace > 0:
+            depth_brace -= 1
+        elif (
+            ch == ":"
+            and i + 1 < n
+            and code[i + 1] == "="
+            and depth_paren == 0
+            and depth_brack == 0
+            and depth_brace == 0
+        ):
+            return code[:i]
+        i += 1
+    return code
+
+
 def _extract_referenced_tokens(blk: DeclBlock) -> list[str]:
-    """Extract referenced Lean identifiers from both code and active `variable` context."""
+    """Extract referenced Lean identifiers from type/value (pruning theorem proof bodies)."""
     # Remove `/-- ... -/` docstrings before scanning identifiers so prose words don't trigger false deps
     body = re.sub(r"/--.*?-\/", " ", blk.code, flags=re.DOTALL)
+    # Lean Compass asymmetry: for theorems/lemmas, scan ONLY the type signature (never proof body);
+    # for defs/structures/inductives/classes, scan BOTH type and value/constructor bodies.
+    if blk.kind in _THM_KINDS:
+        body = _strip_theorem_proof_body(body)
     # Also scan `variable ...` lines from `blk.context_header` (not `open`/`namespace` lines) so
     # custom types introduced in section variables (e.g. `variable {P : PeriodicSpherePacking d}`)
     # are pulled into the transitive dependency closure!
@@ -590,20 +643,16 @@ def _render_chunk_size(blk: DeclBlock, seen_ctx: dict[str, str]) -> int:
     return len(f"-- {blk.file_rel} :: {blk.full_name}\n") + ctx_len + len(blk.code) + 2
 
 
-def extract_project_dep_closure(
-    formal_dir: Path,
-    proj_root: Path,
-    root_decl: str,
-    max_chars: int = 14000,
-    max_depth: int = 10,
-) -> str | None:
-    """Build a compact, target-centered transitive dependency closure across `formal/**/*.lean`."""
+def parse_project_blocks(formal_dir: Path, proj_root: Path) -> list[DeclBlock]:
+    """Parse all `.lean` files under `formal_dir` (excluding `.lake`/`.git`/`.venv`) into `DeclBlock`s."""
     if not formal_dir.is_dir():
-        return None
-    lean_files = sorted(formal_dir.rglob("*.lean"))
-    if not lean_files:
-        return None
-
+        return []
+    skip_dirs = frozenset({".lake", ".lean-faith-cache", ".git", ".venv", "venv", "node_modules"})
+    lean_files = sorted(
+        lf
+        for lf in formal_dir.rglob("*.lean")
+        if not any(part in skip_dirs for part in lf.relative_to(formal_dir).parts)
+    )
     all_blocks: list[DeclBlock] = []
     for lf in lean_files:
         raw = lf.read_text(encoding="utf-8", errors="replace").strip()
@@ -614,28 +663,42 @@ def extract_project_dep_closure(
         rel = lf.relative_to(proj_root).as_posix()
         mod_name = _file_rel_to_module(rel)
         all_blocks.extend(_parse_file_blocks(comp, rel, module_name=mod_name, file_imports=file_imports))
+    return all_blocks
 
+
+def extract_review_cone_from_blocks(
+    all_blocks: list[DeclBlock],
+    root_decl: str,
+    max_chars: int = 14000,
+    max_depth: int = 10,
+) -> tuple[str | None, ReviewConeSummary | None]:
+    """Compute Lean Compass asymmetric review cone + compression metrics from parsed project blocks."""
     if not all_blocks:
-        return None
+        return None, None
 
     roots = _match_root_blocks(all_blocks, root_decl)
     if not roots:
-        return None
+        return None, None
 
-    # Index project-local definitions by full_name and short_name for fast BFS resolution
+    # Index project-local semantic definitions ONLY (theorems are kernel-checked & pruned!)
     defs_by_full: dict[str, list[DeclBlock]] = {}
     defs_by_short: dict[str, list[DeclBlock]] = {}
+    total_defs = 0
+    total_thms = 0
     for b in all_blocks:
         if b.kind in _DEF_KINDS:
+            total_defs += 1
             defs_by_full.setdefault(b.full_name, []).append(b)
             defs_by_short.setdefault(b.short_name, []).append(b)
+        elif b.kind in _THM_KINDS:
+            total_thms += 1
 
     trans_imports = _build_transitive_imports(all_blocks)
 
     # Pre-reserve budget for ALL root declarations so targets are NEVER truncated or evicted
     visited: set[tuple[str, str]] = set()
     root_blocks: list[DeclBlock] = []
-    deps_blocks: list[DeclBlock] = []
+    deps_blocks_with_depth: list[tuple[DeclBlock, int]] = []
     seen_ctx: dict[str, str] = {}
     reserved_chars = len(f"-- TARGET DECLARATION UNDER REVIEW: {root_decl}\n\n") + 90
 
@@ -657,7 +720,7 @@ def extract_project_dep_closure(
             chunk_sz = _render_chunk_size(blk, seen_ctx)
             if total_chars + chunk_sz > max_chars:
                 continue
-            deps_blocks.append(blk)
+            deps_blocks_with_depth.append((blk, depth))
             total_chars += chunk_sz
             if blk.context_header:
                 seen_ctx[blk.file_rel] = blk.context_header
@@ -688,6 +751,7 @@ def extract_project_dep_closure(
                 visited.add(nkey)
                 queue.append((nb, depth + 1))
 
+    deps_blocks = [b for b, _ in deps_blocks_with_depth]
     rendered_parts: list[str] = [f"-- TARGET DECLARATION UNDER REVIEW: {root_decl}"]
     emitted_ctx: dict[str, str] = {}
     for label, group in [
@@ -704,4 +768,60 @@ def extract_project_dep_closure(
                 emitted_ctx[blk.file_rel] = blk.context_header
             rendered_parts.append(f"-- {blk.file_rel} :: {blk.full_name}\n{ctx}{blk.code}")
 
-    return "\n\n".join(rendered_parts).strip()
+    total_project_decls = len(all_blocks)
+    cone_nodes = len(root_blocks) + len(deps_blocks)
+    root_thms = sum(1 for r in root_blocks if r.kind in _THM_KINDS)
+    pruned_thms = max(0, total_thms - root_thms)
+    compression = (
+        round(max(0.0, 1.0 - (cone_nodes / total_project_decls)), 4)
+        if total_project_decls > 0
+        else 0.0
+    )
+    key_defs = [
+        ReviewConeDef(
+            name=b.full_name,
+            kind=b.kind,
+            file=b.file_rel,
+            depth=d,
+            shadows_standard=b.short_name in _STANDARD_MATH_NAMES,
+        )
+        for b, d in deps_blocks_with_depth
+    ]
+    summary = ReviewConeSummary(
+        root_decl=root_decl,
+        total_project_decls=total_project_decls,
+        total_project_defs=total_defs,
+        pruned_theorem_count=pruned_thms,
+        review_cone_nodes=cone_nodes,
+        compression_ratio=compression,
+        key_local_defs=key_defs,
+    )
+    return "\n\n".join(rendered_parts).strip(), summary
+
+
+def extract_review_cone(
+    formal_dir: Path,
+    proj_root: Path,
+    root_decl: str,
+    max_chars: int = 14000,
+    max_depth: int = 10,
+) -> tuple[str | None, ReviewConeSummary | None]:
+    """Build Lean Compass asymmetric review cone + summary metrics across `formal_dir`."""
+    all_blocks = parse_project_blocks(formal_dir, proj_root)
+    return extract_review_cone_from_blocks(
+        all_blocks, root_decl, max_chars=max_chars, max_depth=max_depth
+    )
+
+
+def extract_project_dep_closure(
+    formal_dir: Path,
+    proj_root: Path,
+    root_decl: str,
+    max_chars: int = 14000,
+    max_depth: int = 10,
+) -> str | None:
+    """Build a compact, target-centered transitive dependency closure across `formal/**/*.lean`."""
+    rendered, _ = extract_review_cone(
+        formal_dir, proj_root, root_decl, max_chars=max_chars, max_depth=max_depth
+    )
+    return rendered
