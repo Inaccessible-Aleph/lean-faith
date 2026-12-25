@@ -11,10 +11,15 @@ Defense-in-depth sandbox boundaries (for CI & untrusted PR environments):
      dunder access (`__*__`), `global`/`nonlocal`/`del`, and power-tower / giant-exponent DoS.
   2. Scrubbed subprocess environment: launches `python -I -S` with `stdin=DEVNULL` and stripped
      `env` (zero `OPENAI_API_KEY`, `GITHUB_TOKEN`, or host credentials visible to child process).
-  3. Runtime harness lockdown: applies POSIX `RLIMIT_AS` (256 MB), `RLIMIT_CPU` (12s),
-     `RLIMIT_FSIZE` (0 bytes), `RLIMIT_NOFILE` (16), restricts `__builtins__` and `__import__`
-     at runtime to pure math, caps integer string conversion (`4300` digits), and enforces a
-     hard wall-clock timeout and 64 KB stdout limit.
+  3. Runtime harness lockdown:
+     - POSIX (`linux`/`darwin`): applies `RLIMIT_AS` (256 MB), `RLIMIT_CPU` (15s),
+       `RLIMIT_FSIZE` (0 bytes), `RLIMIT_NOFILE` (16).
+     - Windows (`win32`): assigns child process to a Win32 Job Object (`CreateJobObjectW` +
+       `JobObjectExtendedLimitInformation`) enforcing `ProcessMemoryLimit` / `JobMemoryLimit`
+       (256 MB), `PerProcessUserTimeLimit` (15s), `ActiveProcessLimit` (2), and
+       `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+     - All OSes: restricts `__builtins__` and `__import__` at runtime to pure math, caps integer
+       string conversion (`4300` digits), and enforces a hard wall-clock timeout and 64 KB stdout cap.
   4. Zero-FP 2-gate verification: requires 2-resolution grid convergence (`N` vs `2N`) plus an
      independent frontier judge audit of translation fidelity before upgrading any `ALIGNED` verdict.
 """
@@ -23,6 +28,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import json
 import os
 import re
@@ -73,6 +79,8 @@ _FORBIDDEN_CALLS = frozenset(
 )
 _MAX_STDOUT_BYTES = 65536
 _MAX_LITERAL_EXPONENT = 10000
+_SANDBOX_MEMORY_BYTES = 256 * 1024 * 1024
+_SANDBOX_CPU_SECONDS = 15
 
 # Runtime lockdown harness executed inside `python -I -S` before running AST-validated probe code
 _SANDBOX_HARNESS = r"""
@@ -295,35 +303,176 @@ def _scrubbed_sandbox_env() -> dict[str, str]:
     return env
 
 
+def _create_win32_sandbox_job(
+    memory_limit_bytes: int = _SANDBOX_MEMORY_BYTES,
+    cpu_seconds: int = _SANDBOX_CPU_SECONDS,
+) -> int | None:
+    """Create a Win32 Job Object enforcing hard RAM, CPU time, process count, and kill-on-close."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    job_object_extended_limit_info = 9
+    limit_process_time = 0x00000002
+    limit_active_process = 0x00000008
+    limit_process_memory = 0x00000100
+    limit_job_memory = 0x00000200
+    limit_kill_on_job_close = 0x00002000
+
+    class _JobBasicLimitInfo(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JobExtendedLimitInfo(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JobBasicLimitInfo),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    h_job = kernel32.CreateJobObjectW(None, None)
+    if not h_job:
+        return None
+
+    info = _JobExtendedLimitInfo()
+    info.BasicLimitInformation.LimitFlags = (
+        limit_process_time
+        | limit_active_process
+        | limit_process_memory
+        | limit_job_memory
+        | limit_kill_on_job_close
+    )
+    info.BasicLimitInformation.PerProcessUserTimeLimit = int(cpu_seconds * 10_000_000)
+    # Allow up to 2 active processes to tolerate Python venv trampoline shims while blocking fork bombs
+    info.BasicLimitInformation.ActiveProcessLimit = 2
+    info.ProcessMemoryLimit = memory_limit_bytes
+    info.JobMemoryLimit = memory_limit_bytes
+
+    ok = kernel32.SetInformationJobObject(
+        h_job,
+        job_object_extended_limit_info,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+    )
+    if not ok:
+        kernel32.CloseHandle(h_job)
+        return None
+    return int(h_job)
+
+
+def _assign_win32_job(h_job: int, proc_handle: int) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    return bool(kernel32.AssignProcessToJobObject(wintypes.HANDLE(h_job), wintypes.HANDLE(proc_handle)))
+
+
+def _close_win32_handle(handle: int | None) -> None:
+    if not handle or sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+
 def execute_sandboxed_python(code: str, timeout_s: float = 15.0) -> tuple[dict[str, Any] | None, str]:
-    """Run an AST-validated pure-Python script inside a scrubbed, locked-down `-I -S` subprocess."""
+    """Run an AST-validated pure-Python script inside a scrubbed, resource-limited `-I -S` subprocess."""
     ok, msg = validate_python_sandbox_ast(code)
     if not ok:
         return None, f"Sandbox AST guard rejected script: {msg}"
 
     encoded_src = base64.b64encode(code.encode("utf-8")).decode("ascii")
     with tempfile.TemporaryDirectory(prefix="lean_faith_num_") as tmpdir:
+        h_job: int | None = None
+        proc: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-S", "-c", _SANDBOX_HARNESS, encoded_src],
-                cwd=tmpdir,
-                env=_scrubbed_sandbox_env(),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+            popen_kwargs: dict[str, Any] = {
+                "cwd": tmpdir,
+                "env": _scrubbed_sandbox_env(),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                h_job = _create_win32_sandbox_job()
+
+            # Prefer direct base interpreter to avoid Windows uv/venv trampoline overhead inside Job Object
+            py_exe = getattr(sys, "_base_executable", None) or sys.executable
+            if not os.path.isfile(py_exe):
+                py_exe = sys.executable
+
+            proc = subprocess.Popen(
+                [py_exe, "-I", "-S", "-c", _SANDBOX_HARNESS, encoded_src],
+                **popen_kwargs,
             )
+            if h_job is not None and hasattr(proc, "_handle"):
+                _assign_win32_job(h_job, int(proc._handle))
+
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+            returncode = proc.returncode
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.communicate(timeout=2.0)
             return None, f"Numeric probe timed out after {timeout_s}s."
         except OSError as exc:
             return None, f"Subprocess execution failed: {exc}"
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+            _close_win32_handle(h_job)
 
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
-        return None, f"Exit {proc.returncode}: {' | '.join(err)}"
+    if returncode != 0:
+        err = (stderr or stdout).strip().splitlines()[-3:]
+        return None, f"Exit {returncode}: {' | '.join(err)}"
 
-    out_text = proc.stdout[:_MAX_STDOUT_BYTES]
+    out_text = stdout[:_MAX_STDOUT_BYTES]
     lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
     for ln in reversed(lines):
         if ln.startswith("{") and ln.endswith("}"):

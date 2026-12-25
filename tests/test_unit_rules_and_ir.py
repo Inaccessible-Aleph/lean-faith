@@ -404,6 +404,22 @@ def test_numeric_falsifier_sandbox_guard_and_execution() -> None:
     assert parsed["converged"] is True
     assert parsed["residual"] > 2.0
 
+    # Hard memory cap (256 MB via Win32 Job Object on Windows / RLIMIT_AS on POSIX) rejects OOM bomb
+    oom_script = (
+        "import json\n"
+        "big = [0] * 50_000_000\n"
+        "print(json.dumps({'verdict': 'CONSISTENT', 'len': len(big)}))\n"
+    )
+    oom_parsed, oom_err = execute_sandboxed_python(oom_script, timeout_s=10.0)
+    assert oom_parsed is None
+    assert oom_err != ""
+
+    # Hard wall-clock timeout kills infinite loops cleanly
+    hang_script = "while True:\n    pass\n"
+    hang_parsed, hang_err = execute_sandboxed_python(hang_script, timeout_s=1.0)
+    assert hang_parsed is None
+    assert "timed out" in hang_err.lower()
+
 
 def test_multi_provider_inference_and_json_extraction() -> None:
     from lean_faith.providers import (

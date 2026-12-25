@@ -100,7 +100,15 @@ uv run lean-faith audit Foo.lean --spec spec.md --llm \
 For noncomputable real/complex analysis definitions (`∫`, `∑'`, `cexp`, `∣[k]`), Layer 3b (`--numeric-check`, **default `false` in untrusted GitHub PR Actions**) executes LLM-generated pure-Python checks inside defense-in-depth isolation:
 
 1. **Static AST Allowlist**: Permits only pure-math stdlib (`math`, `cmath`, `fractions`, `decimal`, `itertools`, `functools`, `statistics`, `json`, `random`); rejects file/OS/network imports, unsafe builtins, dunder escapes (`__*__`), `global`/`nonlocal`/`del`, and power-tower / giant-exponent DoS (`a ** b ** c`).
-2. **Scrubbed Subprocess & Resource Caps**: Runs `python -I -S` with `stdin=DEVNULL`, stripped environment (zero `OPENAI_API_KEY` / `GITHUB_TOKEN` visible), runtime `__builtins__` & `__import__` lockdown, 64 KB stdout cap, and POSIX `RLIMIT_AS` (256 MB) / `RLIMIT_CPU` (15s) / `RLIMIT_FSIZE` (0 bytes) / `RLIMIT_NOFILE` (16).
+2. **Scrubbed Subprocess & OS Hard Resource Limits**: Runs `python -I -S` with `stdin=DEVNULL`, stripped environment (zero `OPENAI_API_KEY` / `GITHUB_TOKEN` visible), runtime `__builtins__` & `__import__` lockdown, 4,300-digit int-string cap, 64 KB stdout cap, and wall-clock timeout:
+
+| Isolation Boundary | Linux / macOS (POSIX) | Windows (`win32`) |
+| --- | --- | --- |
+| Memory hard cap (256 MB) | `resource.RLIMIT_AS` | Win32 Job Object (`ProcessMemoryLimit` + `JobMemoryLimit`) |
+| CPU time cap (15s) | `resource.RLIMIT_CPU` | Win32 Job Object (`PerProcessUserTimeLimit`) + wall timeout |
+| Process tree kill & anti-fork | `proc.kill()` + timeout | Win32 Job Object (`ActiveProcessLimit=2` + `KILL_ON_JOB_CLOSE`) |
+| File-write / FD restriction | `RLIMIT_FSIZE=0`, `RLIMIT_NOFILE=16` | AST + stripped `__builtins__` (`open` removed) + isolated tempdir _(no kernel `RLIMIT_FSIZE` on Win32)_ |
+
 3. **2-Gate Zero-FP Audit**: Requires 2-resolution grid convergence (`N` vs `2N`) plus independent judge audit of Python-vs-Lean translation fidelity before upgrading any `ALIGNED` verdict.
 
 Pass `--no-numeric-check` to disable Layer 3b whenever auditing untrusted external code without container isolation.
@@ -167,7 +175,7 @@ theorem nat_div_zero_identity (n : Nat) : n / 0 = 0 := by simp
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v0.8.1
+- uses: Inaccessible-Aleph/lean-faith@v0.8.2
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating

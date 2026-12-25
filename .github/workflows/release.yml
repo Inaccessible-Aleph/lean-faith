@@ -5,13 +5,15 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-  id-token: write
+# Least-privilege default: no job gets write or OIDC permissions unless explicitly granted below.
+permissions: {}
 
 jobs:
   build:
+    name: Build sdist and wheel
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -20,8 +22,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build sdist and wheel
-        run: uv build
+      - name: Clean & build sdist and wheel
+        run: |
+          rm -rf dist
+          uv build
+          ls -lh dist/
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -29,9 +34,69 @@ jobs:
           name: dist
           path: dist/
 
-  github-release:
+  verify-wheel:
+    name: Verify built wheel in isolated venv
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache elan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-verify-wheel-v4.34.1
+
+      - name: Install Lean 4.34.1
+        shell: bash
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          fi
+          export PATH="$HOME/.elan/bin:$PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          elan toolchain install leanprover/lean4:v4.34.1
+          elan default leanprover/lean4:v4.34.1
+          lean --version
+
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: /tmp/dist
+
+      - name: Install wheel into clean isolated venv & verify bundled Extract.lean + seed suite
+        shell: bash
+        run: |
+          uv venv /tmp/verify-venv --python 3.12
+          uv pip install --python /tmp/verify-venv/bin/python /tmp/dist/lean_faith-*.whl
+          # Copy seed fixtures outside repo so `src/` cannot be accidentally imported
+          cp -r benchmarks/seed_cases /tmp/seed_cases
+          cd /tmp
+          /tmp/verify-venv/bin/lean-faith version
+          # Verify bundled Extract.lean inside installed wheel works end-to-end
+          /tmp/verify-venv/bin/lean-faith audit /tmp/seed_cases/01_vacuous_contradictory_bounds.lean --no-llm --fail-on critical && exit 1 || true
+          /tmp/verify-venv/bin/lean-faith audit /tmp/seed_cases/13_aligned_negation_theorem.lean --no-llm --fail-on warn
+          # Run full 26-case offline seed benchmark from installed wheel
+          mkdir -p /tmp/bench_check/benchmarks
+          cp -r /tmp/seed_cases /tmp/bench_check/benchmarks/seed_cases
+          cd /tmp/bench_check
+          /tmp/verify-venv/bin/lean-faith bench --dataset seed --out /tmp/seed_verify.json
+          /tmp/verify-venv/bin/python -c "import json; m=json.load(open('/tmp/seed_verify.json'))['metrics']; print(m); assert m['total']==26 and m['tp']==16 and m['tn']==10 and m['fp']==0 and m['fn']==0 and m['errors']==0"
+
+  github-release:
+    name: Create GitHub Release
+    needs: [build, verify-wheel]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -39,7 +104,7 @@ jobs:
           name: dist
           path: dist/
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -52,9 +117,14 @@ jobs:
             --clobber
 
   pypi-publish:
-    needs: build
+    name: Publish to PyPI (OIDC + PEP 740)
+    needs: [build, verify-wheel]
     runs-on: ubuntu-latest
-    environment: pypi
+    environment:
+      name: pypi
+      url: https://pypi.org/p/lean-faith
+    permissions:
+      id-token: write
     if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
     steps:
       - name: Download build artifacts
@@ -63,7 +133,8 @@ jobs:
           name: dist
           path: dist/
 
-      - name: Publish to PyPI (OIDC Trusted Publishing)
+      - name: Publish to PyPI with PEP 740 attestations
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
+          attestations: true
           skip-existing: true
