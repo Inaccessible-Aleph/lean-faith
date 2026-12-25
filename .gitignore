@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# lean-faith local caches & benchmark downloads
+.lean-faith-cache/
+benchmarks/data/
+benchmarks/results/
+
+# Lean / Lake build artifacts
+.lake/
+*.olean
+*.ilean
+*.trace
+*.hash
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env

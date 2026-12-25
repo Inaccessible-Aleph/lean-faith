@@ -1,0 +1,95 @@
+name: "lean-faith Semantic Audit"
+description: "Audit Lean 4 theorem statements for vacuous truths, totalisation traps, and informal-formal drift."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target:
+    description: "Path to a Lean file or directory to audit (ignored if diff-base is set)."
+    required: false
+    default: ""
+  diff-base:
+    description: "Git ref to diff against for incremental PR auditing (e.g. origin/main)."
+    required: false
+    default: ""
+  spec:
+    description: "Optional path to an informal specification markdown/LaTeX file."
+    required: false
+    default: ""
+  no-llm:
+    description: "Run deterministic Layers 0-2 only (0 API tokens)."
+    required: false
+    default: "true"
+  model:
+    description: "OpenAI model for Layer 3 blind back-translation and adversarial judging."
+    required: false
+    default: "gpt-5.4-mini"
+  dealias:
+    description: "Mask local definition names during Layer 3 blind back-translation."
+    required: false
+    default: "true"
+  verify-witness:
+    description: "Verify candidate Lean counterexample witnesses via the Lean 4 kernel."
+    required: false
+    default: "false"
+  sarif-output:
+    description: "Optional path to write a SARIF 2.1.0 report."
+    required: false
+    default: "lean-faith.sarif"
+  markdown-output:
+    description: "Optional path to write a Markdown summary for PR comments."
+    required: false
+    default: "lean-faith-report.md"
+  fail-on:
+    description: "Minimum severity to exit non-zero: none, warn, high, critical."
+    required: false
+    default: "critical"
+
+outputs:
+  sarif-file:
+    description: "Path to generated SARIF report."
+    value: ${{ inputs.sarif-output }}
+  markdown-file:
+    description: "Path to generated Markdown report."
+    value: ${{ inputs.markdown-output }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install uv
+      uses: astral-sh/setup-uv@v5
+
+    - name: Run lean-faith
+      shell: bash
+      run: |
+        ARGS=()
+        if [ -n "${{ inputs.diff-base }}" ]; then
+          CMD="diff"
+          ARGS+=(--base "${{ inputs.diff-base }}")
+        else
+          CMD="audit"
+          ARGS+=("${{ inputs.target }}")
+        fi
+        if [ -n "${{ inputs.spec }}" ]; then
+          ARGS+=(--spec "${{ inputs.spec }}")
+        fi
+        if [ "${{ inputs.no-llm }}" = "true" ]; then
+          ARGS+=(--no-llm)
+        else
+          ARGS+=(--model "${{ inputs.model }}")
+        fi
+        if [ "${{ inputs.dealias }}" = "true" ]; then
+          ARGS+=(--dealias)
+        fi
+        if [ "${{ inputs.verify-witness }}" = "true" ]; then
+          ARGS+=(--verify-witness)
+        fi
+        if [ -n "${{ inputs.sarif-output }}" ]; then
+          ARGS+=(--sarif-out "${{ inputs.sarif-output }}")
+        fi
+        if [ -n "${{ inputs.markdown-output }}" ]; then
+          ARGS+=(--markdown-out "${{ inputs.markdown-output }}")
+        fi
+        ARGS+=(--fail-on "${{ inputs.fail-on }}")
+        uv run --from "${{ github.action_path }}" lean-faith "$CMD" "${ARGS[@]}"

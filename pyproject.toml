@@ -1,0 +1,85 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lean-faith"
+version = "0.7.0"
+description = "Semantic specification auditor for Lean 4 theorem statements — catches vacuous truths, totalisation traps, and informal-formal drift before and after proof search."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "lean-faith contributors" },
+]
+keywords = [
+    "lean4",
+    "formal-verification",
+    "autoformalization",
+    "misformalization",
+    "mcp",
+    "ai-for-math",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+    "pydantic>=2.7.0",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+]
+
+[project.optional-dependencies]
+llm = [
+    "openai>=1.60.0",
+]
+mcp = [
+    "mcp>=1.2.0",
+]
+bench = [
+    "httpx>=0.27.0",
+]
+all = [
+    "openai>=1.60.0",
+    "mcp>=1.2.0",
+    "httpx>=0.27.0",
+]
+dev = [
+    "pytest>=8.2.0",
+    "ruff>=0.8.0",
+    "openai>=1.60.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+lean-faith = "lean_faith.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/Inaccessible-Aleph/lean-faith"
+Repository = "https://github.com/Inaccessible-Aleph/lean-faith"
+Issues = "https://github.com/Inaccessible-Aleph/lean-faith/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lean_faith"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]

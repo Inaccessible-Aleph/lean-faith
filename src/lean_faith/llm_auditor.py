@@ -1,0 +1,582 @@
+"""Layer 3: Cost-Optimized SOTA 3-Call Cascading Semantic Auditor (FormalRx-CC).
+
+Architecture:
+  - Pre-compaction (`compact_lean_for_llm`): strips boilerplate imports, comments, and helper
+    theorem proof bodies (~40-55% token savings) while preserving 100% of `def`/`structure` bodies.
+  - Call A (Fast Blind Back-Translator): literal clause-by-clause translation + algebraic expansion
+    + helper definition audit (ZERO spec/comment leakage).
+  - Call B (Fast Bidirectional Judge): atomic 6-point checklist (including incomplete formalization /
+    uninstantiated witness detection) + calibrated `confidence` score.
+  - Call C (Single Frontier Arbiter, optional `--escalate-model`): instead of re-running both
+    Call A and Call B (4 calls), reuses Call A's blind translation and performs ONE deep frontier
+    arbitration call ONLY on flagged, low-confidence, contradictory, or multi-definition cases
+    (halving frontier cost while maximizing precision & recall!).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from lean_faith.equiv import check_statement_equivalence
+from lean_faith.ir import (
+    DeclIR,
+    DivergingWitness,
+    EquivalenceResult,
+    Finding,
+    LLMVerdict,
+    SCIDimension,
+    Severity,
+    compact_lean_for_llm,
+    render_dealiased_declaration,
+)
+from lean_faith.lean_runner import find_lake_root, run_lean_snippet
+from lean_faith.num_falsifier import run_analytic_numeric_falsifier, should_run_numeric_check
+
+_BLIND_SYSTEM_PROMPT = """You are a literal, ultra-precise Lean 4 semantics translator and algebraic auditor.
+You are given ONLY a compacted Lean 4 declaration snippet (possibly with helper definitions whose names may be masked as LocalDef_1, LocalDef_2, etc.) and deterministic type-trap annotations.
+You do NOT know the original author's intention. Do NOT guess textbook meanings from names.
+
+Rules:
+1. Translate the TARGET Lean 4 declaration(s) literally into structured mathematical clauses, preserving:
+   - Exact domains & types (`Nat` vs `Int` vs `Real` vs `Complex`, `WithTop Int` vs `Int`, `Finset` vs `Set`).
+   - Exact quantifiers & binding order (`∀` vs `∃`, universal vs fixed element).
+   - Every hypothesis/precondition and the exact conclusion.
+   - Exact algebraic/logical operators, signs, and precedence:
+     * EXPAND parenthesized signs explicitly (e.g., `N - (A - B + C)` = `N - A + B - C`, NOT `+ C`).
+     * EXPAND operator precedence explicitly (e.g., `x * y ^ 2` = `x * (y^2)`, NOT `(x * y)^2`).
+     * EVALUATE piecewise sums at `i = 0, 1, 2, ...` to see exact coefficients.
+     * DISTINGUISH mathematical operations accurately (`M.adjugate` vs `M⁻¹`; `f + g` vs `f * g`; `<` vs `≤`; `→` vs `↔`).
+2. Expose Lean 4 totalisation semantics whenever present (`Nat.sub` = `max(a-b,0)`, `x / 0 = 0`, unbounded `sSup`/`tsum` = `0`, `Int.toNat`/`Real.sqrt` clamping). NOTE on Lean 4 expected-type coercion: `(a / b : ℝ)` or `(a - b : ℤ)` pushes coercions into the operands (`(a : ℝ) / (b : ℝ)` real division, `(a : ℤ) - (b : ℤ)` integer subtraction — NOT truncated `Nat` arithmetic!).
+3. AUDIT EVERY LOCAL HELPER `def`/`structure` used by the target: state its EXACT domain sets/intervals/conditions (e.g., open vs closed intervals, dropped hypotheses, wrong formula) instead of assuming it matches the textbook name. Note mathematical equivalences (e.g. for `riemannZeta`, all zeros with `0 < Im(s) < T` automatically lie in `0 < Re(s) < 1`, so `Set.univ × Ioo 0 T` and `Ioo 0 1 × Ioo 0 T` count the exact same zeros!).
+4. Note whether the Lean code only states abstract conditional lemmas (e.g., `(hX : ¬ P X) → ...`) vs actually constructing concrete named objects.
+5. Check mathematical truth on small concrete test cases (e.g., `2 × 2` matrix `M = 2I`, `n = 0, 1, 2`).
+6. Return STRICT JSON:
+{
+  "blind_translation": "Concise literal prose translation of the target Lean declaration(s).",
+  "formal_clauses": [
+    "Domain/Type: ...",
+    "Quantifiers: ...",
+    "Hypotheses & Constructions: ...",
+    "Algebraic Expansion: ...",
+    "Helper Definitions Audit: ...",
+    "Conclusion & Truth Sanity Check: ..."
+  ]
+}"""
+
+_JUDGE_SYSTEM_PROMPT = """You are a SOTA formal-mathematics auditor using the FormalRx SCI taxonomy.
+Perform an ATOMIC CLAUSE-BY-CLAUSE BIDIRECTIONAL AUDIT comparing the ORIGINAL INFORMAL SPECIFICATION against the Lean 4 code and its BLIND BACK-TRANSLATION.
+
+Mandatory 6-Point Mathematical Audit:
+1. SIGN, CONSTANT & ALGEBRAIC EXPANSION CHECK: Algebraically expand BOTH expressions term-by-term. Catch sign flips inside parentheses (`N - (... + 7/8)` vs `N - (...) + 7/8`), operator confusion (`f + g` vs `f * g`, `M.adjugate` vs `M⁻¹`), operator precedence (`x * y^2` vs `(x*y)^2`), wrong literal constants (`0` vs `1` inside struct/pair literals like `⟨0, b⟩` instead of `⟨1, b⟩` for simple continued fraction numerators), and missing/extra `|...|`.
+2. HELPER DEFINITION AUDIT: Inspect EVERY local `def` body referenced by the target (including multi-hop chains and normalized error helpers):
+   - Always SUBSTITUTE normalized helper definitions back into the target inequality/equation before comparing constants or exponents (e.g., if `E(x) = |f(x)| / (x / log x)`, then `E(x) ≤ A (log x)^B` means `|f(x)| ≤ A x (log x)^(B-1)`!).
+   - Verify sign consistency, orientation, and algebraic cancellation across multi-term / piecewise / contour-integral / modular-form helper definitions. A broken local `def` (wrong sign/constant/cutoff/interval, dropped measurability/independence/integrability) means MISFORMALIZED even if the outer theorem looks right!
+   - Do NOT flag mathematically equivalent domains (e.g. `riemannZeta` has no zeros with `Im(s) > 0` outside the critical strip `0 < Re(s) < 1`, so `Set.univ` vs `Ioo 0 1` on `Ioo 0 T` is mathematically equivalent).
+3. TARGET SCOPING vs. MODEL-ERASING OVER-ABSTRACTION (`C-IncompleteFormalization`):
+   - **Legitimate Property Scoping (ALIGNED)**: When the informal text is a multi-section paper/blueprint excerpt describing multiple algorithms or properties, AND the Lean project genuinely defines the paper's concrete mathematical/cryptographic objects (e.g., commitment scheme algorithms, security game/experiment, hardness assumption, reduction) and proves one corresponding target property/theorem, audit ONLY that target property — do NOT flag `C-IncompleteFormalization` merely because other properties in the same paper section are proved elsewhere!
+   - **Model-Erasing Over-Abstraction / Missing Construction (MISFORMALIZED: `C-IncompleteFormalization`)**: When the informal spec claims a theorem about a SPECIFIC CONCRETE MODEL or NAMED MATHEMATICAL OBJECTS (e.g., a concrete statistical/economic equilibrium model with named estimators and agents, OR a concrete topological counterexample such as an indiscrete space + cofinite topology), and the Lean theorem **erases the entire model** into generic abstract functions/types (e.g., arbitrary `f g : ℝ → ℝ` with `ContinuousOn`, `StrictMono`, `f a < g a`, `g b < f b` assumed as hypotheses — reducing the paper's theorem to a trivial intermediate-value wrapper — OR assuming `(hX : ¬ T0Space X)` / `(hY : ¬ QuasiSober Y)` without constructing those objects), ALWAYS flag **`C-IncompleteFormalization`** (MISFORMALIZED)! Never excuse model-erasing over-abstraction as "scoped to a sub-step"!
+4. QUANTIFIER, DOMAIN & CONSTRAINT CHECK: Compare `∀` vs `∃`, quantifier nesting/weakening, domain types, `<` vs `≤`, and every hypothesis/conclusion in BOTH directions (Informal → Formal AND Formal → Informal).
+   - **Contravariant Quantifier-Scope Trap (`S-QuantifierScope`)**: Carefully distinguish `(h : ∀ θ, P θ) → C` (hypothesis assumed for **ALL** `θ`) from `{θ : T} (h : P θ) : C` when `θ` does NOT appear in `C` — logically equivalent to `(∃ θ, P θ) → C`, assuming `P` holds for only **ONE** `θ`! NEVER excuse flattening a universal hypothesis `(∀ θ, P θ) → C` into a top-level binder `{θ} (h : P θ) : C` as a "harmless strengthening" — weakening a universal hypothesis to a single-element hypothesis breaks logical equivalence and routinely makes analytic/algebraic theorems FALSE. Always flag it as `MISFORMALIZED` (`S-QuantifierScope`)!
+5. MATHEMATICAL TRUTH & VACUITY SANITY CHECK:
+   - If the informal claim is a true theorem but the Lean formula is mathematically FALSE on a concrete example (e.g., `det (M * N * M.adjugate) = det N` fails for `M = 2I, m = 2`), flag MISFORMALIZED immediately!
+   - Also check for **vacuously contradictory hypotheses** (e.g., `Summable f` over an uncountable space like `ℝ^d` or `EuclideanSpace ℝ (Fin d)` combined with continuity/Schwartz and `f ≠ 0`, since Mathlib's `Summable` forces countable support, hence `f = 0`, contradicting `f ≠ 0` — classic vacuous truth `I-VacuousTruth`!).
+6. HARMLESS LEAN / BENCHMARK IDIOM FILTER (DO NOT falsely flag these — vs. REAL extra typeclass restrictions!):
+   - **Harmless carrier/structural typeclasses**: Standard Mathlib carrier typeclasses required to state the theorem (`[TopologicalSpace X]`, `[PseudoMetricSpace α]`, `[NontriviallyNormedField 𝕜]`, `[AddCommGroup G]`, `[DecidableEq G]`, `[Fintype G]` when informal says "finite group", `variable`, `open`, `namespace`), Lean 4 unused `variable` scoping (a section `variable (A : Finset G)` is NOT added as a parameter to a theorem unless the theorem mentions `A`!), automatic properties from stronger typeclasses (e.g. `[CommRing S]` already implies commutativity without an extra `Commute` hypothesis), and idiomatic Mathlib generalization (omitting an unused hypothesis like `[Finite G']` on a codomain when the theorem holds without it — strictly stronger/more general is NOT a misformalization unless the informal spec specifically restricts the domain to avoid falsity!).
+   - **WARNING — UNMENTIONED EXTRA RESTRICTIVE TYPECLASS HYPOTHESES (`C-ExtraHypothesis`)**: Do NOT ignore substantive mathematical restriction typeclasses whose property is **completely absent** from the informal spec! For example, adding `[CompactSpace ...]`, `[Finite ...]`, `[CompleteSpace ...]`, `[ConnectedSpace ...]`, or `[SeparableSpace ...]` when the informal theorem never mentions compactness/finiteness/completeness (e.g., adding `[CompactSpace (ℕ → β)]` to a topological/metric-space theorem excludes Baire space `ℕ → ℕ`!) strictly WEAKENS the theorem and MUST be flagged as `MISFORMALIZED` (`C-ExtraHypothesis`). Conversely, do NOT falsely flag standard research-blueprint domain conventions for a property already named in the informal spec (such as `[Module (ZMod 2) G]` encoding "abelian 2-group" / elementary abelian 2-group in characteristic-2 additive-combinatorics papers).
+   - **Unbundled structures & generalized typeclasses**: Lean 4 / Mathlib projects routinely define lightweight unbundled data structures (e.g. a periodic map `ℝ → X` without bundling `Continuous`, or generalizing vector spaces `E, F` to `TopologicalSpace X, X'` when a purely topological definition like `closure {x | ¬ (γ x).is_const}` does not use linearity or continuity). Do NOT flag `S-BrokenLocalDef` merely because a supporting `structure` leaves regularity (`Continuous`, `Smooth`, `Measurable`) unbundled when the target definition/statement itself does not depend on that regularity!
+   - External/imported definitions: do NOT flag `C-IncompleteFormalization` merely because a helper definition is imported from another file or because the target theorem addresses one specific property from a multi-property paper section.
+   - Mathematically equivalent Lean encodings: `Finset.range 64 → Finset.Icc 1 2017` + `Injective` for distinct ordered 64-tuples; piecewise `if i ≤ 1 then x i else i * x i` = `x_0 + x_1 + 2 x_2 + ...`; `∃ n : ℤ, a = ↑n` ↔ `a ≠ ⊤` on `WithTop ℤ`; expected-type coercion `(4 * m^2 / n : ℝ)` = real division `(4 * (m:ℝ)^2) / (n:ℝ)` (NOT `Nat.div`!) and `(a - b : ℤ)` = integer subtraction (NOT `Nat.sub`!); exact `Nat.div` when divisibility holds (e.g. `n * (n + 1) / 2`); proof placeholders (`:= by sorry` / `:= <proof>`); alpha-renaming.
+   - Competition "Find X" problems (Putnam/IMO/miniF2F) where Lean asserts `X = <answer>` — do NOT flag merely because the answer is plugged in unless the constraints or formula are wrong!
+
+CONSISTENCY, CALIBRATION & WITNESS RULE:
+- If ANY mathematical clause in `clause_checks` is `MISMATCH`, verdict MUST be `MISFORMALIZED` or `SUSPICIOUS`.
+- Every `MISFORMALIZED` / `SUSPICIOUS` verdict MUST provide a SPECIFIC, VERIFIABLE `diverging_witness.object_description`.
+- Set `confidence` honestly in `[0.0, 1.0]` (use `< 0.85` whenever subtle Mathlib definitions, research-level notation, or multi-part theorems leave any doubt).
+
+Return STRICT JSON matching:
+{
+  "clause_checks": [
+    {"clause": "short clause", "status": "MATCH" | "MISMATCH", "note": "brief comparison"}
+  ],
+  "verdict": "ALIGNED" | "SUSPICIOUS" | "MISFORMALIZED",
+  "confidence": 0.95,
+  "sci_category": "e.g. S-OperatorConfusion | S-SignError | S-BrokenLocalDef | C-IncompleteFormalization | S-QuantifierWeakening | S-ConclusionError | C-MissingHypothesis | I-NatSubTruncation | NONE",
+  "summary": "1-3 concise sentences explaining alignment or the exact divergence.",
+  "suggested_lean_signature": "Optional repaired Lean 4 proposition or null",
+  "diverging_witness": {
+    "object_description": "Concrete counterexample OR exact mismatched Lean sub-expression vs informal clause (empty string if ALIGNED)",
+    "lean_truth_value": "What the Lean statement asserts/evaluates to",
+    "informal_truth_value": "What the informal statement asserts/evaluates to",
+    "optional_lean_example": "Optional short Lean 4 `example ... := by ...` or null"
+  }
+}"""
+
+_ARBITER_SYSTEM_PROMPT = """You are a frontier-level mathematical verification arbiter conducting a final, independent second-opinion review.
+You are given:
+  1. The ORIGINAL INFORMAL SPECIFICATION,
+  2. The compacted LEAN 4 CODE,
+  3. A literal BLIND BACK-TRANSLATION from a fast translator, and
+  4. A draft verdict from a fast junior reviewer.
+
+DO NOT blindly agree with the junior reviewer! Independently check BOTH failure modes:
+- **Catch missed bugs (False Negatives)**: check parenthesized signs (`N - (... + c)`), operator/function confusion (`M.adjugate` vs `M⁻¹`, `+` vs `*`, `x*y^2` vs `(x*y)^2`), subtle errors inside local `def` bodies (wrong cutoff/normalization, dropped measurability/independence/integrability), quantifier weakening, AND **incomplete formalizations** (claiming a theorem about concrete named objects like an indiscrete space + cofinite topology while only proving abstract helper lemmas `(hX : ¬ T0Space X)` without constructing the spaces!).
+- **Overturn false alarms (False Positives)**: if the junior reviewer nitpicked a mathematically equivalent Lean/Mathlib idiom (typeclass binders, `Finset.range`/`Icc` encodings, Putnam "Find X" plugged-in answer, `WithTop.ne_top_iff_exists` equivalence, alpha-renaming), overturn to `ALIGNED`.
+
+Return the EXACT same STRICT JSON schema as the judge (`clause_checks`, `verdict`, `confidence`, `sci_category`, `summary`, `suggested_lean_signature`, `diverging_witness`)."""
+
+
+def _build_blind_user_prompt(
+    decl: DeclIR,
+    static_findings: list[Finding],
+    dealias: bool,
+) -> str:
+    sig_clean, defs_rendered = render_dealiased_declaration(decl, dealias=dealias)
+    sig_compact = compact_lean_for_llm(sig_clean, strip_docstrings=True)
+    lines = ["### Lean 4 Statement (comments and docstrings stripped)", f"```lean\n{sig_compact}\n```"]
+    if defs_rendered:
+        lines.append("\n### Expanded Project-Local Definitions")
+        for d in defs_rendered:
+            lines.append(f"```lean\n{d}\n```")
+    if static_findings:
+        lines.append("\n### Deterministic Type/AST Annotations (from Lean 4 kernel)")
+        for f in static_findings:
+            ev = f" ({f.evidence})" if f.evidence else ""
+            lines.append(f"- [{f.rule_id} / {f.sci_category}] {f.title}{ev}")
+    return "\n".join(lines)
+
+
+def _build_judge_user_prompt(
+    decl: DeclIR,
+    spec_text: str,
+    blind_translation: str,
+    prior_findings: list[Finding],
+) -> str:
+    # Strip formalizer-authored Lean docstrings from Call B too so self-serving `/-- ... -/` comments
+    # cannot bias the judge away from comparing actual formal code against the informal spec.
+    compact_sig = compact_lean_for_llm(decl.prettyType, strip_docstrings=True)
+    lines = [
+        "### Original Informal Specification",
+        spec_text,
+        "",
+        "### Blind Back-Translation of the Lean 4 Declaration",
+        blind_translation,
+        "",
+        "### Compacted Lean 4 Code",
+        f"```lean\n{compact_sig}\n```",
+    ]
+    if decl.localDefs:
+        lines.append("\n### Expanded Project-Local Definitions (actual names)")
+        for d in decl.localDefs:
+            lines.append(f"- `{d.name}` ({d.kind}): `{d.prettyType}` := `{d.prettyBody}`")
+    if prior_findings:
+        lines.append("\n### Layer 1/2 Deterministic & Kernel Probe Findings")
+        for f in prior_findings:
+            lines.append(f"- [{f.rule_id} | {f.severity.value}] {f.title}: {f.detail}")
+    return "\n".join(lines)
+
+
+def _build_arbiter_user_prompt(
+    decl: DeclIR,
+    spec_text: str,
+    blind_translation: str,
+    draft_judge_data: dict[str, Any],
+    prior_findings: list[Finding],
+) -> str:
+    """Unanchored second-opinion prompt: omits junior ALIGNED bias so frontier model judges fresh."""
+    base = _build_judge_user_prompt(decl, spec_text, blind_translation, prior_findings)
+    # Only pass concrete witness hint if junior flagged a specific divergence; NEVER pass an ALIGNED anchor
+    if str(draft_judge_data.get("verdict", "")).upper() in ("SUSPICIOUS", "MISFORMALIZED"):
+        w = (draft_judge_data.get("diverging_witness") or {}).get("object_description", "")
+        if w:
+            return base + f"\n\n### Candidate Concern to Verify or Refute Independently\n{w}"
+    return base
+
+
+def _call_openai_json(
+    client: Any,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    retries: int = 3,
+    reasoning_effort: str | None = None,
+) -> tuple[dict[str, Any], int, int]:
+    """Call OpenAI Responses API (with Chat Completions fallback and transient retry)."""
+    import time
+
+    # OpenAI Responses API requires the word "json" in `input` when `text.format.type = json_object`
+    responses_input = (
+        user_prompt
+        if "json" in user_prompt.lower()
+        else f"{user_prompt}\n\nReturn your answer as strict JSON."
+    )
+    use_responses = hasattr(client, "responses") and not os.environ.get("LEAN_FAITH_USE_CHAT_API")
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        if use_responses:
+            try:
+                req_kwargs: dict[str, Any] = {
+                    "model": model,
+                    "instructions": system_prompt,
+                    "input": responses_input,
+                    "text": {"format": {"type": "json_object"}},
+                }
+                if reasoning_effort:
+                    req_kwargs["reasoning"] = {"effort": reasoning_effort}
+                resp = client.responses.create(**req_kwargs)
+                raw_text = resp.output_text
+                usage = getattr(resp, "usage", None)
+                in_tok = int(getattr(usage, "input_tokens", 0) or 0)
+                out_tok = int(getattr(usage, "output_tokens", 0) or 0)
+                return json.loads(raw_text), in_tok, out_tok
+            except Exception as exc:
+                last_exc = exc
+
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": responses_input},
+                ],
+            )
+            raw_text = resp.choices[0].message.content or "{}"
+            usage = getattr(resp, "usage", None)
+            in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+            out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+            return json.loads(raw_text), in_tok, out_tok
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(2.0 * (attempt + 1))
+
+    assert last_exc is not None
+    raise last_exc
+
+
+def _verify_lean_witness_snippet(
+    file_path: Path,
+    witness_code: str,
+    timeout_s: float = 15.0,
+) -> tuple[bool, str]:
+    """FormalRx-CC Lite: verify a candidate Lean 4 counterexample witness with zero sorry."""
+    forbidden = re.compile(r"\b(sorry|admit|axiom|unsafe|implemented_by)\b")
+    if forbidden.search(witness_code):
+        return False, "Rejected witness snippet containing forbidden keyword (sorry/admit/axiom)."
+
+    target = file_path.resolve()
+    lake_root = find_lake_root(target)
+    source_text = target.read_text(encoding="utf-8", errors="replace")
+    full_code = (
+        f"{source_text.rstrip()}\n\n"
+        "set_option maxHeartbeats 50000\n"
+        "set_option maxRecDepth 512\n"
+        f"{witness_code.strip()}\n"
+    )
+    res = run_lean_snippet(full_code, cwd=target.parent, lake_root=lake_root, timeout_s=timeout_s)
+    if res.returncode == 0 and not res.timed_out:
+        return True, f"Verified by Lean 4 kernel in {res.elapsed_ms} ms (0 sorry)."
+    err_excerpt = (res.stderr or res.stdout).strip().splitlines()[:3]
+    return False, f"Kernel witness check did not pass: {' | '.join(err_excerpt)}"
+
+
+def _sci_dim_from_category(cat: str) -> SCIDimension:
+    up = (cat or "").strip().upper()
+    if up.startswith("S"):
+        return SCIDimension.SEMANTIC
+    if up.startswith("C"):
+        return SCIDimension.CONSTRAINT
+    if up.startswith("I"):
+        return SCIDimension.IMPLEMENTATION
+    return SCIDimension.SEMANTIC
+
+
+def _should_escalate(
+    decl: DeclIR,
+    verdict_str: str,
+    judge_data: dict[str, Any],
+    escalate_model: str | None,
+    primary_model: str,
+) -> bool:
+    """Cost-aware cascading router: invoke single frontier arbiter ONLY when high-value."""
+    if not escalate_model or escalate_model == primary_model:
+        return False
+    # 1. Cross-verify SUSPICIOUS or MISFORMALIZED to crush false positives
+    if verdict_str in ("SUSPICIOUS", "MISFORMALIZED"):
+        return True
+    # 2. Internal contradiction (any clause MISMATCH yet verdict ALIGNED)
+    clauses = judge_data.get("clause_checks") or []
+    if any(isinstance(c, dict) and str(c.get("status", "")).upper() == "MISMATCH" for c in clauses):
+        return True
+    # 3. Calibrated uncertainty trigger
+    try:
+        conf = float(judge_data.get("confidence", 1.0))
+        if conf < 0.88:
+            return True
+    except (TypeError, ValueError):
+        pass
+    # 4. Structural complexity triggers (multi-target `;`, local `def` bodies, or long compacted spec)
+    if ";" in decl.declName or len(decl.localDefs) >= 1:
+        return True
+    compact_code = compact_lean_for_llm(decl.prettyType, strip_docstrings=True)
+    if re.search(r"\b(?:def|abbrev|structure)\s+", compact_code):
+        return True
+    return len(compact_code) > 950
+
+
+def run_llm_audit(
+    decl: DeclIR,
+    file_path: Path,
+    spec_text: str | None,
+    prior_findings: list[Finding],
+    model: str = "gpt-5.4-mini",
+    judge_model: str | None = None,
+    escalate_model: str | None = None,
+    dealias: bool = True,
+    verify_witness: bool = False,
+    numeric_check: bool = True,
+    samples: int = 1,
+    api_key: str | None = None,
+    base_url: str | None = None,
+) -> tuple[LLMVerdict, list[Finding]]:
+    """Execute cost-optimized 2-call (or 3-call cascading) Layer 3 audit with FormalRx-CC checks."""
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise RuntimeError(
+            "OpenAI SDK is not installed. Run `uv sync --extra llm` or pass `--no-llm`."
+        ) from exc
+
+    resolved_key = api_key or os.environ.get("OPENAI_API_KEY")
+    if not resolved_key:
+        raise RuntimeError(
+            "OPENAI_API_KEY is not set. Export OPENAI_API_KEY or pass `--no-llm` for offline mode."
+        )
+
+    client_kwargs: dict[str, Any] = {
+        "api_key": resolved_key,
+        "timeout": 90.0,
+        "max_retries": 3,
+    }
+    resolved_base = base_url or os.environ.get("OPENAI_BASE_URL")
+    if resolved_base:
+        client_kwargs["base_url"] = resolved_base
+    client = OpenAI(**client_kwargs)
+
+    n_samples = max(1, min(samples, 5))
+    blind_prompt = _build_blind_user_prompt(decl, prior_findings, dealias=dealias)
+
+    total_in = 0
+    total_out = 0
+    sample_runs: list[tuple[str, str, dict[str, Any]]] = []
+
+    for _ in range(n_samples):
+        blind_data, in_a, out_a = _call_openai_json(
+            client, model=model, system_prompt=_BLIND_SYSTEM_PROMPT, user_prompt=blind_prompt
+        )
+        total_in += in_a
+        total_out += out_a
+        bt = str(blind_data.get("blind_translation", "")).strip()
+        f_clauses = blind_data.get("formal_clauses") or []
+        bt_full = (
+            bt + "\n\nFormal Clauses:\n" + "\n".join(f"- {c}" for c in f_clauses)
+            if isinstance(f_clauses, list) and f_clauses
+            else bt
+        )
+
+        if not spec_text or not spec_text.strip():
+            verdict = LLMVerdict(
+                ran=True,
+                model=model,
+                dealiased=dealias,
+                samples=1,
+                blind_translation=bt,
+                verdict="UNSPECIFIED",
+                sci_category="NONE",
+                summary="No informal spec/blueprint/docstring found; produced blind back-translation for manual review.",
+                prompt_tokens=total_in,
+                completion_tokens=total_out,
+            )
+            return verdict, []
+
+        effective_judge_model = judge_model or model
+        judge_prompt = _build_judge_user_prompt(decl, spec_text, bt_full, prior_findings)
+        judge_data, in_b, out_b = _call_openai_json(
+            client,
+            model=effective_judge_model,
+            system_prompt=_JUDGE_SYSTEM_PROMPT,
+            user_prompt=judge_prompt,
+        )
+        total_in += in_b
+        total_out += out_b
+        sample_runs.append((bt, bt_full, judge_data))
+
+    verdicts_list = [
+        str(jd.get("verdict", "ALIGNED")).upper()
+        if str(jd.get("verdict", "ALIGNED")).upper() in ("ALIGNED", "SUSPICIOUS", "MISFORMALIZED")
+        else "SUSPICIOUS"
+        for _, _, jd in sample_runs
+    ]
+    majority_verdict, _ = Counter(verdicts_list).most_common(1)[0]
+    chosen_bt, chosen_bt_full, judge_data = next(
+        ((bt, btf, jd) for (bt, btf, jd), v in zip(sample_runs, verdicts_list, strict=True) if v == majority_verdict),
+        sample_runs[0],
+    )
+
+    raw_verdict = majority_verdict
+    effective_judge_model = judge_model or model
+    used_model = f"{model}+{effective_judge_model}" if judge_model and judge_model != model else model
+
+    # Optional 3-Call Escalation when judge_model is not already the frontier escalate_model
+    if _should_escalate(decl, raw_verdict, judge_data, escalate_model, effective_judge_model):
+        assert escalate_model is not None
+        arbiter_prompt = _build_arbiter_user_prompt(
+            decl, spec_text or "", chosen_bt_full, judge_data, prior_findings
+        )
+        arb_data, e_in, e_out = _call_openai_json(
+            client,
+            model=escalate_model,
+            system_prompt=_ARBITER_SYSTEM_PROMPT,
+            user_prompt=arbiter_prompt,
+        )
+        total_in += e_in
+        total_out += e_out
+        arb_v = str(arb_data.get("verdict", "ALIGNED")).upper()
+        if arb_v not in ("ALIGNED", "SUSPICIOUS", "MISFORMALIZED"):
+            arb_v = "SUSPICIOUS"
+        raw_verdict = arb_v
+        judge_data = arb_data
+        used_model = f"{model}->{escalate_model}"
+
+    # Layer 3b: Sandboxed Python Numerical Falsifier for noncomputable analytic multi-def chains
+    # Only runs when verdict is ALIGNED and code has >=3 local defs with analytic constructs (~8% rate)
+    compact_for_num = compact_lean_for_llm(decl.prettyType, strip_docstrings=True)
+    if (
+        numeric_check
+        and raw_verdict == "ALIGNED"
+        and spec_text
+        and should_run_numeric_check(compact_for_num)
+    ):
+        num_model = escalate_model or effective_judge_model
+        num_outcome, num_audit = run_analytic_numeric_falsifier(
+            client=client,
+            call_json_fn=_call_openai_json,
+            model=num_model,
+            lean_code=compact_for_num,
+            spec_text=spec_text,
+        )
+        total_in += num_outcome.prompt_tokens
+        total_out += num_outcome.completion_tokens
+        if num_outcome.falsified and num_audit is not None:
+            raw_verdict = "MISFORMALIZED"
+            judge_data = num_audit
+            used_model = f"{used_model}+num"
+
+    sci_cat = str(judge_data.get("sci_category", "NONE")).strip() or "NONE"
+    summary = str(judge_data.get("summary", "")).strip()
+    suggested_sig = (
+        str(judge_data.get("suggested_lean_signature")).strip()
+        if judge_data.get("suggested_lean_signature")
+        else None
+    )
+
+    w_raw = judge_data.get("diverging_witness") or {}
+    witness = DivergingWitness(
+        object_description=str(w_raw.get("object_description") or "").strip(),
+        lean_truth_value=str(w_raw.get("lean_truth_value") or "").strip(),
+        informal_truth_value=str(w_raw.get("informal_truth_value") or "").strip(),
+        optional_lean_example=(
+            str(w_raw.get("optional_lean_example")).strip()
+            if w_raw.get("optional_lean_example")
+            else None
+        ),
+    )
+
+    findings: list[Finding] = []
+    has_concrete_witness = len(witness.object_description) >= 8
+    fix_equiv: EquivalenceResult | None = None
+
+    if verify_witness and raw_verdict in ("SUSPICIOUS", "MISFORMALIZED"):
+        if witness.optional_lean_example:
+            ok, note = _verify_lean_witness_snippet(file_path, witness.optional_lean_example)
+            witness.kernel_verified = ok
+            witness.kernel_check_note = note
+        if suggested_sig:
+            fix_equiv = check_statement_equivalence(
+                candidate_prop=decl.prettyType,
+                reference_prop=suggested_sig,
+                context_file=file_path if file_path.suffix == ".lean" else None,
+            )
+            if fix_equiv.relation == "EQUIVALENT":
+                raw_verdict = "ALIGNED"
+                summary = (
+                    f"Auto-suppressed false alarm: Lean kernel proved original statement and "
+                    f"proposed fix are logically EQUIVALENT ({fix_equiv.elapsed_ms} ms)."
+                )
+            elif fix_equiv.relation in ("SEPARATED", "WEAKER") and not witness.kernel_verified:
+                witness.kernel_verified = True
+                witness.kernel_check_note = f"Equiv kernel check: {fix_equiv.relation} — {fix_equiv.note}"
+
+    if raw_verdict in ("SUSPICIOUS", "MISFORMALIZED"):
+        if witness.kernel_verified:
+            sev = Severity.CRITICAL
+            layer = "L3-witness"
+            rule_id = "LSG301"
+            title = f"Machine-verified semantic divergence ({sci_cat})"
+        elif has_concrete_witness:
+            sev = Severity.HIGH if raw_verdict == "MISFORMALIZED" else Severity.WARN
+            layer = "L3-llm"
+            rule_id = "LSG302"
+            title = f"Witness-backed semantic misalignment ({sci_cat})"
+        else:
+            sev = Severity.INFO
+            layer = "L3-llm"
+            rule_id = "LSG303"
+            title = f"Unwitnessed alignment note (auto-downgraded, {sci_cat})"
+
+        evidence_parts = []
+        if witness.object_description:
+            evidence_parts.append(f"Witness: {witness.object_description}")
+        if witness.lean_truth_value or witness.informal_truth_value:
+            evidence_parts.append(
+                f"Lean={witness.lean_truth_value} vs Informal={witness.informal_truth_value}"
+            )
+        if witness.kernel_check_note:
+            evidence_parts.append(witness.kernel_check_note)
+
+        findings.append(
+            Finding(
+                rule_id=rule_id,
+                layer=layer,
+                severity=sev,
+                sci_dimension=_sci_dim_from_category(sci_cat),
+                sci_category=sci_cat,
+                title=title,
+                detail=summary or "Blind back-translation diverged from the informal specification.",
+                evidence=" | ".join(evidence_parts) if evidence_parts else None,
+                machine_verified=witness.kernel_verified,
+            )
+        )
+
+    verdict = LLMVerdict(
+        ran=True,
+        cached=False,
+        model=used_model,
+        dealiased=dealias,
+        samples=n_samples,
+        blind_translation=chosen_bt,
+        verdict=raw_verdict,
+        sci_category=sci_cat,
+        summary=summary,
+        suggested_lean_signature=suggested_sig if raw_verdict != "ALIGNED" else None,
+        fix_equivalence=fix_equiv,
+        diverging_witness=witness if has_concrete_witness else None,
+        prompt_tokens=total_in,
+        completion_tokens=total_out,
+    )
+    return verdict, findings

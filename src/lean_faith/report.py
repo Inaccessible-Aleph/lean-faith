@@ -1,0 +1,339 @@
+"""Report renderers: Rich Terminal, JSON, Markdown PR comment (with GitHub suggestion), SARIF 2.1.0, and Interactive HTML."""
+
+from __future__ import annotations
+
+import html
+import json
+from typing import Any
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from lean_faith.ir import AuditReport, Severity
+
+_SEV_STYLE = {
+    Severity.CRITICAL: "bold red",
+    Severity.HIGH: "red",
+    Severity.WARN: "yellow",
+    Severity.INFO: "cyan",
+}
+
+_SARIF_LEVEL = {
+    Severity.CRITICAL: "error",
+    Severity.HIGH: "error",
+    Severity.WARN: "warning",
+    Severity.INFO: "note",
+}
+
+
+def render_terminal(report: AuditReport, console: Console | None = None) -> None:
+    console = console or Console()
+    header = (
+        f"[bold]lean-faith v{report.version}[/bold] | Target: [cyan]{report.target}[/cyan] | "
+        f"Declarations: {len(report.results)} | Tokens: {report.total_tokens}"
+    )
+    if report.skipped_unchanged_decls:
+        header += f" | Skipped unchanged: {report.skipped_unchanged_decls}"
+    if report.lean_version:
+        header += f" | Lean: {report.lean_version}"
+    console.print(Panel(header, expand=False))
+
+    for gate_note in report.external_gate_notes:
+        console.print(f"[dim]External gate: {gate_note}[/dim]")
+
+    if report.errors:
+        for err in report.errors:
+            console.print(f"[bold red]ERROR:[/bold red] {err}")
+
+    if not report.results:
+        console.print("[dim]No target declarations found.[/dim]")
+        return
+
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("Declaration", style="bold")
+    table.add_column("Stage")
+    table.add_column("Risk")
+    table.add_column("Findings / Verdict")
+
+    for r in report.results:
+        sev = r.max_severity
+        if sev is None:
+            risk_str = "[green]PASS[/green]"
+        else:
+            risk_str = f"[{_SEV_STYLE[sev]}]{sev.value.upper()}[/{_SEV_STYLE[sev]}]"
+
+        notes: list[str] = []
+        if r.diff_equivalence is not None:
+            notes.append(f"[bold blue][DIFF-EQUIV: {r.diff_equivalence.relation}][/bold blue] {r.diff_equivalence.note}")
+        for f in r.findings:
+            badge = " [bold magenta][KERNEL][/bold magenta]" if f.machine_verified else ""
+            notes.append(f"[{_SEV_STYLE[f.severity]}]{f.rule_id}[/{_SEV_STYLE[f.severity]}]{badge} {f.title}")
+            if f.evidence:
+                notes.append(f"  [dim]{f.evidence}[/dim]")
+        if r.llm_verdict.ran and r.llm_verdict.blind_translation:
+            cache_tag = " (cached)" if r.llm_verdict.cached else ""
+            notes.append(
+                f"[dim]LLM{cache_tag}: {r.llm_verdict.verdict} — {r.llm_verdict.blind_translation[:160]}[/dim]"
+            )
+        if r.suppressed_rules:
+            notes.append(f"[dim]Suppressed: {', '.join(r.suppressed_rules)}[/dim]")
+        if not notes:
+            notes.append("[green]No semantic or vacuity issues detected.[/green]")
+
+        table.add_row(r.decl_name, r.lifecycle_stage, risk_str, "\n".join(notes))
+
+    console.print(table)
+
+
+def render_markdown(report: AuditReport) -> str:
+    """Render a concise GitHub PR comment Markdown summary with native `suggestion` blocks."""
+    lines = [
+        "<!-- lean-faith-report -->",
+        f"## `lean-faith` Semantic Specification Audit (`{report.target}`)",
+        "",
+        f"- **Declarations audited**: {len(report.results)}",
+        f"- **Skipped unchanged (proof-only edits)**: `{report.skipped_unchanged_decls}`",
+        f"- **Highest risk**: `{(report.max_severity.value.upper() if report.max_severity else 'PASS')}`",
+        f"- **Total LLM tokens**: `{report.total_tokens}`",
+        "",
+    ]
+
+    if report.external_gate_notes:
+        lines.append("### External Kernel Gates")
+        for n in report.external_gate_notes:
+            lines.append(f"- {n}")
+        lines.append("")
+
+    if report.errors:
+        lines.append("> **Errors encountered:**")
+        for e in report.errors:
+            lines.append(f"> - {e}")
+        lines.append("")
+
+    if not report.results:
+        lines.append("_No declarations audited._")
+        return "\n".join(lines)
+
+    lines.extend([
+        "| Declaration | Stage | Max Risk | Top Findings |",
+        "| --- | --- | --- | --- |",
+    ])
+    for r in report.results:
+        risk = r.max_severity.value.upper() if r.max_severity else "PASS"
+        summary_items: list[str] = []
+        if r.diff_equivalence is not None:
+            summary_items.append(f"`[DIFF: {r.diff_equivalence.relation}]`")
+        for f in r.findings:
+            tag = " `[MACHINE_VERIFIED]`" if f.machine_verified else ""
+            summary_items.append(f"**{f.rule_id}**{tag}: {f.title}")
+        finding_col = "<br/>".join(summary_items) if summary_items else "Clean"
+        lines.append(f"| `{r.decl_name}` | `{r.lifecycle_stage}` | `{risk}` | {finding_col} |")
+
+    for r in report.results:
+        if not r.findings and not r.llm_verdict.ran and r.diff_equivalence is None:
+            continue
+        lines.extend(["", f"<details><summary>Details for <code>{r.decl_name}</code></summary>", ""])
+        lines.append(f"- **Fingerprint**: `{r.fingerprint[:24]}...`")
+        lines.append(f"- **Signature**: `{r.pretty_type}`")
+        if r.diff_equivalence is not None:
+            lines.append(
+                f"- **Base-vs-Head Equivalence**: `{r.diff_equivalence.relation}` — {r.diff_equivalence.note}"
+            )
+        if r.spec_text:
+            lines.append(f"- **Spec ({r.spec_source})**: {r.spec_text}")
+        if r.llm_verdict.ran and r.llm_verdict.blind_translation:
+            lines.append(f"- **Blind Back-Translation**: {r.llm_verdict.blind_translation}")
+            if r.llm_verdict.diverging_witness:
+                w = r.llm_verdict.diverging_witness
+                lines.append(f"- **Diverging Witness**: {w.object_description}")
+            if r.llm_verdict.suggested_lean_signature:
+                lines.extend([
+                    "",
+                    "**Suggested Repaired Lean 4 Signature:**",
+                    "```suggestion",
+                    r.llm_verdict.suggested_lean_signature,
+                    "```",
+                ])
+        if r.local_defs:
+            lines.append("- **Expanded Local Definitions**:")
+            for d in r.local_defs:
+                lines.append(f"  - `{d.name}` (`{d.alias}`): `{d.prettyBody}`")
+        if r.suppressed_rules:
+            lines.append(f"- **Suppressed Rules**: `{', '.join(r.suppressed_rules)}`")
+        lines.append("")
+        lines.append("</details>")
+
+    return "\n".join(lines)
+
+
+def render_sarif(report: AuditReport) -> str:
+    """Render a SARIF 2.1.0 document for GitHub Code Scanning."""
+    rules_map: dict[str, dict[str, Any]] = {}
+    results_list: list[dict[str, Any]] = []
+
+    for r in report.results:
+        for f in r.findings:
+            if f.rule_id not in rules_map:
+                rules_map[f.rule_id] = {
+                    "id": f.rule_id,
+                    "name": f.sci_category,
+                    "shortDescription": {"text": f.title},
+                    "fullDescription": {"text": f.detail},
+                    "properties": {
+                        "sci_dimension": f.sci_dimension.value,
+                        "layer": f.layer,
+                    },
+                }
+            msg = f"[{r.decl_name}] {f.title}. {f.detail}"
+            if f.evidence:
+                msg += f" Evidence: {f.evidence}"
+            results_list.append(
+                {
+                    "ruleId": f.rule_id,
+                    "level": _SARIF_LEVEL[f.severity],
+                    "message": {"text": msg},
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {"uri": r.file_path.replace("\\", "/")},
+                            }
+                        }
+                    ],
+                    "properties": {
+                        "declaration": r.decl_name,
+                        "machine_verified": f.machine_verified,
+                        "fingerprint": r.fingerprint,
+                    },
+                }
+            )
+
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "lean-faith",
+                        "version": report.version,
+                        "informationUri": "https://github.com/Inaccessible-Aleph/lean-faith",
+                        "rules": list(rules_map.values()),
+                    }
+                },
+                "results": results_list,
+            }
+        ],
+    }
+    return json.dumps(sarif, indent=2, ensure_ascii=False)
+
+
+def render_html(report: AuditReport) -> str:
+    """Render a zero-dependency interactive HTML audit dashboard."""
+    cards: list[str] = []
+    counts = {"critical": 0, "high": 0, "warn": 0, "info": 0, "pass": 0}
+    for r in report.results:
+        sev_key = r.max_severity.value if r.max_severity else "pass"
+        counts[sev_key] += 1
+        findings_html = ""
+        for f in r.findings:
+            badge = '<span class="badge kernel">MACHINE_VERIFIED</span>' if f.machine_verified else ""
+            ev = f'<div class="ev">{html.escape(f.evidence)}</div>' if f.evidence else ""
+            findings_html += (
+                f'<div class="finding sev-{f.severity.value}">'
+                f'<strong>{html.escape(f.rule_id)}</strong> {badge} '
+                f'<span class="sci">{html.escape(f.sci_category)}</span> — '
+                f'{html.escape(f.title)}{ev}</div>'
+            )
+        if not findings_html:
+            findings_html = '<div class="finding sev-pass">Clean — no semantic or vacuity findings.</div>'
+
+        extra_blocks = ""
+        if r.llm_verdict.ran and r.llm_verdict.blind_translation:
+            extra_blocks += (
+                f'<div class="diff-grid">'
+                f'<div><h4>Informal Spec</h4><p>{html.escape(r.spec_text or "(none)")}</p></div>'
+                f'<div><h4>Blind Back-Translation</h4><p>{html.escape(r.llm_verdict.blind_translation)}</p></div>'
+                f'</div>'
+            )
+        if r.local_defs:
+            defs_li = "".join(
+                f"<li><code>{html.escape(d.name)}</code> ({html.escape(d.alias)}): "
+                f"<code>{html.escape(d.prettyBody)}</code></li>"
+                for d in r.local_defs
+            )
+            extra_blocks += f"<details><summary>Local Definitions ({len(r.local_defs)})</summary><ul>{defs_li}</ul></details>"
+
+        cards.append(
+            f'<section class="card" data-sev="{sev_key}">'
+            f'<div class="card-head"><h3>{html.escape(r.decl_name)}</h3>'
+            f'<div><span class="pill">{html.escape(r.lifecycle_stage)}</span> '
+            f'<span class="pill sev-{sev_key}">{sev_key.upper()}</span></div></div>'
+            f'<pre class="sig">{html.escape(r.pretty_type)}</pre>'
+            f'{findings_html}{extra_blocks}</section>'
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>lean-faith Audit Report — {html.escape(report.target)}</title>
+<style>
+:root {{ --bg:#0d1117; --card:#161b22; --fg:#e6edf3; --muted:#8b949e; --border:#30363d;
+        --crit:#f85149; --high:#ff7b72; --warn:#d29922; --info:#58a6ff; --pass:#3fb950; --kern:#bc8cff; }}
+body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--fg); padding:24px; }}
+.wrap {{ max-width:1040px; margin:0 auto; }}
+header {{ display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:1px solid var(--border); padding-bottom:16px; margin-bottom:20px; }}
+.stats {{ display:flex; gap:10px; flex-wrap:wrap; margin-bottom:16px; }}
+.filter-btn {{ background:var(--card); color:var(--fg); border:1px solid var(--border); padding:6px 12px; border-radius:999px; cursor:pointer; font-size:13px; }}
+.filter-btn.active {{ border-color:var(--info); color:var(--info); }}
+.card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:14px; }}
+.card-head {{ display:flex; justify-content:space-between; align-items:center; gap:12px; }}
+.card-head h3 {{ margin:0; font-size:16px; font-family:ui-monospace,Consolas,monospace; }}
+.sig {{ background:#090c10; padding:10px; border-radius:6px; overflow-x:auto; font-size:13px; border:1px solid var(--border); }}
+.pill {{ padding:2px 8px; border-radius:999px; font-size:11px; border:1px solid var(--border); }}
+.pill.sev-critical {{ color:var(--crit); border-color:var(--crit); }}
+.pill.sev-high {{ color:var(--high); border-color:var(--high); }}
+.pill.sev-warn {{ color:var(--warn); border-color:var(--warn); }}
+.pill.sev-pass {{ color:var(--pass); border-color:var(--pass); }}
+.finding {{ padding:8px 10px; border-left:3px solid var(--border); margin:6px 0; background:#0f141b; border-radius:4px; font-size:13px; }}
+.finding.sev-critical {{ border-left-color:var(--crit); }}
+.finding.sev-high {{ border-left-color:var(--high); }}
+.finding.sev-warn {{ border-left-color:var(--warn); }}
+.finding.sev-info {{ border-left-color:var(--info); }}
+.finding.sev-pass {{ border-left-color:var(--pass); color:var(--pass); }}
+.badge.kernel {{ background:rgba(188,140,255,.15); color:var(--kern); padding:1px 6px; border-radius:4px; font-size:11px; }}
+.sci {{ color:var(--muted); font-family:ui-monospace,monospace; font-size:12px; }}
+.ev {{ color:var(--muted); margin-top:4px; font-family:ui-monospace,monospace; font-size:12px; }}
+.diff-grid {{ display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:10px; }}
+.diff-grid > div {{ background:#090c10; padding:10px; border-radius:6px; border:1px solid var(--border); }}
+.diff-grid h4 {{ margin:0 0 6px 0; font-size:12px; color:var(--muted); text-transform:uppercase; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div><h1 style="margin:0;font-size:22px">lean-faith v{html.escape(report.version)} Audit Dashboard</h1>
+  <div style="color:var(--muted);font-size:13px">Target: {html.escape(report.target)} · Lean {html.escape(report.lean_version or "?")} · Tokens: {report.total_tokens} · Skipped unchanged: {report.skipped_unchanged_decls}</div></div>
+</header>
+<div class="stats">
+  <button class="filter-btn active" onclick="filterCards('all',this)">All ({len(report.results)})</button>
+  <button class="filter-btn" onclick="filterCards('critical',this)">Critical ({counts['critical']})</button>
+  <button class="filter-btn" onclick="filterCards('high',this)">High ({counts['high']})</button>
+  <button class="filter-btn" onclick="filterCards('warn',this)">Warn ({counts['warn']})</button>
+  <button class="filter-btn" onclick="filterCards('pass',this)">Pass ({counts['pass']})</button>
+</div>
+{"".join(cards)}
+</div>
+<script>
+function filterCards(sev, btn) {{
+  document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('.card').forEach(c => {{
+    c.style.display = (sev === 'all' || c.dataset.sev === sev) ? '' : 'none';
+  }});
+}}
+</script>
+</body>
+</html>"""

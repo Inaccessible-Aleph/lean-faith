@@ -1,0 +1,210 @@
+[
+  {
+    "id": "seed_01",
+    "file": "01_vacuous_contradictory_bounds.lean",
+    "decl": "vacuous_contradictory_bounds",
+    "label": "misformalized",
+    "expected_rules": ["LSG201"],
+    "informal_spec": "If a natural number n satisfies n > 10 and n < 5, then n = 42."
+  },
+  {
+    "id": "seed_02",
+    "file": "02_vacuous_parity_conflict.lean",
+    "decl": "vacuous_parity_conflict",
+    "label": "misformalized",
+    "expected_rules": ["LSG201"],
+    "informal_spec": "If n is both even and odd, then n = 999."
+  },
+  {
+    "id": "seed_03",
+    "file": "03_natsub_truncation_trivial.lean",
+    "decl": "natsub_truncation_trivial",
+    "label": "misformalized",
+    "expected_rules": ["LSG001"],
+    "informal_spec": "For all integers a and b, a - b <= a."
+  },
+  {
+    "id": "seed_04",
+    "file": "04_natsub_false_rearrangement.lean",
+    "decl": "natsub_false_rearrangement",
+    "label": "misformalized",
+    "expected_rules": ["LSG001", "LSG202"],
+    "informal_spec": "For all natural numbers a and b, (a - b) + b = a."
+  },
+  {
+    "id": "seed_05",
+    "file": "05_div_by_zero_totalised.lean",
+    "decl": "div_by_zero_totalised",
+    "label": "misformalized",
+    "expected_rules": ["LSG002"],
+    "informal_spec": "For all natural numbers a and b, the quotient a / b is at most a."
+  },
+  {
+    "id": "seed_06",
+    "file": "06_unused_ghost_binder.lean",
+    "decl": "unused_ghost_binder",
+    "label": "misformalized",
+    "expected_rules": ["LSG004"],
+    "informal_spec": "For all natural numbers x and y, x + y = x."
+  },
+  {
+    "id": "seed_07",
+    "file": "07_unused_proof_hypothesis.lean",
+    "decl": "unused_proof_hypothesis",
+    "label": "misformalized",
+    "expected_rules": ["LSG005", "LSG203"],
+    "informal_spec": "If n > 100, then n + 0 = n."
+  },
+  {
+    "id": "seed_08",
+    "file": "08_local_def_shadowing_prime.lean",
+    "decl": "every_ge_two_is_prime",
+    "label": "misformalized",
+    "expected_rules": ["LSG006"],
+    "informal_spec": "Every natural number n >= 2 is prime."
+  },
+  {
+    "id": "seed_09",
+    "file": "09_local_def_shadowing_monotone.lean",
+    "decl": "broken_monotone_example",
+    "label": "misformalized",
+    "expected_rules": ["LSG006"],
+    "informal_spec": "The function f(n) = 10 if n = 1 else 0 is monotonically increasing on N."
+  },
+  {
+    "id": "seed_10",
+    "file": "10_int_tonat_clamping.lean",
+    "decl": "int_tonat_clamping",
+    "label": "misformalized",
+    "expected_rules": ["LSG007"],
+    "informal_spec": "Every integer z is non-negative."
+  },
+  {
+    "id": "seed_11",
+    "file": "11_trivial_without_hyps.lean",
+    "decl": "trivial_without_hyps",
+    "label": "misformalized",
+    "expected_rules": ["LSG203"],
+    "informal_spec": "If n > 5 then n + 1 = 1 + n."
+  },
+  {
+    "id": "seed_12",
+    "file": "12_preproof_false_bound.lean",
+    "decl": "preproof_false_bound",
+    "label": "misformalized",
+    "expected_rules": ["LSG202"],
+    "informal_spec": "For every natural number n, n < n."
+  },
+  {
+    "id": "seed_13",
+    "file": "13_aligned_negation_theorem.lean",
+    "decl": "aligned_negation_theorem",
+    "label": "aligned",
+    "expected_rules": [],
+    "informal_spec": "No natural number is strictly less than itself."
+  },
+  {
+    "id": "seed_14",
+    "file": "14_aligned_false_conclusion.lean",
+    "decl": "aligned_false_conclusion",
+    "label": "aligned",
+    "expected_rules": [],
+    "informal_spec": "There is no natural number n satisfying both n < 3 and n > 5."
+  },
+  {
+    "id": "seed_15",
+    "file": "15_aligned_guarded_natsub.lean",
+    "decl": "aligned_guarded_natsub",
+    "label": "aligned",
+    "expected_rules": [],
+    "informal_spec": "For natural numbers a, b with b <= a, (a - b) + b = a."
+  },
+  {
+    "id": "seed_16",
+    "file": "16_aligned_guarded_div.lean",
+    "decl": "aligned_guarded_div",
+    "label": "aligned",
+    "expected_rules": [],
+    "informal_spec": "For any nonzero natural number a, a / a = 1."
+  },
+  {
+    "id": "seed_17",
+    "file": "17_aligned_div_nonzero_literal.lean",
+    "decl": "aligned_div_nonzero_literal",
+    "label": "aligned",
+    "expected_rules": [],
+    "informal_spec": "For any natural number n, floor(n / 2) <= n."
+  },
+  {
+    "id": "seed_18",
+    "file": "18_aligned_eta_reduced_proof.lean",
+    "decl": "aligned_eta_reduced_proof",
+    "label": "aligned",
+    "expected_rules": [],
+    "informal_spec": "For any natural number n, if n > 0 then n > 0."
+  },
+  {
+    "id": "seed_19",
+    "file": "19_aligned_add_pos.lean",
+    "decl": "aligned_add_pos",
+    "label": "aligned",
+    "expected_rules": [],
+    "informal_spec": "If natural numbers a and b are both strictly positive, then a + b > 1."
+  },
+  {
+    "id": "seed_20",
+    "file": "20_aligned_square_pos.lean",
+    "decl": "aligned_square_pos",
+    "label": "aligned",
+    "expected_rules": [],
+    "informal_spec": "For any natural number n >= 2, n^2 >= 4."
+  },
+  {
+    "id": "seed_21",
+    "file": "21_nat_nonneg_tautology.lean",
+    "decl": "nat_nonneg_downgrade",
+    "label": "misformalized",
+    "expected_rules": ["LSG008"],
+    "informal_spec": "For every real number x, x^2 >= 0."
+  },
+  {
+    "id": "seed_22",
+    "file": "22_untrusted_custom_axiom.lean",
+    "decl": "untrusted_custom_axiom",
+    "label": "misformalized",
+    "expected_rules": ["LSG009"],
+    "informal_spec": "2 + 2 = 5."
+  },
+  {
+    "id": "seed_23",
+    "file": "23_decoy_redundant_premise.lean",
+    "decl": "decoy_redundant_premise",
+    "label": "misformalized",
+    "expected_rules": ["LSG205"],
+    "informal_spec": "If a > 0, b > 0, and c > 100 then a + b + c > 101."
+  },
+  {
+    "id": "seed_24",
+    "file": "24_reachable_sub_weak_guard.lean",
+    "decl": "reachable_sub_under_weak_guard",
+    "label": "misformalized",
+    "expected_rules": ["LSG206"],
+    "informal_spec": "For integers a, b with a + b > 0, a - b <= a."
+  },
+  {
+    "id": "seed_25",
+    "file": "25_aligned_three_essential_hyps.lean",
+    "decl": "aligned_three_essential_hyps",
+    "label": "aligned",
+    "expected_rules": [],
+    "informal_spec": "If a >= 1, b >= 2, and c >= 3 then a + b + c >= 6."
+  },
+  {
+    "id": "seed_26",
+    "file": "26_aligned_strict_sub_guard.lean",
+    "decl": "aligned_strict_sub_guard",
+    "label": "aligned",
+    "expected_rules": [],
+    "informal_spec": "For natural numbers a, b with b + 1 <= a, a - b >= 1."
+  }
+]

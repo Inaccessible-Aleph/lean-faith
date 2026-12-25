@@ -1,0 +1,277 @@
+"""CLI entrypoint for `lean-faith` (`audit`, `diff`, `equiv`, `bench`, `mcp`)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+
+from lean_faith import __version__
+from lean_faith.ir import AuditReport, Severity
+from lean_faith.pipeline import AuditConfig, audit_git_diff, audit_path
+from lean_faith.report import render_html, render_markdown, render_sarif, render_terminal
+
+app = typer.Typer(
+    name="lean-faith",
+    help="Semantic specification auditor for Lean 4 theorem statements.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _parse_fail_on(value: str) -> Severity | None:
+    low = value.strip().lower()
+    if low in ("none", "off", "never", ""):
+        return None
+    return Severity(low)
+
+
+def _write_outputs(
+    report: AuditReport,
+    json_out: Path | None,
+    markdown_out: Path | None,
+    sarif_out: Path | None,
+    html_out: Path | None,
+    quiet: bool,
+) -> None:
+    if not quiet:
+        render_terminal(report, console=console)
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    if markdown_out is not None:
+        markdown_out.parent.mkdir(parents=True, exist_ok=True)
+        markdown_out.write_text(render_markdown(report), encoding="utf-8")
+    if sarif_out is not None:
+        sarif_out.parent.mkdir(parents=True, exist_ok=True)
+        sarif_out.write_text(render_sarif(report), encoding="utf-8")
+    if html_out is not None:
+        html_out.parent.mkdir(parents=True, exist_ok=True)
+        html_out.write_text(render_html(report), encoding="utf-8")
+
+
+def _check_exit_code(report: AuditReport, fail_on: str) -> None:
+    if report.errors and not report.results:
+        raise typer.Exit(code=2)
+    threshold = _parse_fail_on(fail_on)
+    if (
+        threshold is not None
+        and report.max_severity is not None
+        and report.max_severity.rank() >= threshold.rank()
+    ):
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def version() -> None:
+    """Print lean-faith version."""
+    console.print(f"lean-faith {__version__}")
+
+
+@app.command()
+def audit(
+    target: Annotated[Path, typer.Argument(help="Path to a .lean file or directory.")],
+    decl: Annotated[str | None, typer.Option("--decl", "-d", help="Specific declaration name to audit.")] = None,
+    spec: Annotated[Path | None, typer.Option("--spec", "-s", help="Informal spec (.md or .tex) file.")] = None,
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Optional path to lean-faith.toml.")] = None,
+    no_llm: Annotated[bool, typer.Option("--no-llm/--llm", help="Skip Layer 3 LLM audit (default: offline 0-token mode).")] = True,
+    no_probes: Annotated[bool, typer.Option("--no-probes", help="Skip Layer 2 kernel dynamic probes.")] = False,
+    no_plausible: Annotated[bool, typer.Option("--no-plausible", help="Disable Plausible QuickCheck counterexample probing.")] = False,
+    model: Annotated[str, typer.Option("--model", "-m", help="OpenAI model for Layer 3 blind back-translation (and judge if --judge-model unset).")] = "gpt-5.4-mini",
+    judge_model: Annotated[str | None, typer.Option("--judge-model", help="Optional stronger model for Call B judging (Asymmetric 2-Call Hybrid, e.g. gpt-5.5).")] = None,
+    escalate_model: Annotated[str | None, typer.Option("--escalate-model", help="Optional frontier model for cascading verification.")] = None,
+    samples: Annotated[int, typer.Option("--samples", help="Self-consistency vote count for Layer 3 (1-5).")] = 1,
+    dealias: Annotated[bool, typer.Option("--dealias/--no-dealias", help="Mask local def names during blind back-translation.")] = True,
+    verify_witness: Annotated[bool, typer.Option("--verify-witness", help="Kernel-verify LLM witnesses & suggested fixes (FormalRx-CC).")] = False,
+    numeric_check: Annotated[bool, typer.Option("--numeric-check/--no-numeric-check", help="Run Layer 3b sandboxed Python numerical falsifier on multi-def analytic claims.")] = True,
+    with_axiom_audit: Annotated[bool, typer.Option("--with-axiom-audit", help="Compose external `lake exe axiom-audit --json` into report.")] = False,
+    safeverify_spec: Annotated[Path | None, typer.Option("--safeverify-spec", help="Compose external `SafeVerify` against reference spec .lean.")] = None,
+    no_cache: Annotated[bool, typer.Option("--no-cache", help="Disable proof-body-immune Layer 3 cache.")] = False,
+    json_out: Annotated[Path | None, typer.Option("--json-out", help="Write full JSON report.")] = None,
+    markdown_out: Annotated[Path | None, typer.Option("--markdown-out", help="Write Markdown PR comment.")] = None,
+    sarif_out: Annotated[Path | None, typer.Option("--sarif-out", help="Write SARIF 2.1.0 report.")] = None,
+    html_out: Annotated[Path | None, typer.Option("--html-out", help="Write interactive HTML audit dashboard.")] = None,
+    fail_on: Annotated[str, typer.Option("--fail-on", help="Fail threshold: none, info, warn, high, critical.")] = "none",
+    quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal table output.")] = False,
+) -> None:
+    """Audit Lean 4 declarations for vacuity, trap reachability, axiom purity, and semantic drift."""
+    if not target.exists():
+        console.print(f"[bold red]Target not found:[/bold red] {target}")
+        raise typer.Exit(code=2)
+
+    cfg = AuditConfig(
+        decl_name=decl,
+        spec_path=spec,
+        config_path=config,
+        run_probes=not no_probes,
+        enable_plausible=not no_plausible,
+        run_llm=not no_llm,
+        model=model,
+        judge_model=judge_model,
+        escalate_model=escalate_model,
+        samples=samples,
+        dealias=dealias,
+        verify_witness=verify_witness,
+        numeric_check=numeric_check,
+        with_axiom_audit=with_axiom_audit,
+        safeverify_spec=safeverify_spec,
+        use_cache=not no_cache,
+    )
+    report = audit_path(target, cfg)
+    _write_outputs(report, json_out, markdown_out, sarif_out, html_out, quiet)
+    _check_exit_code(report, fail_on)
+
+
+@app.command()
+def diff(
+    base: Annotated[str, typer.Option("--base", "-b", help="Git ref to diff against.")] = "origin/main",
+    repo: Annotated[Path, typer.Option("--repo", help="Git repository root.")] = Path("."),
+    spec: Annotated[Path | None, typer.Option("--spec", "-s", help="Optional spec file.")] = None,
+    config: Annotated[Path | None, typer.Option("--config", "-c", help="Optional path to lean-faith.toml.")] = None,
+    no_llm: Annotated[bool, typer.Option("--no-llm/--llm", help="Skip Layer 3 LLM audit.")] = True,
+    no_plausible: Annotated[bool, typer.Option("--no-plausible", help="Disable Plausible counterexample probing.")] = False,
+    no_diff_equiv: Annotated[bool, typer.Option("--no-diff-equiv", help="Skip automatic BASE-vs-HEAD equivalence check on edited theorems.")] = False,
+    with_axiom_audit: Annotated[bool, typer.Option("--with-axiom-audit", help="Compose external `axiom-audit --json`.")] = False,
+    model: Annotated[str, typer.Option("--model", "-m", help="OpenAI model for Layer 3 blind back-translation (and judge if --judge-model unset).")] = "gpt-5.4-mini",
+    judge_model: Annotated[str | None, typer.Option("--judge-model", help="Optional stronger model for Call B judging (Asymmetric 2-Call Hybrid, e.g. gpt-5.5).")] = None,
+    escalate_model: Annotated[str | None, typer.Option("--escalate-model", help="Optional frontier model for cascading verification.")] = None,
+    samples: Annotated[int, typer.Option("--samples", help="Self-consistency vote count for Layer 3 (1-5).")] = 1,
+    dealias: Annotated[bool, typer.Option("--dealias/--no-dealias", help="Mask local def names.")] = True,
+    verify_witness: Annotated[bool, typer.Option("--verify-witness", help="Kernel-verify LLM witnesses & suggested fixes.")] = False,
+    json_out: Annotated[Path | None, typer.Option("--json-out", help="Write JSON report.")] = None,
+    markdown_out: Annotated[Path | None, typer.Option("--markdown-out", help="Write Markdown report.")] = None,
+    sarif_out: Annotated[Path | None, typer.Option("--sarif-out", help="Write SARIF report.")] = None,
+    html_out: Annotated[Path | None, typer.Option("--html-out", help="Write interactive HTML dashboard.")] = None,
+    fail_on: Annotated[str, typer.Option("--fail-on", help="Fail threshold.")] = "critical",
+    quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal output.")] = False,
+) -> None:
+    """Incrementally audit changed declarations since `--base` (with BASE-vs-HEAD equivalence check)."""
+    cfg = AuditConfig(
+        spec_path=spec,
+        config_path=config,
+        run_probes=True,
+        enable_plausible=not no_plausible,
+        check_diff_equiv=not no_diff_equiv,
+        with_axiom_audit=with_axiom_audit,
+        run_llm=not no_llm,
+        model=model,
+        judge_model=judge_model,
+        escalate_model=escalate_model,
+        samples=samples,
+        dealias=dealias,
+        verify_witness=verify_witness,
+    )
+    report = audit_git_diff(base, repo.resolve(), cfg)
+    _write_outputs(report, json_out, markdown_out, sarif_out, html_out, quiet)
+    _check_exit_code(report, fail_on)
+
+
+@app.command()
+def equiv(
+    candidate: Annotated[str, typer.Argument(help="Candidate Lean 4 proposition (e.g. '∀ a b : Nat, a + b = b + a').")],
+    reference: Annotated[str, typer.Argument(help="Reference Lean 4 proposition to compare against.")],
+    context_file: Annotated[Path | None, typer.Option("--context", "-f", help="Optional .lean file providing local definitions/imports.")] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON result.")] = False,
+) -> None:
+    """Machine-check bidirectional semantic equivalence (`BEq+` / ShadowBench SA-Pass) between two Lean 4 statements."""
+    from lean_faith.equiv import check_statement_equivalence
+
+    res = check_statement_equivalence(candidate, reference, context_file=context_file)
+    if json_out:
+        console.print(res.model_dump_json(indent=2))
+    else:
+        console.print(f"[bold]Relation:[/bold] {res.relation} ({res.elapsed_ms} ms)")
+        console.print(f"  Forward  (Cand → Ref): {res.forward_proved}")
+        console.print(f"  Backward (Ref → Cand): {res.backward_proved}")
+        console.print(f"  Separated (¬ ↔)      : {res.separated_proved}")
+        console.print(f"  Note: {res.note}")
+    if res.relation in ("WEAKER", "SEPARATED", "ERROR"):
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def bench(
+    dataset: Annotated[
+        str,
+        typer.Option(
+            "--dataset",
+            help="Benchmark suite: `seed` (20 offline Lean 4 cases) or `mixed` (LeanReviewBench + FormalRx-Test).",
+        ),
+    ] = "seed",
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Sample size for `mixed` dataset.")] = 30,
+    seed: Annotated[int, typer.Option("--seed", help="Random seed for stratified sampling.")] = 42,
+    prepare_only: Annotated[
+        bool,
+        typer.Option("--prepare-only", help="Download and save stratified mixed sample without running LLM."),
+    ] = False,
+    no_llm: Annotated[bool, typer.Option("--no-llm/--llm", help="Run offline layers only on `seed`.")] = True,
+    model: Annotated[str, typer.Option("--model", "-m", help="OpenAI model for Layer 3.")] = "gpt-5.4-mini",
+    judge_model: Annotated[str | None, typer.Option("--judge-model", help="Optional stronger judge model for Asymmetric 2-Call Hybrid (e.g. gpt-5.5).")] = None,
+    escalate_model: Annotated[str | None, typer.Option("--escalate-model", help="Optional frontier escalation model for cascading verification.")] = None,
+    samples: Annotated[int, typer.Option("--samples", help="Self-consistency vote count (1-5).")] = 1,
+    sample_file: Annotated[
+        Path,
+        typer.Option("--sample-file", help="Path to cached mixed sample JSON."),
+    ] = Path("benchmarks/data/mixed_sample.json"),
+    refresh: Annotated[
+        bool,
+        typer.Option("--refresh", help="Force re-downloading the mixed sample."),
+    ] = False,
+    flag_on: Annotated[
+        str,
+        typer.Option("--flag-on", help="Minimum severity counted as flagged: warn (SUSPICIOUS+MISFORMALIZED) or high (MISFORMALIZED only)."),
+    ] = "warn",
+    out: Annotated[Path | None, typer.Option("--out", help="Write JSON benchmark summary.")] = None,
+) -> None:
+    """Run reproducible semantic-alignment benchmarks (seed or mixed LeanReviewBench+FormalRx)."""
+    from lean_faith.bench import run_mixed_benchmark, run_seed_benchmark
+
+    if dataset == "seed":
+        seed_dir = Path("benchmarks/seed_cases")
+        metrics, details = run_seed_benchmark(
+            seed_dir=seed_dir,
+            run_llm=not no_llm,
+            model=model,
+            console=console,
+        )
+        if out is not None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(
+                json.dumps({"metrics": metrics.to_dict(), "details": details}, indent=2),
+                encoding="utf-8",
+            )
+    elif dataset == "mixed":
+        flag_sev = Severity(flag_on.strip().lower())
+        metrics, details = run_mixed_benchmark(
+            sample_path=sample_file,
+            total_limit=limit,
+            seed=seed,
+            prepare_only=prepare_only,
+            model=model,
+            judge_model=judge_model,
+            escalate_model=escalate_model,
+            samples=samples,
+            flag_threshold=flag_sev,
+            force_refresh=refresh,
+            console=console,
+        )
+        if out is not None and metrics is not None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(
+                json.dumps({"metrics": metrics.to_dict(), "details": details}, indent=2),
+                encoding="utf-8",
+            )
+    else:
+        console.print(f"[bold red]Unknown dataset:[/bold red] {dataset} (use `seed` or `mixed`)")
+        raise typer.Exit(code=2)
+
+
+@app.command()
+def mcp() -> None:
+    """Start the read-only lean-faith MCP server (stdio) for Codex CLI / Claude Code."""
+    from lean_faith.mcp_server import run_mcp_server
+
+    run_mcp_server()

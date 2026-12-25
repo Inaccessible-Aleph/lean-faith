@@ -1,0 +1,356 @@
+"""Layer 3b: Sandboxed Python Numerical Falsifier for noncomputable analytic Lean 4 claims.
+
+Lean's kernel tactics (`omega`, `decide`, `grind`) and `Plausible` QuickCheck excel on discrete
+and decidable statements, but cannot evaluate noncomputable Mathlib `ℝ`/`ℂ` definitions involving
+Bochner/interval integrals (`∫`), infinite series (`∑'`), modular-form slash actions (`∣[k]`), or
+transcendental special functions (`cexp`, `Real.exp`, `Real.log`).
+
+When Call A+B returns `ALIGNED` on a declaration with a non-trivial analytic helper chain, this
+module optionally:
+  1. Translates the Lean declaration + local `def`s literally into a self-contained stdlib-only
+     Python 3 numerical probe (with mandatory 2-resolution grid convergence check `N` vs `2N`).
+  2. Validates the generated code against a strict Python AST safety allowlist (zero file/network/
+     process/eval/dunder access) and runs it in an isolated `-I -S` subprocess with an 8s timeout.
+  3. Only when the probe converges cleanly and exhibits an indisputable violation (`residual > 1e-2`),
+     hands the script + numerical evidence to the judge model to audit translation fidelity before
+     upgrading any verdict — ensuring near-zero false positives.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from typing import Any
+
+_ANALYTIC_RE = re.compile(
+    r"(?:∫\s|∑'|cexp|Real\.exp|Complex\.exp|∣\[|tsum|intervalIntegral|UpperHalfPlane|JacobiTheta|riemannZeta)"
+)
+_ABSTRACT_SPACE_RE = re.compile(
+    r"\[(?:DoublingMeasure|MeasureSpace|PseudoMetricSpace|MetricSpace)\s+[A-Z]"
+)
+_DEF_RE = re.compile(
+    r"^\s*(?:(?:private|protected|noncomputable|local|scoped)\s+)*(?:def|abbrev)\s+",
+    re.MULTILINE,
+)
+
+_ALLOWED_IMPORTS = frozenset(
+    {"math", "cmath", "fractions", "decimal", "itertools", "functools", "statistics", "json", "random"}
+)
+_FORBIDDEN_CALLS = frozenset(
+    {
+        "open",
+        "exec",
+        "eval",
+        "compile",
+        "__import__",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "input",
+        "breakpoint",
+        "memoryview",
+        "type",
+    }
+)
+
+_NUM_CODEGEN_SYSTEM_PROMPT = """You are a numerical-analysis verification engineer for Lean 4 / Mathlib specifications.
+Given a Lean 4 target declaration and its transitive local `def`s, write a short, self-contained
+Python 3 numerical sanity-check script to test whether the Lean statement is numerically CONSISTENT
+or FALSIFIED on concrete inputs.
+
+STRICT TRANSLATION RULES:
+1. Translate EVERY Lean definition 100% LITERALLY — preserve EVERY sign, constant, factor (`+2` vs `-2`,
+   `I` vs `-1`, interval orientation `a..b` vs `b..a`), and denominator EXACTLY as written in Lean!
+   NEVER "fix" a suspicious sign in Lean; your job is to test what the Lean code ACTUALLY computes!
+2. Standard Mathlib conventions (follow strictly):
+   - Modular `SlashAction`: `(f ∣[k] γ) z = (c * z + d) ^ (-k) * f ((a * z + b) / (c * z + d))`
+     for `γ = !![a, b; c, d] ∈ SL(2, ℤ)` (e.g. `k = -2` gives `(c * z + d) ** 2`,
+     `S = [[0, -1], [1, 0]]`, `T = [[1, 1], [0, 1]]`, `S * T = [[0, -1], [1, 1]]`).
+   - `intervalIntegral`: `∫ t in a..b, f t` is oriented from `a` to `b`.
+   - `∫ t in Ici a, f t` is `∫_a^∞ f(t) dt` (truncate at a finite cutoff `R` where the integrand decays
+     rapidly, e.g. `R = 6.0` and `R = 8.0` for exponential decay).
+   - `Nat.primeCounting n`: count of primes `p ≤ n` (`⌊x⌋₊` = `max(0, math.floor(x))`).
+   - `∑' n : ℤ, term n`: symmetric truncated sum `n ∈ [-M, M]` (check `M` vs `2M`).
+   - `cexp z`: `cmath.exp(z)`.
+3. MANDATORY CONVERGENCE CHECK & SPEED:
+   - Compute any integral/series at TWO resolutions (`coarse`: `N=120`, `fine`: `N=240`, or `M=10` vs `M=16`
+     for exponentially decaying series like theta functions) so the entire script finishes in `< 2` seconds!
+   - Set `"converged": true` ONLY if `abs(fine - coarse) <= 0.02 * max(1.0, abs(fine)) + 1e-3`.
+   - Avoid exact integrable endpoint singularities by starting `eps = 1e-3` (and `5e-4` for fine grid).
+4. LEAN 4 PROOF IRRELEVANCE & WHEN TO RETURN `INCONCLUSIVE`:
+   - In Lean 4, `Prop`-valued proof fields and proof arguments (`smooth' := sorry`, `decay' := sorry`,
+     `f.compCLM ... <| sorry`, `⟨z, sorry⟩`, `theorem ... := sorry`) are **proof-irrelevant** and do
+     NOT affect the mathematical VALUE of `def`s! For example, `SchwartzMap.compCLM` with
+     `hasTemperateGrowth_norm_sq` simply evaluates as `x ↦ f (‖x‖ ^ 2)`, and a `SchwartzMap` wrapper
+     evaluates via its `.toFun` field. Whenever the value-level definitions (`toFun`, integrals `∫`,
+     series `∑'`, `cexp`, `SlashAction ∣[k]`, theta functions, `pi`, `Li`) are concrete, set
+     `"evaluable": true` and compute the underlying mathematical value directly!
+   - Set `"evaluable": false` ONLY when the value itself depends on genuinely unspecified abstract
+     functions/axioms or intractable non-closed-form sets (e.g., enumerating all nontrivial zeros of
+     `riemannZeta` up to large `T`).
+   - Also output `"components"` breaking down individual sub-terms/sub-integrals (e.g. `J1..J6` or
+     `lhs`, `rhs`) whenever the target is a sum of multiple helper definitions — this helps verify
+     sign cancellation!
+5. STRICT SANDBOX:
+   - Use ONLY Python stdlib: `math`, `cmath`, `json`, `fractions`, `decimal`, `itertools`, `functools`, `statistics`.
+   - Keep runtime under 3 seconds.
+   - Print ONE valid JSON object as the LAST line of stdout with keys:
+     `verdict` (`"FALSIFIED"` | `"CONSISTENT"` | `"INCONCLUSIVE"`), `converged` (bool),
+     `lhs` (string), `rhs` (string), `residual` (float >= 0), `coarse_val` (string),
+     `fine_val` (string), `components` (dict of key sub-terms if helpful), `note` (string).
+
+Return STRICT JSON:
+{
+  "evaluable": true | false,
+  "reason": "short explanation of what will be numerically tested or why it is not evaluable",
+  "python_code": "complete Python 3 script (empty string if evaluable is false)"
+}"""
+
+_NUM_AUDIT_SYSTEM_PROMPT = """You are a frontier mathematical verification arbiter auditing a candidate numerical falsification of a Lean 4 statement.
+You are given:
+  1. The ORIGINAL INFORMAL SPECIFICATION,
+  2. The Lean 4 code (target declaration + local `def`s),
+  3. The Python numerical probe script that was executed, and
+  4. The exact numerical stdout returned by the sandbox.
+
+YOUR CRITICAL TASK — ZERO FALSE POSITIVES (TWO MANDATORY GATES):
+1. **Translation Fidelity Gate**: Audit the Python script LINE-BY-LINE against the Lean 4 code and Mathlib conventions:
+   - Did the script translate every sign, constant, interval, slash action `(c*z+d)^(-k)`, matrix product `S*T`, and domain restriction 100% faithfully?
+   - Is the test input genuinely in the theorem's hypothesis domain?
+   - Did the coarse and fine grids converge cleanly, and is the residual indisputably nonzero (not truncation/rounding error)?
+   - If ANY bug, convention error, invalid domain point, or poor convergence exists in the Python script, REJECT and return `"verdict": "ALIGNED"`.
+2. **Formalization-Divergence vs. Literal-Informal-Spec Gate**:
+   - Remember you are auditing **whether the Lean formalization faithfully matches the Informal Specification** — NOT whether a verbatim formula in the informal paper/blueprint itself happens to fail at a small edge point!
+   - If the informal spec writes out an EXPLICIT closed-form formula/inequality AND the Lean statement is a 100% exact, mathematically equivalent translation of that exact formula (same constants, signs, bounds, threshold `x₀`, and definitions — e.g., `|π(x) - Li(x)| ≤ A x (log x)^B exp(...)` vs normalized `|π(x) - Li(x)| / (x / log x) ≤ A (log x)^(B+1) exp(...)`), then a numerical counterexample refutes the *informal paper claim itself* rather than a Lean misformalization → return `"verdict": "ALIGNED"`!
+   - Return `"verdict": "MISFORMALIZED"` ONLY when the numerical violation exposes a **genuine formalization bug in the Lean code or its local helper `def`s** (for example: the informal spec refers to a named construction/equation or true theorem like `f(0) = 0`, and Lean's local `def` chain has a wrong sign/coefficient/formula so that Lean evaluates to a large nonzero value instead of `0`, or Lean's formula differs from the informal formula)!
+3. When BOTH gates pass:
+   - Identify the EXACT offending Lean `def`, sign, or constant (e.g., if sub-term components show terms adding with the same sign instead of cancelling, pinpoint which Lean `def` has the wrong sign!),
+   - Return `"verdict": "MISFORMALIZED"` with a concrete, verifiable `diverging_witness`.
+
+Return STRICT JSON matching the standard judge schema:
+{
+  "translation_faithful": true | false,
+  "verdict": "ALIGNED" | "MISFORMALIZED",
+  "sci_category": "e.g. S-BrokenLocalDef | S-SignError | S-ConstantMismatch | NONE",
+  "summary": "1-3 concise sentences explaining the verified numerical refutation (or why the probe was rejected).",
+  "suggested_lean_signature": null,
+  "diverging_witness": {
+    "object_description": "Concrete numerical counterexample AND exact offending Lean sub-expression/sign (empty if ALIGNED)",
+    "lean_truth_value": "What the Lean definition numerically evaluates to",
+    "informal_truth_value": "What the informal statement claims",
+    "optional_lean_example": null
+  }
+}"""
+
+
+@dataclass
+class NumericProbeOutcome:
+    ran: bool = False
+    evaluable: bool = False
+    falsified: bool = False
+    converged: bool = False
+    residual: float = 0.0
+    python_code: str = ""
+    stdout_json: dict[str, Any] | None = None
+    error: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+
+def should_run_numeric_check(lean_code: str) -> bool:
+    """Return True when Lean code contains a concrete multi-def noncomputable analytic chain."""
+    if not _ANALYTIC_RE.search(lean_code):
+        return False
+    # Skip theorems over abstract metric/measure spaces (not directly numerically evaluable)
+    if _ABSTRACT_SPACE_RE.search(lean_code):
+        return False
+    return len(_DEF_RE.findall(lean_code)) >= 3
+
+
+def validate_python_sandbox_ast(code: str) -> tuple[bool, str]:
+    """Statically verify generated Python script obeys strict sandbox rules before execution."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return False, f"SyntaxError: {exc}"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top not in _ALLOWED_IMPORTS:
+                    return False, f"Disallowed import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            top = (node.module or "").split(".")[0]
+            if top not in _ALLOWED_IMPORTS:
+                return False, f"Disallowed from-import: {node.module}"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
+            return False, f"Disallowed builtin call: {node.func.id}"
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
+            return False, f"Disallowed dunder attribute access: {node.attr}"
+        elif isinstance(node, ast.Name) and node.id.startswith("__") and node.id.endswith("__"):
+            return False, f"Disallowed dunder name: {node.id}"
+
+    return True, "ok"
+
+
+def execute_sandboxed_python(code: str, timeout_s: float = 8.0) -> tuple[dict[str, Any] | None, str]:
+    """Run an AST-validated pure-Python numerical script inside an isolated `-I -S` subprocess."""
+    ok, msg = validate_python_sandbox_ast(code)
+    if not ok:
+        return None, f"Sandbox AST guard rejected script: {msg}"
+
+    with tempfile.TemporaryDirectory(prefix="lean_faith_num_") as tmpdir:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", code],
+                cwd=tmpdir,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return None, f"Numeric probe timed out after {timeout_s}s."
+        except OSError as exc:
+            return None, f"Subprocess execution failed: {exc}"
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
+        return None, f"Exit {proc.returncode}: {' | '.join(err)}"
+
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                return json.loads(ln), ""
+            except json.JSONDecodeError:
+                continue
+    return None, "No valid JSON output found on stdout."
+
+
+def run_analytic_numeric_falsifier(
+    client: Any,
+    call_json_fn: Any,
+    model: str,
+    lean_code: str,
+    spec_text: str,
+    timeout_s: float = 20.0,
+) -> tuple[NumericProbeOutcome, dict[str, Any] | None]:
+    """Attempt sandboxed numerical falsification (with 1-shot self-repair) + judge audit."""
+    outcome = NumericProbeOutcome(ran=True)
+    codegen_prompt = (
+        "### Informal Specification\n"
+        f"{spec_text}\n\n"
+        "### Lean 4 Declaration and Transitive Local Definitions\n"
+        f"```lean\n{lean_code}\n```\n\n"
+        "Respond in strict JSON."
+    )
+    try:
+        gen_data, in_g, out_g = call_json_fn(
+            client,
+            model=model,
+            system_prompt=_NUM_CODEGEN_SYSTEM_PROMPT,
+            user_prompt=codegen_prompt,
+        )
+    except Exception as exc:
+        outcome.error = f"Codegen call failed: {exc}"
+        return outcome, None
+
+    outcome.prompt_tokens += in_g
+    outcome.completion_tokens += out_g
+
+    evaluable = bool(gen_data.get("evaluable"))
+    py_code = str(gen_data.get("python_code") or "").strip()
+    outcome.evaluable = evaluable
+    outcome.python_code = py_code
+    if not evaluable or not py_code:
+        return outcome, None
+
+    parsed, err = execute_sandboxed_python(py_code, timeout_s=timeout_s)
+    # 1-shot self-repair if the generated numerical script hit a timeout, syntax, or runtime error
+    if err or not parsed:
+        repair_prompt = (
+            f"{codegen_prompt}\n\n"
+            "### Previous Python Script Failed\n"
+            f"```python\n{py_code}\n```\n"
+            f"Error: {err}\n"
+            "Fix the bug or reduce grid/series iteration count so it finishes in < 3 seconds, "
+            "and return strict JSON with `evaluable`, `reason`, and repaired `python_code`."
+        )
+        try:
+            rep_data, in_r, out_r = call_json_fn(
+                client,
+                model=model,
+                system_prompt=_NUM_CODEGEN_SYSTEM_PROMPT,
+                user_prompt=repair_prompt,
+            )
+            outcome.prompt_tokens += in_r
+            outcome.completion_tokens += out_r
+            rep_code = str(rep_data.get("python_code") or "").strip()
+            if bool(rep_data.get("evaluable")) and rep_code:
+                py_code = rep_code
+                outcome.python_code = py_code
+                parsed, err = execute_sandboxed_python(py_code, timeout_s=timeout_s)
+        except Exception:
+            pass
+
+    if err or not parsed:
+        outcome.error = err or "Empty output"
+        return outcome, None
+
+    outcome.stdout_json = parsed
+    verdict = str(parsed.get("verdict") or "").upper()
+    converged = bool(parsed.get("converged"))
+    try:
+        residual = float(parsed.get("residual", 0.0))
+    except (TypeError, ValueError):
+        residual = 0.0
+
+    outcome.converged = converged
+    outcome.residual = residual
+    if verdict != "FALSIFIED" or not converged or not (residual > 1e-2):
+        return outcome, None
+
+    # Mandatory independent frontier audit of Python translation fidelity (0-FP guarantee)
+    audit_prompt = (
+        "### Original Informal Specification\n"
+        f"{spec_text}\n\n"
+        "### Lean 4 Code\n"
+        f"```lean\n{lean_code}\n```\n\n"
+        "### Executed Python Numerical Probe\n"
+        f"```python\n{py_code}\n```\n\n"
+        "### Exact Sandbox Numerical Output\n"
+        f"```json\n{json.dumps(parsed, indent=2, ensure_ascii=False)}\n```\n\n"
+        "Respond in strict JSON."
+    )
+    try:
+        audit_data, in_a, out_a = call_json_fn(
+            client,
+            model=model,
+            system_prompt=_NUM_AUDIT_SYSTEM_PROMPT,
+            user_prompt=audit_prompt,
+        )
+    except Exception as exc:
+        outcome.error = f"Translation audit call failed: {exc}"
+        return outcome, None
+
+    outcome.prompt_tokens += in_a
+    outcome.completion_tokens += out_a
+
+    if (
+        bool(audit_data.get("translation_faithful"))
+        and str(audit_data.get("verdict", "")).upper() == "MISFORMALIZED"
+    ):
+        outcome.falsified = True
+        return outcome, audit_data
+
+    return outcome, None

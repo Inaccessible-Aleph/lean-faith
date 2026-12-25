@@ -1,0 +1,37 @@
+name: Misformalization Case
+description: Submit a Lean 4 theorem that compiles cleanly yet diverges from its intended mathematical statement.
+title: "[Case]: "
+labels: ["benchmark-case"]
+body:
+  - type: textarea
+    id: informal
+    attributes:
+      label: Informal Mathematical Statement
+      description: Paste the original natural-language or LaTeX claim.
+    validations:
+      required: true
+  - type: textarea
+    id: lean_code
+    attributes:
+      label: Minimal Lean 4 Reproduction
+      description: Self-contained Lean 4 snippet (ideally zero-Mathlib or minimal imports) that compiles without errors.
+      render: lean
+    validations:
+      required: true
+  - type: textarea
+    id: divergence
+    attributes:
+      label: Diverging Witness / Explanation
+      description: Why does the Lean statement differ from the informal statement? Include a concrete counterexample object where their truth values disagree.
+    validations:
+      required: true
+  - type: dropdown
+    id: sci_dimension
+    attributes:
+      label: Primary SCI Dimension
+      options:
+        - S (Semantic — quantifier, logic structure, object definition)
+        - C (Constraint — missing/extra/contradictory hypothesis, vacuity)
+        - I (Implementation — Nat.sub, division by zero, sSup default, coercions)
+    validations:
+      required: true

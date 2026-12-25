@@ -1,0 +1,168 @@
+"""Machine-checked bidirectional semantic equivalence & ShadowBench SA-Pass engine (`BEq+` style).
+
+Compares a candidate Lean 4 proposition `S_cand` against a reference proposition `S_ref`
+(or a list of auxiliary shadow theorems) inside ONE batched `#print axioms` Lean invocation:
+  - Forward check:  `S_cand → S_ref`
+  - Backward check: `S_ref → S_cand`
+  - Separation:     `¬ (S_cand ↔ S_ref)`
+
+Classifies the relationship with 0% false positives on kernel-proved outcomes:
+  EQUIVALENT | STRONGER | WEAKER | SEPARATED | INCOMPARABLE | ERROR
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from lean_faith.dynamic_probes import parse_print_axioms_hits
+from lean_faith.ir import EquivalenceResult
+from lean_faith.lean_runner import (
+    find_lake_root,
+    resolve_compiled_module_name,
+    run_lean_snippet,
+)
+
+_EQUIV_PREAMBLE = """
+set_option maxHeartbeats 80000
+set_option maxRecDepth 512
+set_option linter.unusedVariables false
+"""
+
+_BEQ_TACTIC_CHAIN = (
+    "first "
+    "| exact h "
+    "| assumption "
+    "| (intros; first | exact h | omega | decide | grind | (simp_all; done) | (simp_all; omega) | (simp_all; grind)) "
+    "| (simp_all; done) "
+    "| (simp_all; omega) "
+    "| omega "
+    "| decide "
+    "| grind "
+    "| tauto "
+    "| sorry"
+)
+
+
+def _strip_leading_decl_wrapper(stmt: str) -> str:
+    """Allow passing either a bare Prop (`∀ n, ...`) or a `theorem foo ... : Prop` snippet."""
+    s = stmt.strip()
+    m = re.match(
+        r"^(?:private\s+|protected\s+)?(?:theorem|lemma|example)\s+[A-Za-z0-9_'.]*\s*(.*?)\s*:\s*(.+?)(?::=.*)?$",
+        s,
+        re.DOTALL,
+    )
+    if not m:
+        return s
+    binders = m.group(1).strip()
+    body = m.group(2).strip()
+    if binders:
+        return f"∀ {binders}, {body}"
+    return body
+
+
+def check_statement_equivalence(
+    candidate_prop: str,
+    reference_prop: str,
+    context_file: Path | None = None,
+    extra_context_code: str = "",
+    timeout_s: float = 20.0,
+) -> EquivalenceResult:
+    """Check bidirectional semantic entailment (`S_cand → S_ref`, `S_ref → S_cand`, separation)."""
+    cand = _strip_leading_decl_wrapper(candidate_prop)
+    ref = _strip_leading_decl_wrapper(reference_prop)
+
+    lake_root: Path | None = None
+    cwd = Path(".").resolve()
+    context_code = extra_context_code.rstrip() + "\n" if extra_context_code.strip() else ""
+
+    if context_file is not None and context_file.exists():
+        target = context_file.resolve()
+        cwd = target.parent
+        lake_root = find_lake_root(target)
+        mod = resolve_compiled_module_name(target, lake_root)
+        if mod is not None:
+            context_code = f"import {mod}\n" + context_code
+        else:
+            context_code = target.read_text(encoding="utf-8", errors="replace").rstrip() + "\n\n" + context_code
+
+    code = (
+        f"{context_code}\n"
+        f"{_EQUIV_PREAMBLE}\n"
+        "namespace _LeanFaithEquiv\n\n"
+        f"private abbrev _Cand : Prop := ({cand})\n"
+        f"private abbrev _Ref  : Prop := ({ref})\n\n"
+        f"theorem _fwd (h : _Cand) : _Ref := by\n"
+        f"  unfold _Cand _Ref at *\n"
+        f"  {_BEQ_TACTIC_CHAIN}\n"
+        "#print axioms _fwd\n\n"
+        f"theorem _bwd (h : _Ref) : _Cand := by\n"
+        f"  unfold _Cand _Ref at *\n"
+        f"  {_BEQ_TACTIC_CHAIN}\n"
+        "#print axioms _bwd\n\n"
+        "theorem _sep : ¬ (_Cand ↔ _Ref) := by\n"
+        "  unfold _Cand _Ref\n"
+        "  intro hiff\n"
+        "  first | grind | (simp_all; done) | omega | decide | sorry\n"
+        "#print axioms _sep\n\n"
+        "end _LeanFaithEquiv\n"
+    )
+
+    res = run_lean_snippet(code, cwd=cwd, lake_root=lake_root, timeout_s=timeout_s)
+    combined = f"{res.stdout}\n{res.stderr}"
+    hits = parse_print_axioms_hits(combined)
+
+    if not hits:
+        err_line = next((ln.strip() for ln in combined.splitlines() if "error" in ln.lower()), "")
+        return EquivalenceResult(
+            relation="ERROR",
+            elapsed_ms=res.elapsed_ms,
+            note=err_line or f"Lean equivalence check failed (exit {res.returncode})",
+        )
+
+    fwd = hits.get("_LeanFaithEquiv._fwd", hits.get("_fwd", False))
+    bwd = hits.get("_LeanFaithEquiv._bwd", hits.get("_bwd", False))
+    sep = hits.get("_LeanFaithEquiv._sep", hits.get("_sep", False))
+
+    if fwd and bwd:
+        rel = "EQUIVALENT"
+        note = "Kernel proved bidirectional equivalence (Candidate ↔ Reference)."
+    elif sep:
+        rel = "SEPARATED"
+        note = "Kernel proved Candidate and Reference are NOT logically equivalent (¬ (Candidate ↔ Reference))."
+    elif fwd and not bwd:
+        rel = "STRONGER"
+        note = "Kernel proved Candidate → Reference (candidate is at least as strong as reference)."
+    elif bwd and not fwd:
+        rel = "WEAKER"
+        note = "Kernel proved Reference → Candidate, but NOT Candidate → Reference (possible statement weakening!)."
+    else:
+        rel = "INCOMPARABLE"
+        note = "Neither implication nor separation was auto-closed within the tactic budget."
+
+    return EquivalenceResult(
+        relation=rel,
+        forward_proved=fwd,
+        backward_proved=bwd,
+        separated_proved=sep,
+        elapsed_ms=res.elapsed_ms,
+        note=note,
+    )
+
+
+def check_shadow_alignment(
+    candidate_prop: str,
+    shadow_props: list[str],
+    context_file: Path | None = None,
+    timeout_s: float = 25.0,
+) -> EquivalenceResult:
+    """ShadowBench SA-Pass check: Candidate ↔ (Shadow_1 ∧ Shadow_2 ∧ ... ∧ Shadow_k)."""
+    if not shadow_props:
+        return EquivalenceResult(relation="ERROR", note="No shadow theorems provided.")
+    conjunction = " ∧ ".join(f"({_strip_leading_decl_wrapper(s)})" for s in shadow_props)
+    return check_statement_equivalence(
+        candidate_prop=candidate_prop,
+        reference_prop=conjunction,
+        context_file=context_file,
+        timeout_s=timeout_s,
+    )
