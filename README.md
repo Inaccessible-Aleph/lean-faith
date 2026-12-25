@@ -167,7 +167,7 @@ theorem nat_div_zero_identity (n : Nat) : n / 0 = 0 := by simp
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v0.8.0
+- uses: Inaccessible-Aleph/lean-faith@v0.8.1
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating

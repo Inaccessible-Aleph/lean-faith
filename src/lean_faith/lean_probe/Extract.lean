@@ -722,8 +722,9 @@ def main (args : List String) : IO UInt32 := do
             }
             return 1
         let mut targetDecls : Array (Name × ConstantInfo) := #[]
-        for (n, ci) in env.constants.map₁.toList do
-          if env.getModuleIdxFor? n == some modIdx then
+        let modData := env.header.moduleData[modIdx.toNat]!
+        for n in modData.constNames do
+          if let some ci := env.find? n then
             if shouldIncludeDecl cfg.declFilter n ci then
               targetDecls := targetDecls.push (n, ci)
         targetDecls := targetDecls.qsort fun a b => a.1.toString < b.1.toString
