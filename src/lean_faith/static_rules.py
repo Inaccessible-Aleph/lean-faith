@@ -18,6 +18,11 @@ def _has_denom_guard(decl: DeclIR, denom_pretty: str) -> bool:
     guard_patterns = [
         rf"\b{escaped}\s*(≠|!=|>)\s*0\b",
         rf"\b0\s*<\s*{escaped}\b",
+        rf"\b(?:instLTNat\.lt|LT\.lt|Nat\.lt)\s+0\s+{escaped}\b",
+        rf"\b(?:GT\.gt)\s+{escaped}\s+0\b",
+        rf"\bNe\s+{escaped}\s+0\b",
+        rf"\bNe\s+0\s+{escaped}\b",
+        rf"\bNot\s*\(\s*Eq\s+{escaped}\s+0\s*\)",
         rf"\bNeZero\s+{escaped}\b",
         rf"\bIsUnit\s+{escaped}\b",
         rf"\bPos\b.*\b{escaped}\b",

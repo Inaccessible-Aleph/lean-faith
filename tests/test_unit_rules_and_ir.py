@@ -377,18 +377,21 @@ def test_numeric_falsifier_sandbox_guard_and_execution() -> None:
     )
     assert should_run_numeric_check(analytic_chain) is True
 
-    # Sandbox AST guard blocks unsafe imports, builtins, and dunder escapes
+    # Sandbox AST guard blocks unsafe imports, builtins, dunder escapes, and power-tower DoS
     for unsafe_script in [
         "import os\nprint(os.getcwd())",
         "import subprocess\nsubprocess.run(['dir'])",
         "open('secret.txt', 'w').write('x')",
         "print(().__class__.__bases__)",
         "eval('1+1')",
+        "x = 2 ** 3 ** 4",
+        "x = 2 ** 50000",
+        "global x",
     ]:
         ok, _ = validate_python_sandbox_ast(unsafe_script)
         assert ok is False
 
-    # Safe pure-Python numerical script executes cleanly inside `-I -S` sandbox
+    # Safe pure-Python numerical script executes cleanly inside locked-down `-I -S` sandbox
     safe_script = (
         "import json, math\n"
         "lhs = sum(math.exp(i / 200.0) / 200.0 for i in range(200)) + 1.0\n"
@@ -400,6 +403,66 @@ def test_numeric_falsifier_sandbox_guard_and_execution() -> None:
     assert parsed["verdict"] == "FALSIFIED"
     assert parsed["converged"] is True
     assert parsed["residual"] > 2.0
+
+
+def test_multi_provider_inference_and_json_extraction() -> None:
+    from lean_faith.providers import (
+        ProviderLLMClient,
+        call_provider_json,
+        extract_json_object,
+        infer_provider,
+    )
+
+    assert infer_provider("gpt-5.4-mini") == ("openai", "gpt-5.4-mini")
+    assert infer_provider("claude-sonnet-4-5") == ("anthropic", "claude-sonnet-4-5")
+    assert infer_provider("gemini-2.5-pro") == ("gemini", "gemini-2.5-pro")
+    assert infer_provider("deepseek-reasoner") == ("deepseek", "deepseek-reasoner")
+    assert infer_provider("ollama/qwen3:32b") == ("ollama", "qwen3:32b")
+    assert infer_provider("my-local-model", base_url="http://localhost:8000/v1") == (
+        "openai-compat",
+        "my-local-model",
+    )
+
+    # Robust JSON extraction through `<think>` tags and markdown fences
+    raw = '<think>internal reasoning</think>\n```json\n{"verdict": "ALIGNED", "confidence": 0.95}\n```'
+    assert extract_json_object(raw) == {"verdict": "ALIGNED", "confidence": 0.95}
+
+    # Ollama works with zero API keys configured
+    client_ol, norm_ol = ProviderLLMClient.create("ollama/qwen3:32b")
+    assert client_ol.provider == "ollama"
+    assert norm_ol == "qwen3:32b"
+
+    # Mock native Anthropic Messages API & Gemini native REST API (header auth, never query string)
+    client_ant, _ = ProviderLLMClient.create("claude-sonnet-4-5", api_key="test-ant-key")
+    with patch(
+        "lean_faith.providers._http_post_json",
+        return_value={
+            "content": [{"type": "text", "text": '```json\n{"verdict": "ALIGNED"}\n```'}],
+            "usage": {"input_tokens": 111, "output_tokens": 22},
+        },
+    ) as mock_post:
+        out, in_t, out_t = call_provider_json(client_ant, "claude-sonnet-4-5", "sys", "usr")
+        assert out == {"verdict": "ALIGNED"}
+        assert (in_t, out_t) == (111, 22)
+        called_url, called_headers = mock_post.call_args[0][0], mock_post.call_args[0][1]
+        assert called_url.endswith("/messages")
+        assert called_headers["x-api-key"] == "test-ant-key"
+
+    client_gem, _ = ProviderLLMClient.create("gemini-2.5-pro", api_key="test-gem-key")
+    with patch(
+        "lean_faith.providers._http_post_json",
+        return_value={
+            "candidates": [{"content": {"parts": [{"text": '{"verdict": "MISFORMALIZED"}'}]}}],
+            "usageMetadata": {"promptTokenCount": 200, "candidatesTokenCount": 40},
+        },
+    ) as mock_post:
+        out, in_t, out_t = call_provider_json(client_gem, "gemini-2.5-pro", "sys", "usr")
+        assert out == {"verdict": "MISFORMALIZED"}
+        assert (in_t, out_t) == (200, 40)
+        called_url, called_headers = mock_post.call_args[0][0], mock_post.call_args[0][1]
+        assert "key=" not in called_url
+        assert called_headers["x-goog-api-key"] == "test-gem-key"
+
 
 
 

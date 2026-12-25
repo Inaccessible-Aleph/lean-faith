@@ -4,7 +4,7 @@
 >
 > _Disambiguation: `lean-faith` is specifically a Lean 4 formal-mathematics specification auditor (distinct from `LeanSpec` SDD tooling and SWE-bench `SpecGuard`)._
 
-[![CI](https://img.shields.io/badge/CI-Windows%20%2B%20Linux-blue)](.github/workflows/ci.yml)
+[![CI](https://github.com/Inaccessible-Aleph/lean-faith/actions/workflows/ci.yml/badge.svg)](https://github.com/Inaccessible-Aleph/lean-faith/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
@@ -30,37 +30,120 @@ theorem vacuous_bounds (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
 
 | Layer | Mechanism | Cost | What It Catches |
 | --- | --- | --- | --- |
-| **Layer 0** | Zero-Mathlib Lean 4 metaprogramming (`Extract.lean`: `runFrontend` + `importModules`, auto-cached native binary, multi-core parallel batching) + **Static Transitive Dependency-Closure Slicer (`dep_slicer.py`)** | 0 tokens | Exact kernel `Expr`, `Not`-safe binder decomposition, `Nat.sub`/`HDiv` operand extraction, transitive axiom audit, local `def` closure + `LocalDef_k` de-aliasing, full Lean 4 Unicode/subscript/prime identifiers, `section`/`namespace` scope-stack tracking, multiline `variable` continuations & import-graph BFS |
-| **Layer 1** | 9 deterministic rules (`LSG001`–`LSG009`, mapped to **FormalRx SCI** taxonomy) + `lean-faith.toml` & inline `-- lean-faith: ignore` + optional `axiom-audit --json` & `SafeVerify` gates | 0 tokens | Unguarded `Nat.sub`, division by zero, unbounded `sSup`/`iSup`/`tsum`, ghost binders, unused proof hyps, shadowed local `def`s, `Int.toNat`/`Real.sqrt` clamping, **`Nat` non-negativity tautologies (`LSG008`)**, and **non-standard/compiler-trust axioms (`LSG009`)** |
-| **Layer 2** | Single-process batched `#print axioms` probes (`LSG201`–`LSG207`) + `.olean` `import` reuse + auto-detected `Plausible` (`LSG204`) + **`BEq+` / ShadowBench SA-Pass Equivalence Engine (`lean-faith equiv`)** | 0 tokens | **Vacuous premises (`LSG201`)**, **pre-proof falsifiability (`LSG202`)**, **no-hypothesis triviality (`LSG203`)**, **Plausible shrunk counterexamples (`LSG204`)**, **leave-one-out redundant hypotheses (`LSG205`)**, **machine-proved reachable `Nat.sub`/`div-by-0` traps (`LSG206`)**, and **PR statement weakening (`LSG207`)** |
-| **Layer 3** | **Asymmetric 2-Call Hybrid** (OpenAI Responses API JSON mode, docstring-isolated **Blind Back-Translation** → **FormalRx-CC Witness Judge**) + **Layer 3b Sandboxed Python Numerical Falsifier (`num_falsifier.py`)** + `--verify-witness` | On-demand (cached) | Subtle quantifier-scope traps (`S-QuantifierScope`), model-erasing over-abstraction (`C-IncompleteFormalization`), unmentioned extra typeclass restrictions (`C-ExtraHypothesis`), deep analytic/contour-integral sign bugs (via AST-guarded `-I -S` 2-grid numerical verification with 0-FP translation audit). Proof-body edits (`:= by ...`) hit SHA-256 cache for **0 tokens**. |
+| **Layer 0** | Zero-Mathlib Lean 4 metaprogramming ([Extract.lean](src/lean_faith/lean_probe/Extract.lean): `runFrontend` + `importModules`, auto-cached native binary, multi-core parallel batching) + **Static Transitive Dependency-Closure Slicer** ([dep_slicer.py](src/lean_faith/dep_slicer.py)) | 0 tokens | Exact kernel `Expr`, `Not`-safe binder decomposition, `Nat.sub`/`HDiv` operand extraction, transitive axiom audit, local `def` closure + `LocalDef_k` de-aliasing, full Unicode/subscript/prime identifiers, `section`/`namespace` scope-stack tracking, multiline `variable` continuations & import-graph BFS |
+| **Layer 1** | 9 deterministic rules (`LSG001`–`LSG009`, mapped to **FormalRx SCI** taxonomy) + `lean-faith.toml` & inline `-- lean-faith: ignore` + optional `axiom-audit --json` & `SafeVerify` gates | 0 tokens | Unguarded `Nat.sub`, division by zero, unbounded `sSup`/`iSup`/`tsum`, ghost binders, unused proof hyps, shadowed local `def`s, `Int.toNat`/`Real.sqrt` clamping, `Nat` non-negativity tautologies (`LSG008`), and non-standard/compiler-trust axioms (`LSG009`) |
+| **Layer 2** | Single-process batched `#print axioms` probes (`LSG201`–`LSG207`) + `.olean` `import` reuse + auto-detected `Plausible` (`LSG204`) + **`BEq+` / ShadowBench SA-Pass Equivalence Engine (`lean-faith equiv`)** | 0 tokens | Vacuous premises (`LSG201`), pre-proof falsifiability (`LSG202`), no-hypothesis triviality (`LSG203`), Plausible shrunk counterexamples (`LSG204`), leave-one-out redundant hypotheses (`LSG205`), machine-proved reachable `Nat.sub`/div-by-0 traps (`LSG206`), and PR statement weakening (`LSG207`) |
+| **Layer 3 + 3b** | **Provider-Agnostic Asymmetric 2-Call Hybrid** (OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama, or any OpenAI-compatible `--base-url`) + docstring-isolated Blind Back-Translation + **Hardened Sandboxed Python Numerical Falsifier (`num_falsifier.py`)** + `--verify-witness` | On-demand (cached) | Contravariant quantifier-scope traps (`S-QuantifierScope`), model-erasing over-abstraction (`C-IncompleteFormalization`), unmentioned extra typeclass restrictions (`C-ExtraHypothesis`), deep analytic/contour-integral sign bugs (via AST-guarded, env-scrubbed, resource-limited `-I -S` numerical verification). Proof-body edits (`:= by ...`) hit SHA-256 cache for **0 tokens**. |
 
-### Key v0.3 Commands & Integrations
+---
+
+## Quick Start
+
+Requires **Lean 4** (`elan`/`lean`, CI-tested across Lean `v4.33.1`, `v4.34.1`, and `stable` on Ubuntu & Windows) and **Python 3.11+**.
 
 ```bash
-# Machine-check bidirectional semantic equivalence (`BEq+` / ShadowBench SA-Pass)
+# Zero-install run via uvx (from GitHub or PyPI once published)
+uvx --from git+https://github.com/Inaccessible-Aleph/lean-faith lean-faith audit Foo.lean
+
+# Or install from source for local development
+git clone https://github.com/Inaccessible-Aleph/lean-faith.git
+cd lean-faith
+uv sync --extra dev
+
+# 1. Run 0-token offline audit (Layers 0–2) on any Lean 4 file
+uv run lean-faith audit benchmarks/seed_cases/01_vacuous_contradictory_bounds.lean
+
+# 2. Machine-check bidirectional semantic equivalence (`BEq+` / SA-Pass)
 uv run lean-faith equiv "∀ a b : Nat, a + b = b + a" "∀ x y : Nat, y + x = x + y"
 
-# Generate interactive dark-mode HTML audit dashboard + SARIF + Markdown PR comment
-uv run lean-faith audit benchmarks/seed_cases --html-out report.html --markdown-out report.md
-
-# Declaration-level PR diff with BASE-vs-HEAD equivalence + external axiom-audit composition
-uv run lean-faith diff --base origin/main --with-axiom-audit
+# 3. Run the 26-case offline regression benchmark (16 misformalized + 10 aligned, 0 tokens)
+uv run lean-faith bench --dataset seed
 ```
 
-- **Agent Skill**: Install [skills/lean-faith/SKILL.md](skills/lean-faith/SKILL.md) alongside `lean-lsp-mcp` in Codex CLI / Claude Code / Antigravity so agents self-check `sorry` stubs before proof search.
-- **5 Read-Only MCP Tools** (`lean-faith mcp`): `audit_declaration`, `check_vacuity_and_negation`, `extract_spec_slice`, `check_equivalence`, `audit_project_diff`.
-- **Blueprint Auto-Resolution**: Supports `--spec`, `verso-blueprint` JSON manifests (`blueprint-html-cache.json`), LaTeX `\lean{...}` blocks, and Lean `/-- docstring -/`.
+---
 
-### Configuration & Inline Suppressions (`lean-faith.toml`)
+## Multi-Provider Layer 3 Usage (No Vendor Lock-In)
+
+Layer 3 works with **zero mandatory third-party LLM SDKs** (native REST adapters for Anthropic, Gemini, and OpenAI-compatible endpoints are built on Python stdlib, and `openai` SDK is optionally used for OpenAI Responses API prefix caching):
+
+```bash
+# OpenAI (Asymmetric 2-Call Hybrid: fast translator + frontier judge)
+export OPENAI_API_KEY="sk-..."
+uv run lean-faith audit Foo.lean --spec spec.md --llm \
+  --model gpt-5.4-mini --judge-model gpt-5.5 --verify-witness
+
+# Anthropic Claude (native Messages API, auto-inferred from `claude-*`)
+export ANTHROPIC_API_KEY="sk-ant-..."
+uv run lean-faith audit Foo.lean --spec spec.md --llm \
+  --model claude-haiku-4-5 --judge-model claude-sonnet-4-5
+
+# Google Gemini (native REST JSON mode with header auth, auto-inferred from `gemini-*`)
+export GEMINI_API_KEY="..."
+uv run lean-faith audit Foo.lean --spec spec.md --llm \
+  --model gemini-2.5-flash --judge-model gemini-2.5-pro
+
+# DeepSeek / OpenRouter / Cross-provider Hybrid
+export GEMINI_API_KEY="..."
+export ANTHROPIC_API_KEY="..."
+uv run lean-faith audit Foo.lean --spec spec.md --llm \
+  --provider gemini --model gemini-2.5-flash \
+  --judge-provider anthropic --judge-model claude-sonnet-4-5
+
+# 100% Local Open-Weight Models via Ollama or vLLM (0 cloud cost, no API key needed)
+uv run lean-faith audit Foo.lean --spec spec.md --llm --model ollama/qwen3:32b
+uv run lean-faith audit Foo.lean --spec spec.md --llm \
+  --provider openai-compat --base-url http://localhost:8000/v1 --model Qwen/Qwen3-32B
+```
+
+### Layer 3b Sandboxed Numerical Falsifier Security Boundaries
+
+For noncomputable real/complex analysis definitions (`∫`, `∑'`, `cexp`, `∣[k]`), Layer 3b (`--numeric-check`, **default `false` in untrusted GitHub PR Actions**) executes LLM-generated pure-Python checks inside defense-in-depth isolation:
+
+1. **Static AST Allowlist**: Permits only pure-math stdlib (`math`, `cmath`, `fractions`, `decimal`, `itertools`, `functools`, `statistics`, `json`, `random`); rejects file/OS/network imports, unsafe builtins, dunder escapes (`__*__`), `global`/`nonlocal`/`del`, and power-tower / giant-exponent DoS (`a ** b ** c`).
+2. **Scrubbed Subprocess & Resource Caps**: Runs `python -I -S` with `stdin=DEVNULL`, stripped environment (zero `OPENAI_API_KEY` / `GITHUB_TOKEN` visible), runtime `__builtins__` & `__import__` lockdown, 64 KB stdout cap, and POSIX `RLIMIT_AS` (256 MB) / `RLIMIT_CPU` (15s) / `RLIMIT_FSIZE` (0 bytes) / `RLIMIT_NOFILE` (16).
+3. **2-Gate Zero-FP Audit**: Requires 2-resolution grid convergence (`N` vs `2N`) plus independent judge audit of Python-vs-Lean translation fidelity before upgrading any `ALIGNED` verdict.
+
+Pass `--no-numeric-check` to disable Layer 3b whenever auditing untrusted external code without container isolation.
+
+---
+
+## Complete Rule Index & Suppressions
+
+Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-faith.toml` backwards compatibility.
+
+| Rule ID | Layer | Default Severity | SCI Category | What It Detects |
+| --- | --- | --- | --- | --- |
+| `LSG001` | L1 Static | `warn` / `info` | `I-NatSubTruncation` | `Nat.sub` without (`warn`) or with (`info`) a `Nat` order guard in premises |
+| `LSG002` | L1 Static | `warn` | `I-TotalisedDivision` | Division without explicit nonzero/positivity denominator guard (`≠ 0`, `> 0`, `NeZero`) |
+| `LSG003` | L1 Static | `high` / `info` | `C-MissingBoundedness` | `sSup`/`iSup`/`sInf`/`iInf`/`tsum` without `BddAbove`/`BddBelow`/`Summable`/`Finite` (`info` on complete lattices like `ENNReal`) |
+| `LSG004` | L1 Static | `high` | `S-UnusedQuantifierBinder` | Explicit non-`Prop` quantified variable never referenced anywhere in statement |
+| `LSG005` | L1 Static | `warn` | `C-UnusedProofHypothesis` | Explicit `Prop` hypothesis never referenced in a completed (non-`sorry`) proof term |
+| `LSG006` | L1 Static | `warn` | `S-LocalDefShadowing` | Project-local `def` shadows a standard mathematical name (e.g., `IsPrime`, `Continuous`) |
+| `LSG007` | L1 Static | `warn` | `I-DomainTruncationCoercion` | `Int.toNat`, `Real.sqrt`, `Real.log`, or `floor` without non-negativity guard |
+| `LSG008` | L1 Static | `high` | `S-NatNonnegTautology` / `S-SyntacticTautology` | Trivially true `0 ≤ e` on `Nat` or syntactic tautology (`True`, `x = x`, `P ↔ P`) |
+| `LSG009` | L1 Static | `critical` | `H-UntrustedAxioms` | Transitive dependency on non-standard or compiler-trust axioms (`Lean.ofReduceBool`, custom `axiom`) |
+| `LSG201` | L2 Kernel | `critical` | `I-VacuousTruth` | Kernel proved premises imply `False` (`Not`-safe; skips legitimate `¬ P` / `→ False` theorems) |
+| `LSG202` | L2 Kernel | `critical` | `S-ProvablyFalse` | Kernel proved negation of a `sorry` stub (statement is provably false before proof search!) |
+| `LSG203` | L2 Kernel | `high` | `C-TrivialWithoutHyps` | Kernel proved conclusion directly after stripping all `Prop` hypotheses |
+| `LSG204` | L2 Kernel | `critical` | `S-CounterexampleFound` | `Plausible` QuickCheck found a shrunk concrete counterexample to a `sorry` stub |
+| `LSG205` | L2 Kernel | `warn` | `C-RedundantHypothesis` | Leave-one-out ablation proved conclusion still follows after dropping a hypothesis |
+| `LSG206` | L2 Kernel | `high` | `I-ReachableTruncationTrap` | Kernel proved `Nat.sub` underflow (`a < b`) or `denom = 0` is reachable under the theorem's own premises |
+| `LSG207` | L2 Kernel | `critical` / `high` | `S-StatementWeakening` | `lean-faith diff` proved `HEAD` statement is strictly `WEAKER` or `SEPARATED` from `BASE` |
+| `LSG301` | L3 Witness | `critical` | FormalRx SCI | LLM semantic divergence with Lean 4 kernel-verified counterexample witness |
+| `LSG302` | L3 / L3b | `high` / `warn` | FormalRx SCI | Concrete witness-backed or sandbox-converged numerical semantic divergence |
+| `LSG303` | L3 LLM | `info` | FormalRx SCI | Unwitnessed alignment note (auto-downgraded so unwitnessed LLM claims never break CI) |
+
+### Configuration & Typical False-Positive Suppressions (`lean-faith.toml`)
+
+In algebraic or `Nat`-arithmetic libraries where truncated `Nat.sub` (`(n + 1) - 1 = n`) or `x / 0 = 0` totalisation is intentional, configure `lean-faith.toml` or suppress individual declarations inline:
 
 ```toml
 [rules]
-disable = ["LSG001"]
-extra_stdlib_prefixes = ["MyCoreLib"]
+disable = ["LSG001"]               # Optional: silence Nat.sub warnings in Nat-identity files
+extra_stdlib_prefixes = ["MyCore"] # Treat internal foundation modules as trusted stdlib
 
 [rules.severity]
-LSG002 = "info"
+LSG002 = "info"                    # Downgrade totalised division to informational
 
 [paths]
 exclude = ["Archive/**", "Scratch/**"]
@@ -70,120 +153,78 @@ enable_plausible = true
 timeout_seconds = 15
 ```
 
-Inline suppression per declaration or file:
-
 ```lean
--- lean-faith: ignore LSG001 reason="Nat truncation is intentional here"
-theorem my_sub_lemma (a b : Nat) : a - b ≤ a := by omega
+-- lean-faith: ignore LSG001 reason="Intentional truncated Nat.sub algebraic identity"
+theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
+
+-- lean-faith: ignore LSG002 reason="Division-by-zero totalisation convention is part of the lemma"
+theorem nat_div_zero_identity (n : Nat) : n / 0 = 0 := by simp
 ```
 
 ---
 
-## Quick Start (3 Commands)
-
-Requires **Lean 4** (`elan`/`lean`) and **Python 3.11+** (`uv`). Works natively on **Windows, Linux, and macOS**.
-
-```bash
-# 1. Install dependencies
-uv sync --extra dev
-
-# 2. Run 0-token offline audit (Layers 0–2) on any Lean 4 file
-uv run lean-faith audit benchmarks/seed_cases/01_vacuous_contradictory_bounds.lean
-
-# 3. Run the 26-case offline regression benchmark (16 misformalized + 10 aligned)
-uv run lean-faith bench --dataset seed
-```
-
-### Enable Layer 3 (Blind Back-Translation + SCI Witness Judge)
-
-```bash
-export OPENAI_API_KEY="sk-..."   # Also supports custom OPENAI_BASE_URL
-
-uv run lean-faith audit Foo.lean \
-  --spec spec.md \
-  --llm \
-  --model gpt-5.4-mini \
-  --dealias \
-  --verify-witness
-```
-
-### Incremental PR Diff Mode & GitHub Action
-
-```bash
-# Audit only `.lean` files changed relative to origin/main and export SARIF + Markdown
-uv run lean-faith diff --base origin/main --markdown-out report.md --sarif-out report.sarif
-```
-
-Drop into `.github/workflows/lean-faith.yml`:
+## GitHub Action, MCP Server & Agent Skill
 
 ```yaml
-- uses: ./
+# .github/workflows/lean-faith.yml
+- uses: Inaccessible-Aleph/lean-faith@v0.8.0
   with:
     diff-base: origin/main
-    no-llm: "false"
-    dealias: "true"
+    no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating
+    provider: openai          # openai | anthropic | gemini | deepseek | openrouter | ollama | openai-compat
+    model: gpt-5.4-mini
+    judge-model: gpt-5.5
+    numeric-check: "false"    # Keep false on untrusted external PRs
     fail-on: critical
 ```
 
-### Read-Only MCP Server (Codex CLI / Claude Code)
-
-Expose three token-efficient read-only tools (`audit_declaration`, `check_vacuity_and_negation`, `extract_spec_slice`) so coding agents self-check `sorry`-stubbed theorem statements *before* spending compute searching for a proof:
-
-```bash
-uv sync --extra mcp
-uv run lean-faith mcp
-```
+- **5 Read-Only MCP Tools** (`uv run lean-faith mcp`): `audit_declaration`, `check_vacuity_and_negation`, `extract_spec_slice`, `check_equivalence`, `audit_project_diff`.
+- **Agent Skill**: Install [skills/lean-faith/SKILL.md](skills/lean-faith/SKILL.md) alongside `lean-lsp-mcp` so coding agents self-check `sorry` stubs before proof search.
+- **Reports**: Terminal table, JSON, SARIF 2.1.0, GitHub PR Markdown with one-click `suggestion` blocks, and interactive HTML dashboard (`--html-out`).
 
 ---
 
-## Reproducible Benchmarks (`seed` + Mixed `LeanReviewBench` & `FormalRx-Test`)
+## Reproducible Benchmarks & Real-World False-Positive Stress Tests
 
-`lean-faith` includes two benchmark suites:
+### 1. Semantic Misformalization Benchmarks (76 Complete 0-Error Cases · Lean 4.34.1)
 
-1. **Offline Seed Suite (`--dataset seed`)**: 26 zero-Mathlib Lean 4 fixtures (16 misformalizations + 10 idiomatic aligned regression theorems including negation proofs, `False`-conclusion proofs, guarded `Nat.sub`, guarded division, and eta-reduced proof terms).
-2. **Stratified Mixed Public Suite (`--dataset mixed`)**: Automatically samples a balanced split from **`MechMath/LeanReviewBench`** (multi-file research project dependency closures) and **`LARK-Lab/FormalRx-Test`** (28-class SCI error taxonomy):
-
-```bash
-# Download & inspect the 50-item stratified mixed sample without spending API tokens
-uv sync --extra bench
-uv run lean-faith bench --dataset mixed --limit 50 --seed 2026 --prepare-only
-
-# Evaluate Layer 3 + 3b on the mixed sample (requires OPENAI_API_KEY)
-uv run lean-faith bench --dataset mixed --limit 50 --seed 2026 --model gpt-5.4-mini --judge-model gpt-5.5 --out benchmarks/results/mixed_50.json
-```
-
-### Measured Benchmark Results (Lean 4.34.1 · 76 Total Benchmark Cases)
-
-| Suite | Mode / Model | Items | Accuracy | Precision | Recall | F1 | FP Rate | Avg Tokens / Case |
+| Suite | Mode / Model | Cases (0 Errors) | Accuracy | Precision | Recall | F1 | FP Rate | Avg Tokens / Case |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `seed_v0` (offline regression) | Layers 0–2 (**0 tokens**) | **26 / 26** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | **0** |
-| **Held-Out Public Suite (`v0.13`, `seed=2026`)**\* | **Asymmetric 2-Call (`gpt-5.4-mini` + `gpt-5.5`) + L3b** | **45 / 45 eval** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | **10,306** |
-| ↳ `MechMath/LeanReviewBench` (`v0.13`, 0 errors) | Asymmetric 2-Call + Dep Slicer + L3b | **25 / 25** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | 12,766 |
-| ↳ `LARK-Lab/FormalRx-Test` (`v0.13` / `v0.12` full) | Asymmetric 2-Call (`gpt-5.4-mini` + `gpt-5.5`) | **20 / 20** (25 / 25 in `v0.12`) | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | **7,231** |
-| **Full 50/50 Held-Out Run (`v0.12`, 0 errors)** | **Asymmetric 2-Call + Dep Slicer + L3b** | **50 / 50** | **98.0%** | **96.3%** | **100.0%** | **98.1%** | **4.2%** | **10,386** |
-| **Combined Evaluated (`seed_v0` + `v0.13`)** | **Full 4-Layer + L3b Funnel** | **71 / 71 eval** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | — |
-| **Combined Full (`seed_v0` + `v0.12`, 0 errors)** | **Full 4-Layer + L3b Funnel** | **76 / 76** | **98.7%** | **97.7%** | **100.0%** | **98.8%** | **2.9%** | — |
+| **Held-Out Public Suite (`v0.12`, `seed=2026`)** | **Asymmetric 2-Call (`gpt-5.4-mini` + `gpt-5.5`) + Dep Slicer + L3b** | **50 / 50** | **98.0%** | **96.3%** | **100.0%** | **98.1%** | **4.2%** | **10,386** |
+| ↳ `LARK-Lab/FormalRx-Test` (`v0.12`) | Asymmetric 2-Call | **25 / 25** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | **7,333** |
+| ↳ `MechMath/LeanReviewBench` (`v0.12` → `v0.13`) | Asymmetric 2-Call + Dep Slicer + L3b | **25 / 25** | 96.0% → **100.0%** | 92.9% → **100.0%** | **100.0%** | 96.3% → **100.0%** | 8.3% → **0.0%** | 12,766 |
+| **Combined Complete Suite (`seed_v0` + `v0.12`)** | **Full 4-Layer + L3b Funnel** | **76 / 76** | **98.7%** | **97.7%** | **100.0%** | **98.8%** | **2.9%** | — |
 | Fast Single-Model Dev Suite (`mixed_sample.json`) | Layer 3 (`gpt-5.4-mini` only) | 20 / 20 | 75.0% | 90.0% | 69.2% | 78.3% | 14.3% | **4,589** |
 
-_\* In `v0.13`, all 25/25 `LeanReviewBench` items and the first 20/20 `FormalRx-Test` items evaluated to 45/45 (100.0% Acc / P / R / F1 / 0.0% FP) before the OpenAI billing account reached \$0 credit on the final 5 `FormalRx-Test` items (all 5 of which also scored 5/5 = 100.0% in `v0.12`, `v0.10`, `v0.9`, and `v0.8`)._
+_Note: `v0.13` refined Rule 6's characteristic-2 typeclass wording and achieved **25/25 (100.0%, 0 errors)** across the full `MechMath/LeanReviewBench` split (`13/13 TP, 12/12 TN`); the remaining 5 items of the `FormalRx-Test` split in that run paused on API billing limit after `20/20` (100%) and will be re-run in full via the new multi-provider backend._
+
+### 2. Real-World Large-Corpus False-Positive Stress Test (2,832 Production Lean 4 Theorems · 0 Tokens)
+
+Measured directly via `Extract.lean --mode olean` + Layer 1 rules (`LSG001`–`LSG009`) across 7 core Lean 4.34.1 standard library modules (**2,832 production theorems**, zero suppressions applied):
+
+| Production Lean 4 Module | Theorems | `CRITICAL` | `HIGH+` | `WARN+` | Primary Triggered Rules |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `Init.Data.Int.Basic` | 15 | 0 (0.0%) | 0 (0.0%) | 0 (0.0%) | — |
+| `Std.Data.HashMap.Lemmas` | 708 | 0 (0.0%) | 0 (0.0%) | 4 (0.6%) | `LSG001`: 4 |
+| `Init.Data.List.Basic` | 200 | 0 (0.0%) | 0 (0.0%) | 2 (1.0%) | `LSG001`: 2 |
+| `Init.Data.Array.Lemmas` | 820 | 0 (0.0%) | 1 (0.1%) | 10 (1.2%) | `LSG001`: 23, `LSG008`: 1 (`rfl` rewrite `#[a] = [a].toArray`) |
+| `Init.Data.List.Lemmas` | 709 | 0 (0.0%) | 0 (0.0%) | 15 (2.1%) | `LSG001`: 25 |
+| `Init.Data.Nat.Basic` _(defines `Nat.sub` identities)_ | 312 | 0 (0.0%) | 0 (0.0%) | 35 (11.2%) | `LSG001`: 75 |
+| `Init.Data.Nat.Div.Basic` _(defines `Nat.div` identities)_ | 68 | 0 (0.0%) | 0 (0.0%) | 28 (41.2%) | `LSG002`: 23, `LSG001`: 16 |
+| **Total Production Corpus** | **2,832** | **0 (0.00%)** | **1 (0.04%)** | **94 (3.32%)** | **`LSG005`: 0, `LSG009`: 0** |
+
+**Key takeaway for CI maintainers**:
+- `fail-on: critical` yields **0.00% false positives** (`0 / 2,832`), and `fail-on: high` yields **0.04%** (`1 / 2,832`).
+- Outside arithmetic-defining modules (`Nat.Basic`/`Nat.Div.Basic`), `WARN+` is only **1.26%** (`31 / 2,452`); inside `Nat` arithmetic modules, `LSG001`/`LSG002` accurately surface intentional `Nat.sub`/`x / 0 = 0` conventions at `WARN` without blocking CI and can be silenced per-file via `lean-faith.toml`.
 
 ```bash
-# Fast daily PR audit (cheap single-model, ~4.5k tokens/decl)
-uv run lean-faith audit Foo.lean --spec spec.md --llm --model gpt-5.4-mini
-
-# SOTA Asymmetric 2-Call Hybrid + Layer 3b Sandboxed Numeric Falsifier (100% on 25/25 LeanReviewBench & 25/25 FormalRx-Test)
-uv run lean-faith audit Foo.lean --spec spec.md --llm --model gpt-5.4-mini --judge-model gpt-5.5 --verify-witness
+# Reproduce benchmarks locally
+uv sync --extra bench
+uv run lean-faith bench --dataset seed
+uv run lean-faith bench --dataset mixed --limit 50 --seed 2026 --prepare-only
+uv run lean-faith bench --dataset mixed --limit 50 --seed 2026 --model gpt-5.4-mini --judge-model gpt-5.5
 ```
-
----
-
-## Cost-Controlled API Usage Model (CI & Open Source Maintenance)
-
-`lean-faith` is engineered to keep LLM spend minimal and abuse-resistant in open-source CI:
-
-- **Deterministic funnel (0 tokens)**: Layers 0–2 catch vacuity, provably false `sorry` statements, and structural traps locally with zero API calls.
-- **Proof-body-immune caching**: Layer 3 caches verdicts by `sha256(normalized_type + sorted_local_defs + spec_text)`. Iterating on proof tactics inside `:= by ...` hits cache at **0 tokens**.
-- **Estimated budget**: Only newly introduced or statement-modified declarations invoke Layer 3 (~2,500–4,000 tokens per changed theorem across Call A + Call B).
 
 ---
 

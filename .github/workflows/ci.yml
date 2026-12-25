@@ -10,8 +10,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+            lean-toolchain: "leanprover/lean4:v4.33.1"
+          - os: ubuntu-latest
+            python-version: "3.12"
+            lean-toolchain: "leanprover/lean4:v4.34.1"
+          - os: ubuntu-latest
+            python-version: "3.12"
+            lean-toolchain: "leanprover/lean4:stable"
+          - os: windows-latest
+            python-version: "3.12"
+            lean-toolchain: "leanprover/lean4:v4.34.1"
 
     runs-on: ${{ matrix.os }}
 
@@ -23,11 +34,24 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install elan & Lean 4
+      - name: Cache elan toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ matrix.lean-toolchain }}
+
+      - name: Install elan & Lean 4 toolchain
         shell: bash
         run: |
-          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain stable
+          if ! command -v elan >/dev/null 2>&1; then
+            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          fi
+          export PATH="$HOME/.elan/bin:$PATH"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          elan toolchain install "${{ matrix.lean-toolchain }}"
+          elan default "${{ matrix.lean-toolchain }}"
+          lean --version
+          lake --version
 
       - name: Install dependencies
         run: uv sync --extra dev

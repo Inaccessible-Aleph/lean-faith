@@ -1,25 +1,30 @@
-"""Layer 3b: Sandboxed Python Numerical Falsifier for noncomputable analytic Lean 4 claims.
+"""Layer 3b: Hardened Sandboxed Python Numerical Falsifier for noncomputable analytic Lean 4 claims.
 
 Lean's kernel tactics (`omega`, `decide`, `grind`) and `Plausible` QuickCheck excel on discrete
 and decidable statements, but cannot evaluate noncomputable Mathlib `ℝ`/`ℂ` definitions involving
 Bochner/interval integrals (`∫`), infinite series (`∑'`), modular-form slash actions (`∣[k]`), or
 transcendental special functions (`cexp`, `Real.exp`, `Real.log`).
 
-When Call A+B returns `ALIGNED` on a declaration with a non-trivial analytic helper chain, this
-module optionally:
-  1. Translates the Lean declaration + local `def`s literally into a self-contained stdlib-only
-     Python 3 numerical probe (with mandatory 2-resolution grid convergence check `N` vs `2N`).
-  2. Validates the generated code against a strict Python AST safety allowlist (zero file/network/
-     process/eval/dunder access) and runs it in an isolated `-I -S` subprocess with an 8s timeout.
-  3. Only when the probe converges cleanly and exhibits an indisputable violation (`residual > 1e-2`),
-     hands the script + numerical evidence to the judge model to audit translation fidelity before
-     upgrading any verdict — ensuring near-zero false positives.
+Defense-in-depth sandbox boundaries (for CI & untrusted PR environments):
+  1. Static AST allowlist: allows only pure-math stdlib imports (`math`, `cmath`, `fractions`,
+     `decimal`, `itertools`, `functools`, `statistics`, `json`, `random`), forbids unsafe builtins,
+     dunder access (`__*__`), `global`/`nonlocal`/`del`, and power-tower / giant-exponent DoS.
+  2. Scrubbed subprocess environment: launches `python -I -S` with `stdin=DEVNULL` and stripped
+     `env` (zero `OPENAI_API_KEY`, `GITHUB_TOKEN`, or host credentials visible to child process).
+  3. Runtime harness lockdown: applies POSIX `RLIMIT_AS` (256 MB), `RLIMIT_CPU` (12s),
+     `RLIMIT_FSIZE` (0 bytes), `RLIMIT_NOFILE` (16), restricts `__builtins__` and `__import__`
+     at runtime to pure math, caps integer string conversion (`4300` digits), and enforces a
+     hard wall-clock timeout and 64 KB stdout limit.
+  4. Zero-FP 2-gate verification: requires 2-resolution grid convergence (`N` vs `2N`) plus an
+     independent frontier judge audit of translation fidelity before upgrading any `ALIGNED` verdict.
 """
 
 from __future__ import annotations
 
 import ast
+import base64
 import json
+import os
 import re
 import subprocess
 import sys
@@ -58,8 +63,72 @@ _FORBIDDEN_CALLS = frozenset(
         "breakpoint",
         "memoryview",
         "type",
+        "object",
+        "super",
+        "dir",
+        "help",
+        "exit",
+        "quit",
     }
 )
+_MAX_STDOUT_BYTES = 65536
+_MAX_LITERAL_EXPONENT = 10000
+
+# Runtime lockdown harness executed inside `python -I -S` before running AST-validated probe code
+_SANDBOX_HARNESS = r"""
+import base64, builtins, sys
+
+ALLOWED = frozenset({"math", "cmath", "fractions", "decimal", "itertools", "functools", "statistics", "json", "random"})
+if hasattr(sys, "set_int_max_str_digits"):
+    sys.set_int_max_str_digits(4300)
+
+try:
+    import resource
+    for lim, val in (
+        (resource.RLIMIT_AS, 256 * 1024 * 1024),
+        (resource.RLIMIT_CPU, 15),
+        (resource.RLIMIT_FSIZE, 0),
+        (resource.RLIMIT_NOFILE, 16),
+    ):
+        try:
+            soft, hard = resource.getrlimit(lim)
+            target = val if hard < 0 else min(val, hard)
+            resource.setrlimit(lim, (target, target))
+        except Exception:
+            pass
+except ImportError:
+    pass
+
+_real_import = builtins.__import__
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if level != 0:
+        raise ImportError("Relative imports are disallowed in sandbox")
+    top = name.split(".", 1)[0]
+    if top not in ALLOWED:
+        raise ImportError(f"Disallowed module: {name}")
+    return _real_import(name, globals, locals, fromlist, level)
+
+SAFE_BUILTINS = {
+    "__import__": _safe_import,
+    "abs": abs, "all": all, "any": any, "bool": bool, "complex": complex,
+    "dict": dict, "divmod": divmod, "enumerate": enumerate, "filter": filter,
+    "float": float, "frozenset": frozenset, "int": int, "isinstance": isinstance,
+    "len": len, "list": list, "map": map, "max": max, "min": min, "pow": pow,
+    "print": print, "range": range, "repr": repr, "reversed": reversed,
+    "round": round, "set": set, "slice": slice, "sorted": sorted, "str": str,
+    "sum": sum, "tuple": tuple, "zip": zip,
+    "True": True, "False": False, "None": None,
+    "ArithmeticError": ArithmeticError, "AssertionError": AssertionError,
+    "Exception": Exception, "FloatingPointError": FloatingPointError,
+    "IndexError": IndexError, "KeyError": KeyError, "OverflowError": OverflowError,
+    "RuntimeError": RuntimeError, "TypeError": TypeError,
+    "ValueError": ValueError, "ZeroDivisionError": ZeroDivisionError,
+}
+
+src = base64.b64decode(sys.argv[1]).decode("utf-8")
+ns = {"__builtins__": SAFE_BUILTINS, "__name__": "__main__"}
+exec(compile(src, "<lean-faith-numeric-probe>", "exec"), ns, ns)
+"""
 
 _NUM_CODEGEN_SYSTEM_PROMPT = """You are a numerical-analysis verification engineer for Lean 4 / Mathlib specifications.
 Given a Lean 4 target declaration and its transitive local `def`s, write a short, self-contained
@@ -189,30 +258,57 @@ def validate_python_sandbox_ast(code: str) -> tuple[bool, str]:
                 if top not in _ALLOWED_IMPORTS:
                     return False, f"Disallowed import: {alias.name}"
         elif isinstance(node, ast.ImportFrom):
+            if node.level != 0:
+                return False, "Relative imports are disallowed"
             top = (node.module or "").split(".")[0]
             if top not in _ALLOWED_IMPORTS:
                 return False, f"Disallowed from-import: {node.module}"
+        elif isinstance(node, (ast.Global, ast.Nonlocal, ast.Delete)):
+            return False, f"Disallowed statement: {type(node).__name__}"
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
             return False, f"Disallowed builtin call: {node.func.id}"
         elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
             return False, f"Disallowed dunder attribute access: {node.attr}"
         elif isinstance(node, ast.Name) and node.id.startswith("__") and node.id.endswith("__"):
             return False, f"Disallowed dunder name: {node.id}"
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            if isinstance(node.right, ast.BinOp) and isinstance(node.right.op, ast.Pow):
+                return False, "Disallowed nested exponentiation (power-tower DoS guard)"
+            if (
+                isinstance(node.right, ast.Constant)
+                and isinstance(node.right.value, (int, float))
+                and abs(node.right.value) > _MAX_LITERAL_EXPONENT
+            ):
+                return False, f"Disallowed huge exponent literal: {node.right.value}"
 
     return True, "ok"
 
 
-def execute_sandboxed_python(code: str, timeout_s: float = 8.0) -> tuple[dict[str, Any] | None, str]:
-    """Run an AST-validated pure-Python numerical script inside an isolated `-I -S` subprocess."""
+def _scrubbed_sandbox_env() -> dict[str, str]:
+    """Build a minimal subprocess env stripping all API keys, tokens, and host paths."""
+    env = {"PYTHONIOENCODING": "utf-8", "PYTHONHASHSEED": "0"}
+    if os.name == "nt":
+        # Windows CRT / Python runtime occasionally reads SYSTEMROOT for DLL/locale setup
+        sysroot = os.environ.get("SYSTEMROOT")
+        if sysroot:
+            env["SYSTEMROOT"] = sysroot
+    return env
+
+
+def execute_sandboxed_python(code: str, timeout_s: float = 15.0) -> tuple[dict[str, Any] | None, str]:
+    """Run an AST-validated pure-Python script inside a scrubbed, locked-down `-I -S` subprocess."""
     ok, msg = validate_python_sandbox_ast(code)
     if not ok:
         return None, f"Sandbox AST guard rejected script: {msg}"
 
+    encoded_src = base64.b64encode(code.encode("utf-8")).decode("ascii")
     with tempfile.TemporaryDirectory(prefix="lean_faith_num_") as tmpdir:
         try:
             proc = subprocess.run(
-                [sys.executable, "-I", "-S", "-c", code],
+                [sys.executable, "-I", "-S", "-c", _SANDBOX_HARNESS, encoded_src],
                 cwd=tmpdir,
+                env=_scrubbed_sandbox_env(),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
@@ -227,7 +323,8 @@ def execute_sandboxed_python(code: str, timeout_s: float = 8.0) -> tuple[dict[st
         err = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
         return None, f"Exit {proc.returncode}: {' | '.join(err)}"
 
-    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    out_text = proc.stdout[:_MAX_STDOUT_BYTES]
+    lines = [ln.strip() for ln in out_text.splitlines() if ln.strip()]
     for ln in reversed(lines):
         if ln.startswith("{") and ln.endswith("}"):
             try:

@@ -51,6 +51,9 @@ class AuditConfig:
     model: str = "gpt-5.4-mini"
     judge_model: str | None = None
     escalate_model: str | None = None
+    provider: str | None = None
+    judge_provider: str | None = None
+    base_url: str | None = None
     dealias: bool = True
     verify_witness: bool = False
     numeric_check: bool = True
@@ -205,6 +208,9 @@ def _audit_extracted_file(
                     model=cfg.model,
                     judge_model=cfg.judge_model,
                     escalate_model=cfg.escalate_model,
+                    provider=cfg.provider,
+                    judge_provider=cfg.judge_provider,
+                    base_url=cfg.base_url,
                     dealias=cfg.dealias,
                     verify_witness=cfg.verify_witness,
                     numeric_check=cfg.numeric_check,

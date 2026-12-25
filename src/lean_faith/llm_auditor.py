@@ -15,8 +15,6 @@ Architecture:
 
 from __future__ import annotations
 
-import json
-import os
 import re
 from collections import Counter
 from pathlib import Path
@@ -36,6 +34,7 @@ from lean_faith.ir import (
 )
 from lean_faith.lean_runner import find_lake_root, run_lean_snippet
 from lean_faith.num_falsifier import run_analytic_numeric_falsifier, should_run_numeric_check
+from lean_faith.providers import ProviderLLMClient, call_provider_json
 
 _BLIND_SYSTEM_PROMPT = """You are a literal, ultra-precise Lean 4 semantics translator and algebraic auditor.
 You are given ONLY a compacted Lean 4 declaration snippet (possibly with helper definitions whose names may be masked as LocalDef_1, LocalDef_2, etc.) and deterministic type-trap annotations.
@@ -205,58 +204,15 @@ def _call_openai_json(
     retries: int = 3,
     reasoning_effort: str | None = None,
 ) -> tuple[dict[str, Any], int, int]:
-    """Call OpenAI Responses API (with Chat Completions fallback and transient retry)."""
-    import time
-
-    # OpenAI Responses API requires the word "json" in `input` when `text.format.type = json_object`
-    responses_input = (
-        user_prompt
-        if "json" in user_prompt.lower()
-        else f"{user_prompt}\n\nReturn your answer as strict JSON."
+    """Dispatch structured JSON LLM calls via the provider-agnostic client."""
+    return call_provider_json(
+        client=client,
+        model=model,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        retries=retries,
+        reasoning_effort=reasoning_effort,
     )
-    use_responses = hasattr(client, "responses") and not os.environ.get("LEAN_FAITH_USE_CHAT_API")
-    last_exc: Exception | None = None
-    for attempt in range(retries):
-        if use_responses:
-            try:
-                req_kwargs: dict[str, Any] = {
-                    "model": model,
-                    "instructions": system_prompt,
-                    "input": responses_input,
-                    "text": {"format": {"type": "json_object"}},
-                }
-                if reasoning_effort:
-                    req_kwargs["reasoning"] = {"effort": reasoning_effort}
-                resp = client.responses.create(**req_kwargs)
-                raw_text = resp.output_text
-                usage = getattr(resp, "usage", None)
-                in_tok = int(getattr(usage, "input_tokens", 0) or 0)
-                out_tok = int(getattr(usage, "output_tokens", 0) or 0)
-                return json.loads(raw_text), in_tok, out_tok
-            except Exception as exc:
-                last_exc = exc
-
-        try:
-            resp = client.chat.completions.create(
-                model=model,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": responses_input},
-                ],
-            )
-            raw_text = resp.choices[0].message.content or "{}"
-            usage = getattr(resp, "usage", None)
-            in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
-            out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
-            return json.loads(raw_text), in_tok, out_tok
-        except Exception as exc:
-            last_exc = exc
-            if attempt + 1 < retries:
-                time.sleep(2.0 * (attempt + 1))
-
-    assert last_exc is not None
-    raise last_exc
 
 
 def _verify_lean_witness_snippet(
@@ -337,6 +293,8 @@ def run_llm_audit(
     model: str = "gpt-5.4-mini",
     judge_model: str | None = None,
     escalate_model: str | None = None,
+    provider: str | None = None,
+    judge_provider: str | None = None,
     dealias: bool = True,
     verify_witness: bool = False,
     numeric_check: bool = True,
@@ -344,29 +302,32 @@ def run_llm_audit(
     api_key: str | None = None,
     base_url: str | None = None,
 ) -> tuple[LLMVerdict, list[Finding]]:
-    """Execute cost-optimized 2-call (or 3-call cascading) Layer 3 audit with FormalRx-CC checks."""
-    try:
-        from openai import OpenAI
-    except ImportError as exc:
-        raise RuntimeError(
-            "OpenAI SDK is not installed. Run `uv sync --extra llm` or pass `--no-llm`."
-        ) from exc
-
-    resolved_key = api_key or os.environ.get("OPENAI_API_KEY")
-    if not resolved_key:
-        raise RuntimeError(
-            "OPENAI_API_KEY is not set. Export OPENAI_API_KEY or pass `--no-llm` for offline mode."
+    """Execute cost-optimized multi-provider Layer 3 + Layer 3b audit with FormalRx-CC checks."""
+    blind_client, norm_model = ProviderLLMClient.create(
+        model=model,
+        provider=provider,
+        api_key=api_key,
+        base_url=base_url,
+    )
+    if judge_model and judge_model != model:
+        judge_client, norm_judge_model = ProviderLLMClient.create(
+            model=judge_model,
+            provider=judge_provider or provider,
+            api_key=api_key if not judge_provider else None,
+            base_url=base_url if not judge_provider else None,
         )
+    else:
+        judge_client, norm_judge_model = blind_client, norm_model
 
-    client_kwargs: dict[str, Any] = {
-        "api_key": resolved_key,
-        "timeout": 90.0,
-        "max_retries": 3,
-    }
-    resolved_base = base_url or os.environ.get("OPENAI_BASE_URL")
-    if resolved_base:
-        client_kwargs["base_url"] = resolved_base
-    client = OpenAI(**client_kwargs)
+    escalate_client: Any = judge_client
+    norm_escalate_model = escalate_model
+    if escalate_model and escalate_model != norm_judge_model:
+        escalate_client, norm_escalate_model = ProviderLLMClient.create(
+            model=escalate_model,
+            provider=judge_provider or provider,
+            api_key=api_key if not judge_provider else None,
+            base_url=base_url if not judge_provider else None,
+        )
 
     n_samples = max(1, min(samples, 5))
     blind_prompt = _build_blind_user_prompt(decl, prior_findings, dealias=dealias)
@@ -377,7 +338,7 @@ def run_llm_audit(
 
     for _ in range(n_samples):
         blind_data, in_a, out_a = _call_openai_json(
-            client, model=model, system_prompt=_BLIND_SYSTEM_PROMPT, user_prompt=blind_prompt
+            blind_client, model=norm_model, system_prompt=_BLIND_SYSTEM_PROMPT, user_prompt=blind_prompt
         )
         total_in += in_a
         total_out += out_a
@@ -392,7 +353,7 @@ def run_llm_audit(
         if not spec_text or not spec_text.strip():
             verdict = LLMVerdict(
                 ran=True,
-                model=model,
+                model=f"{blind_client.provider}:{norm_model}" if blind_client.provider != "openai" else norm_model,
                 dealiased=dealias,
                 samples=1,
                 blind_translation=bt,
@@ -404,11 +365,10 @@ def run_llm_audit(
             )
             return verdict, []
 
-        effective_judge_model = judge_model or model
         judge_prompt = _build_judge_user_prompt(decl, spec_text, bt_full, prior_findings)
         judge_data, in_b, out_b = _call_openai_json(
-            client,
-            model=effective_judge_model,
+            judge_client,
+            model=norm_judge_model,
             system_prompt=_JUDGE_SYSTEM_PROMPT,
             user_prompt=judge_prompt,
         )
@@ -429,18 +389,22 @@ def run_llm_audit(
     )
 
     raw_verdict = majority_verdict
-    effective_judge_model = judge_model or model
-    used_model = f"{model}+{effective_judge_model}" if judge_model and judge_model != model else model
+    effective_judge_model = norm_judge_model
+    used_model = (
+        f"{norm_model}+{effective_judge_model}"
+        if judge_model and effective_judge_model != norm_model
+        else norm_model
+    )
 
     # Optional 3-Call Escalation when judge_model is not already the frontier escalate_model
-    if _should_escalate(decl, raw_verdict, judge_data, escalate_model, effective_judge_model):
-        assert escalate_model is not None
+    if _should_escalate(decl, raw_verdict, judge_data, norm_escalate_model, effective_judge_model):
+        assert norm_escalate_model is not None
         arbiter_prompt = _build_arbiter_user_prompt(
             decl, spec_text or "", chosen_bt_full, judge_data, prior_findings
         )
         arb_data, e_in, e_out = _call_openai_json(
-            client,
-            model=escalate_model,
+            escalate_client,
+            model=norm_escalate_model,
             system_prompt=_ARBITER_SYSTEM_PROMPT,
             user_prompt=arbiter_prompt,
         )
@@ -451,7 +415,7 @@ def run_llm_audit(
             arb_v = "SUSPICIOUS"
         raw_verdict = arb_v
         judge_data = arb_data
-        used_model = f"{model}->{escalate_model}"
+        used_model = f"{norm_model}->{norm_escalate_model}"
 
     # Layer 3b: Sandboxed Python Numerical Falsifier for noncomputable analytic multi-def chains
     # Only runs when verdict is ALIGNED and code has >=3 local defs with analytic constructs (~8% rate)
@@ -462,9 +426,10 @@ def run_llm_audit(
         and spec_text
         and should_run_numeric_check(compact_for_num)
     ):
-        num_model = escalate_model or effective_judge_model
+        num_client = escalate_client if norm_escalate_model else judge_client
+        num_model = norm_escalate_model or effective_judge_model
         num_outcome, num_audit = run_analytic_numeric_falsifier(
-            client=client,
+            client=num_client,
             call_json_fn=_call_openai_json,
             model=num_model,
             lean_code=compact_for_num,

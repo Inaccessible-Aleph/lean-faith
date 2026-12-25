@@ -21,16 +21,36 @@ inputs:
     description: "Run deterministic Layers 0-2 only (0 API tokens)."
     required: false
     default: "true"
+  provider:
+    description: "LLM provider: auto, openai, openai-compat, anthropic, gemini, deepseek, openrouter, ollama."
+    required: false
+    default: "auto"
   model:
-    description: "OpenAI model for Layer 3 blind back-translation and adversarial judging."
+    description: "Model for Layer 3 blind back-translation (and judge if judge-model is unset)."
     required: false
     default: "gpt-5.4-mini"
+  judge-model:
+    description: "Optional stronger model for Call B judging (e.g. gpt-5.5, claude-sonnet-4-5, gemini-2.5-pro)."
+    required: false
+    default: ""
+  judge-provider:
+    description: "Optional separate provider for judge-model (cross-provider hybrid)."
+    required: false
+    default: ""
+  base-url:
+    description: "Optional OpenAI-compatible or custom provider API base URL."
+    required: false
+    default: ""
   dealias:
     description: "Mask local definition names during Layer 3 blind back-translation."
     required: false
     default: "true"
   verify-witness:
     description: "Verify candidate Lean counterexample witnesses via the Lean 4 kernel."
+    required: false
+    default: "false"
+  numeric-check:
+    description: "Enable Layer 3b sandboxed Python numerical falsifier (default false in untrusted PR CI)."
     required: false
     default: "false"
   sarif-output:
@@ -77,7 +97,21 @@ runs:
         if [ "${{ inputs.no-llm }}" = "true" ]; then
           ARGS+=(--no-llm)
         else
-          ARGS+=(--model "${{ inputs.model }}")
+          ARGS+=(--llm --provider "${{ inputs.provider }}" --model "${{ inputs.model }}")
+          if [ -n "${{ inputs.judge-model }}" ]; then
+            ARGS+=(--judge-model "${{ inputs.judge-model }}")
+          fi
+          if [ -n "${{ inputs.judge-provider }}" ]; then
+            ARGS+=(--judge-provider "${{ inputs.judge-provider }}")
+          fi
+          if [ -n "${{ inputs.base-url }}" ]; then
+            ARGS+=(--base-url "${{ inputs.base-url }}")
+          fi
+          if [ "${{ inputs.numeric-check }}" = "true" ]; then
+            ARGS+=(--numeric-check)
+          else
+            ARGS+=(--no-numeric-check)
+          fi
         fi
         if [ "${{ inputs.dealias }}" = "true" ]; then
           ARGS+=(--dealias)

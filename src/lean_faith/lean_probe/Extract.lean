@@ -154,11 +154,15 @@ private def isNonzeroNumericLiteral (e : Expr) : Bool :=
 private def ppExprStr (e : Expr) : MetaM String := do
   return (← ppExpr e).pretty
 
+private def stripWs (s : String) : String :=
+  let cs := s.toList.dropWhile Char.isWhitespace
+  String.ofList (cs.reverse.dropWhile Char.isWhitespace).reverse
+
 private def ppExplicitExcerpt (e : Expr) (maxChars : Nat := 3000) : MetaM String := do
   let fmt ← withOptions (fun o => o.setBool `pp.explicit true) (ppExpr e)
   let s := fmt.pretty
   if s.length > maxChars then
-    return (s.take maxChars).toString ++ " ..."
+    return toString (s.take maxChars) ++ " ..."
   else
     return s
 
@@ -249,7 +253,7 @@ private def detectUnusedProofHyps
     if binfo.isProp && !binfo.isInstance && !isTypeclassProp dom then
       let bvarIdx := peeled - 1 - i
       if !body.hasLooseBVar bvarIdx then
-        if !binfo.name.startsWith "_" then
+        if !binfo.name.startsWith "_" && (binfo.name.splitOn "._hyg.").length <= 1 then
           unused := unused.push binfo.name
   return unused
 
@@ -572,6 +576,7 @@ private def runExtraction
   let coreCtx : Core.Context := {
     fileName := "<lean-faith-probe>"
     fileMap := default
+    maxHeartbeats := 0
   }
   let coreState : Core.State := { env := env }
   let action : MetaM (Array DeclIR) := do
@@ -606,7 +611,7 @@ private def parseArgs (args : List String) : Except String CliArgs := do
     | "--decl" :: d :: rest => loop rest { st with declFilter := some d }
     | "--extra-stdlib" :: csv :: rest =>
       let names := (csv.splitOn ",").filterMap fun s =>
-        let t := s.trimAscii.toString
+        let t := stripWs s
         if t.isEmpty then none else some t.toName
       loop rest { st with extraRoots := st.extraRoots ++ names }
     | other :: _ => throw s!"Unknown argument: {other}"

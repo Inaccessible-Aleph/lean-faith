@@ -200,7 +200,7 @@ class DeclAuditResult(BaseModel):
 
 class AuditReport(BaseModel):
     tool: str = "lean-faith"
-    version: str = "0.7.0"
+    version: str = "0.8.0"
     lean_version: str = ""
     target: str
     results: list[DeclAuditResult] = Field(default_factory=list)

@@ -69,7 +69,7 @@ def _get_lean_version_and_prefix() -> tuple[str, str]:
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=15,
+        timeout=30,
     )
     p_proc = subprocess.run(
         [lean_exe, "--print-prefix"],
@@ -77,7 +77,7 @@ def _get_lean_version_and_prefix() -> tuple[str, str]:
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=15,
+        timeout=30,
     )
     return (v_proc.stdout.strip(), p_proc.stdout.strip())
 
