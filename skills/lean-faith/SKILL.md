@@ -9,11 +9,12 @@ description: Use BEFORE proving a newly drafted Lean 4 `theorem`/`lemma` (while 
 
 1. **Pre-Proof Gate (immediately after drafting `theorem ... := by sorry`)**:
    - Before spending compute proving a statement, call `audit_declaration` (or `uv run lean-faith audit <file> --decl <name>`).
-   - Fix any `LSG201` (vacuous premises), `LSG202`/`LSG204` (provably false / Plausible counterexample), `LSG206` (reachable `Nat.sub` truncation or `div` by 0), or `LSG008` (`Nat` non-negativity tautology) BEFORE writing proof tactics.
-2. **Refactoring / Statement Editing Gate**:
-   - Whenever you rephrase or refactor an existing theorem signature, call `check_equivalence(candidate, original)` (or `lean-faith equiv`) to confirm the kernel proves `EQUIVALENT` (never silently `WEAKER` or `SEPARATED`).
+   - Fix any `LSG201` (vacuous premises), `LSG202`/`LSG204` (provably false / Plausible counterexample), `LSG206` (reachable `Nat.sub` truncation or `div` by 0), `LSG010` (`@[csimp]`/`@[implemented_by]` TCB expansion), `LSG011`–`LSG014` (Mathlib Guard-Aware junk values), or `LSG008` (`Nat` non-negativity tautology) BEFORE writing proof tactics.
+   - For multi-file projects, call `extract_spec_slice` to inspect the **Lean Compass asymmetric review cone** (theorem proof bodies pruned, priority local `def`/`structure` checklist + Blueprint node ID).
+2. **Refactoring / Statement Editing Gate (`BEq+` & ShadowBench `SA-Pass`)**:
+   - Whenever you rephrase or refactor an existing theorem signature, call `check_equivalence(candidate, original)` (or `check_equivalence(candidate, shadows=[...])` / `lean-faith equiv --shadow ...`) to confirm the kernel proves `EQUIVALENT` (never silently `WEAKER` or `SEPARATED`).
 3. **Pre-PR Gate**:
-   - Run `audit_project_diff(repo_path, "origin/main")` (or `lean-faith diff --base origin/main --with-axiom-audit`) to check only newly added or modified declarations and verify axiom purity (`LSG009` / `axiom-audit`).
+   - Run `audit_project_diff(repo_path, "origin/main")` (or `lean-faith diff --base origin/main --with-axiom-audit --blueprint-out bp.json`) to check only newly added or modified declarations and verify axiom purity (`LSG009`/`LSG010` / `axiom-audit` / `lake comparator`).
 
 ## Pairing with `lean-lsp-mcp`
 

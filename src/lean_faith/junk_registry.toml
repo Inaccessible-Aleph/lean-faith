@@ -15,8 +15,8 @@ severity = "warn"
 sci_dimension = "I"
 sci_category = "I-DomainTruncationCoercion"
 constants = ["Real.log"]
-guard_constants = ["Pos", "Set.Ioi"]
-guard_patterns = ["0\\s*<", ">\\s*0", "0\\s*<=", "0\\s*≤", "≥\\s*0", "Ioi\\s+0"]
+guard_constants = ["Pos", "Set.Ioi", "Filter.atTop", "Nat.Prime", "PNat", "NNReal"]
+guard_patterns = ["0\\s*<", ">\\s*0", "0\\s*<=", "0\\s*≤", "≥\\s*0", "Ioi\\s+0", "atTop", "≥\\s*[1-9]", "[1-9]\\s*≤", "[1-9]\\s*<", ">\\s*[1-9]", "PNat", "ℝ≥0"]
 title = "Real.log used without positivity guard (returns 0 at 0 and log |x| for x < 0)"
 detail = "`Real.log` in Mathlib returns `0` at `0` and `log |x|` on negative inputs. Ensure a positivity premise (`0 < x`) is stated if intended."
 
@@ -27,8 +27,8 @@ severity = "warn"
 sci_dimension = "I"
 sci_category = "I-DomainTruncationCoercion"
 constants = ["Real.sqrt"]
-guard_constants = ["NNReal", "Pos"]
-guard_patterns = ["0\\s*≤", "0\\s*<=", "≥\\s*0", "0\\s*<", ">\\s*0"]
+guard_constants = ["NNReal", "Pos", "Filter.atTop", "Nat.Prime", "PNat"]
+guard_patterns = ["0\\s*≤", "0\\s*<=", "≥\\s*0", "0\\s*<", ">\\s*0", "atTop", "≥\\s*[1-9]", "[1-9]\\s*≤", "[1-9]\\s*<", ">\\s*[1-9]", "PNat", "ℝ≥0"]
 title = "Real.sqrt used without non-negativity guard (clamps negative inputs to 0)"
 detail = "`Real.sqrt x` evaluates to `0` for all `x ≤ 0`. Add an explicit `0 ≤ x` premise if non-negativity is intended."
 

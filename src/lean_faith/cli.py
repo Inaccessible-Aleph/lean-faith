@@ -234,16 +234,23 @@ def diff(
 @app.command()
 def equiv(
     candidate: Annotated[str, typer.Argument(help="Candidate Lean 4 proposition (e.g. '∀ a b : Nat, a + b = b + a').")],
-    reference: Annotated[str, typer.Argument(help="Reference Lean 4 proposition to compare against.")],
+    reference: Annotated[str | None, typer.Argument(help="Reference Lean 4 proposition to compare against (optional when --shadow is used).")] = None,
+    shadow: Annotated[list[str] | None, typer.Option("--shadow", help="Repeatable ShadowBench SA-Pass auxiliary shadow proposition.")] = None,
     context_file: Annotated[Path | None, typer.Option("--context", "-f", help="Optional .lean file providing local definitions/imports.")] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON result.")] = False,
 ) -> None:
-    """Machine-check bidirectional semantic equivalence (`BEq+` / ShadowBench SA-Pass) between two Lean 4 statements."""
-    from lean_faith.equiv import check_statement_equivalence
+    """Machine-check bidirectional semantic equivalence (`BEq+` / ShadowBench SA-Pass) between Lean 4 statements."""
+    from lean_faith.equiv import check_shadow_alignment, check_statement_equivalence
 
-    res = check_statement_equivalence(candidate, reference, context_file=context_file)
+    if shadow:
+        res = check_shadow_alignment(candidate, shadow, context_file=context_file)
+    elif reference is not None:
+        res = check_statement_equivalence(candidate, reference, context_file=context_file)
+    else:
+        console.print("[bold red]Provide either a REFERENCE proposition or one or more --shadow options.[/bold red]")
+        raise typer.Exit(code=2)
     if json_out:
-        console.print(res.model_dump_json(indent=2))
+        typer.echo(res.model_dump_json(indent=2))
     else:
         console.print(f"[bold]Relation:[/bold] {res.relation} ({res.elapsed_ms} ms)")
         console.print(f"  Forward  (Cand → Ref): {res.forward_proved}")
@@ -260,10 +267,10 @@ def bench(
         str,
         typer.Option(
             "--dataset",
-            help="Benchmark suite: `seed` (20 offline Lean 4 cases) or `mixed` (LeanReviewBench + FormalRx-Test).",
+            help="Benchmark suite: `seed` (26 offline cases), `mixed` (LeanReviewBench + FormalRx-Test), or `leanreviewbench` (full 197 real projects).",
         ),
     ] = "seed",
-    limit: Annotated[int, typer.Option("--limit", "-n", help="Sample size for `mixed` dataset.")] = 30,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Sample size for `mixed` (or optional cap for `leanreviewbench`).")] = 30,
     seed: Annotated[int, typer.Option("--seed", help="Random seed for stratified sampling.")] = 42,
     prepare_only: Annotated[
         bool,
@@ -277,6 +284,8 @@ def bench(
     base_url: Annotated[str | None, typer.Option("--base-url", help="Custom API base URL.")] = None,
     escalate_model: Annotated[str | None, typer.Option("--escalate-model", help="Optional frontier escalation model for cascading verification.")] = None,
     samples: Annotated[int, typer.Option("--samples", help="Self-consistency vote count (1-5).")] = 1,
+    workers: Annotated[int, typer.Option("--workers", "-w", help="Parallel worker threads for full benchmarks.")] = 4,
+    checkpoint: Annotated[Path | None, typer.Option("--checkpoint", help="Incremental JSONL checkpoint file for resume on `leanreviewbench`.")] = None,
     sample_file: Annotated[
         Path,
         typer.Option("--sample-file", help="Path to cached mixed sample JSON."),
@@ -292,7 +301,7 @@ def bench(
     out: Annotated[Path | None, typer.Option("--out", help="Write JSON benchmark summary.")] = None,
 ) -> None:
     """Run reproducible semantic-alignment benchmarks (seed or mixed LeanReviewBench+FormalRx)."""
-    from lean_faith.bench import run_mixed_benchmark, run_seed_benchmark
+    from lean_faith.bench import run_leanreviewbench_full, run_mixed_benchmark, run_seed_benchmark
 
     if dataset == "seed":
         seed_dir = Path("benchmarks/seed_cases")
@@ -332,8 +341,33 @@ def bench(
                 json.dumps({"metrics": metrics.to_dict(), "details": details}, indent=2),
                 encoding="utf-8",
             )
+    elif dataset == "leanreviewbench":
+        flag_sev = Severity(flag_on.strip().lower())
+        metrics, details = run_leanreviewbench_full(
+            repo_dir=Path(".lean-faith-cache/LeanReviewBench"),
+            model=model,
+            judge_model=judge_model,
+            escalate_model=escalate_model,
+            provider=provider,
+            judge_provider=judge_provider,
+            base_url=base_url,
+            samples=samples,
+            flag_threshold=flag_sev,
+            checkpoint_path=checkpoint,
+            workers=workers,
+            limit=limit if limit != 30 else None,
+            console=console,
+        )
+        if out is not None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(
+                json.dumps({"metrics": metrics.to_dict(), "details": details}, indent=2),
+                encoding="utf-8",
+            )
     else:
-        console.print(f"[bold red]Unknown dataset:[/bold red] {dataset} (use `seed` or `mixed`)")
+        console.print(
+            f"[bold red]Unknown dataset:[/bold red] {dataset} (use `seed`, `mixed`, or `leanreviewbench`)"
+        )
         raise typer.Exit(code=2)
 
 

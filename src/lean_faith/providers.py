@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -130,6 +131,28 @@ def infer_provider(
     return "openai", clean_model
 
 
+def _read_dotenv_value(env_name: str) -> str | None:
+    """Read a single key from a local `.env` file as a fallback (never mutates global env)."""
+    dotenv_path = Path(".env")
+    if not dotenv_path.is_file():
+        return None
+    try:
+        for raw_line in dotenv_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            k, v = line.split("=", 1)
+            if k.strip() == env_name:
+                val = v.strip().strip('"').strip("'")
+                if val:
+                    return val
+    except OSError:
+        return None
+    return None
+
+
 def resolve_credentials(
     provider: str,
     api_key: str | None = None,
@@ -140,7 +163,7 @@ def resolve_credentials(
     resolved_key = api_key
     if not resolved_key:
         for env_name in preset.env_keys:
-            val = os.environ.get(env_name)
+            val = os.environ.get(env_name) or _read_dotenv_value(env_name)
             if val:
                 resolved_key = val
                 break
@@ -149,7 +172,7 @@ def resolve_credentials(
         if preset.requires_api_key:
             env_hint = " or ".join(preset.env_keys)
             raise RuntimeError(
-                f"API key missing for provider '{provider}'. Set {env_hint}, "
+                f"API key missing for provider '{provider}'. Set {env_hint} (env var or .env), "
                 "switch providers via `--provider`, or pass `--no-llm` for 0-token offline mode."
             )
         resolved_key = "local-no-key"
@@ -157,6 +180,7 @@ def resolve_credentials(
     resolved_base = (
         base_url
         or os.environ.get("LEAN_FAITH_BASE_URL")
+        or _read_dotenv_value("LEAN_FAITH_BASE_URL")
         or (os.environ.get("OPENAI_BASE_URL") if provider in ("openai", "openai-compat") else None)
         or preset.default_base_url
     ).rstrip("/")
@@ -323,6 +347,8 @@ def _call_openai_compat_http_json(
         else f"{user_prompt}\n\nReturn your answer as strict JSON."
     )
     use_json_mode = True
+    is_reasoning_model = "reasoner" in model.lower() or "r1" in model.lower()
+    effective_timeout = max(timeout_s, 300.0) if is_reasoning_model else timeout_s
     last_exc: Exception | None = None
     for attempt in range(retries):
         payload: dict[str, Any] = {
@@ -332,17 +358,26 @@ def _call_openai_compat_http_json(
                 {"role": "user", "content": prompt_with_json},
             ],
         }
+        if is_reasoning_model:
+            # DeepSeek reasoner shares max_tokens across reasoning_content + final JSON output (up to 64K)
+            payload["max_tokens"] = 65536
         if use_json_mode:
             payload["response_format"] = {"type": "json_object"}
         try:
-            data = _http_post_json(url, headers, payload, timeout_s=timeout_s)
+            data = _http_post_json(url, headers, payload, timeout_s=effective_timeout)
             choices = data.get("choices") or []
             msg = choices[0].get("message") if choices else {}
-            text = str((msg or {}).get("content") or "{}")
+            raw_content = str((msg or {}).get("content") or "").strip()
+            if not raw_content:
+                # DeepSeek JSON mode can return blank content if reasoning exhausts budget or misses format;
+                # drop response_format on retry and let extract_json_object parse the response cleanly.
+                if use_json_mode:
+                    use_json_mode = False
+                raise ValueError("Model returned empty content (possible reasoning truncation)")
             usage = data.get("usage") or {}
             in_tok = int(usage.get("prompt_tokens", 0) or 0)
             out_tok = int(usage.get("completion_tokens", 0) or 0)
-            return extract_json_object(text), in_tok, out_tok
+            return extract_json_object(raw_content), in_tok, out_tok
         except Exception as exc:
             last_exc = exc
             # Gracefully degrade if a local OpenAI-compatible server rejects `response_format`

@@ -744,6 +744,240 @@ def run_mixed_benchmark(
     return metrics, details
 
 
+def run_leanreviewbench_full(
+    repo_dir: Path,
+    model: str = "deepseek-chat",
+    judge_model: str | None = "deepseek-reasoner",
+    escalate_model: str | None = None,
+    provider: str | None = None,
+    judge_provider: str | None = None,
+    base_url: str | None = None,
+    samples: int = 1,
+    dealias: bool = True,
+    flag_threshold: Severity = Severity.WARN,
+    checkpoint_path: Path | None = None,
+    workers: int = 4,
+    limit: int | None = None,
+    console: Console | None = None,
+) -> tuple[BenchMetrics, list[dict[str, Any]]]:
+    """Run Layer 3 (+ Lean Compass review cone + L3b) across ALL 197 real projects in LeanReviewBench.
+
+    Supports incremental JSONL checkpoint/resume (`checkpoint_path`) so long multi-provider runs
+    never lose completed items if interrupted.
+    """
+    import csv
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    console = console or Console()
+    datasets_dir = repo_dir / "datasets"
+    if not datasets_dir.is_dir():
+        raise FileNotFoundError(
+            f"LeanReviewBench clone not found at {repo_dir}. "
+            "Clone https://github.com/MechMath/LeanReviewBench into .lean-faith-cache/LeanReviewBench first."
+        )
+
+    from lean_faith.dep_slicer import extract_project_dep_closure
+
+    items: list[dict[str, Any]] = []
+    for idx_csv in sorted(datasets_dir.glob("*/index.csv")):
+        ds_dir = idx_csv.parent
+        with idx_csv.open(encoding="utf-8", errors="replace") as fh:
+            for row in csv.DictReader(fh):
+                case_id = (row.get("id") or "").strip()
+                root_decl = (row.get("root") or "").strip()
+                status = (row.get("status") or "").strip().lower()
+                if not case_id or status not in ("aligned", "ready", "misaligned"):
+                    continue
+                proj_dir = ds_dir / "projects" / case_id
+                if not proj_dir.is_dir():
+                    continue
+                inf_file = proj_dir / "informal.jsonl"
+                if not inf_file.is_file():
+                    continue
+                informal_chunks: list[str] = []
+                for line in inf_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.strip():
+                        try:
+                            obj = json.loads(line)
+                            if obj.get("text"):
+                                informal_chunks.append(str(obj["text"]))
+                        except json.JSONDecodeError:
+                            continue
+                informal_text = _slice_informal_spec("\n\n".join(informal_chunks).strip(), root_decl)
+                if not informal_text:
+                    continue
+
+                formal_dir = proj_dir / "formal"
+                closure_code = (
+                    extract_project_dep_closure(formal_dir, proj_dir, root_decl, max_chars=14000, max_depth=10)
+                    if root_decl
+                    else None
+                )
+                if not closure_code:
+                    lean_files = sorted(formal_dir.rglob("*.lean")) if formal_dir.is_dir() else []
+                    parts: list[str] = []
+                    budget = 12000
+                    for lf in sorted(lean_files, key=lambda p: (p.name != "Main.lean", len(str(p))))[:6]:
+                        raw = lf.read_text(encoding="utf-8", errors="replace").strip()
+                        if not raw:
+                            continue
+                        comp = compact_lean_for_llm(raw, strip_docstrings=False)
+                        if len(comp) > budget:
+                            comp = _slice_formal_around_decl(comp, root_decl, max_chars=budget)
+                        parts.append(f"-- {lf.relative_to(proj_dir).as_posix()}\n{comp}")
+                        budget -= len(comp)
+                        if budget <= 0:
+                            break
+                    closure_code = "\n\n".join(parts).strip()
+                    if root_decl:
+                        closure_code = f"-- TARGET DECLARATION UNDER REVIEW: {root_decl}\n\n{closure_code}"
+                if not closure_code:
+                    continue
+
+                label = "aligned" if status in ("aligned", "ready") else "misformalized"
+                rel_proj = proj_dir.relative_to(repo_dir).as_posix()
+                items.append(
+                    {
+                        "id": f"lrb_{ds_dir.name}_{case_id}",
+                        "source": f"MechMath/LeanReviewBench/{rel_proj}",
+                        "dataset": ds_dir.name,
+                        "decl_root": root_decl,
+                        "label": label,
+                        "informal_spec": informal_text,
+                        "formal_code": closure_code,
+                    }
+                )
+
+    if limit is not None and limit > 0:
+        items = items[:limit]
+
+    # Resume from checkpoint JSONL if present
+    done_by_id: dict[str, dict[str, Any]] = {}
+    if checkpoint_path is not None and checkpoint_path.is_file():
+        for line in checkpoint_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+                if rec.get("id") and "error" not in rec:
+                    done_by_id[rec["id"]] = rec
+            except json.JSONDecodeError:
+                continue
+
+    pending = [it for it in items if it["id"] not in done_by_id]
+    console.print(
+        f"[bold]LeanReviewBench Full Suite[/bold]: {len(items)} total cases "
+        f"({len(done_by_id)} resumed from checkpoint, {len(pending)} pending)"
+    )
+
+    write_lock = threading.Lock()
+    if checkpoint_path is not None:
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    completed_count = len(done_by_id)
+
+    def _eval_one(item: dict[str, Any]) -> dict[str, Any]:
+        nonlocal completed_count
+        root_decl = item.get("decl_root", "")
+        decl = DeclIR(
+            declName=root_decl or item["id"],
+            kind="theorem",
+            prettyType=_slice_formal_around_decl(item["formal_code"], root_decl, max_chars=14500),
+        )
+        try:
+            verdict, findings = run_llm_audit(
+                decl=decl,
+                file_path=repo_dir,
+                spec_text=item["informal_spec"],
+                prior_findings=[],
+                model=model,
+                judge_model=judge_model,
+                escalate_model=escalate_model,
+                provider=provider,
+                judge_provider=judge_provider,
+                base_url=base_url,
+                samples=samples,
+                dealias=dealias,
+                verify_witness=False,
+            )
+            tokens = verdict.prompt_tokens + verdict.completion_tokens
+            if flag_threshold.rank() >= Severity.HIGH.rank():
+                flagged = verdict.verdict == "MISFORMALIZED" and any(
+                    f.severity.rank() >= Severity.HIGH.rank() for f in findings
+                )
+            else:
+                flagged = verdict.verdict in ("MISFORMALIZED", "SUSPICIOUS") and any(
+                    f.severity.rank() >= flag_threshold.rank() for f in findings
+                )
+            gold_mis = item["label"] == "misformalized"
+            if gold_mis and flagged:
+                outcome = "TP"
+            elif gold_mis and not flagged:
+                outcome = "FN"
+            elif not gold_mis and flagged:
+                outcome = "FP"
+            else:
+                outcome = "TN"
+            rec = {
+                "id": item["id"],
+                "dataset": item["dataset"],
+                "source": item["source"],
+                "gold": item["label"],
+                "verdict": verdict.verdict,
+                "model_used": verdict.model,
+                "sci_pred": verdict.sci_category,
+                "summary": (verdict.summary or "")[:360],
+                "outcome": outcome,
+                "tokens": tokens,
+            }
+        except Exception as exc:
+            rec = {
+                "id": item["id"],
+                "dataset": item["dataset"],
+                "source": item["source"],
+                "gold": item["label"],
+                "error": str(exc),
+                "tokens": 0,
+            }
+        with write_lock:
+            completed_count += 1
+            if checkpoint_path is not None and "error" not in rec:
+                with checkpoint_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            if completed_count % 10 == 0 or completed_count == len(items):
+                console.print(
+                    f"  [dim]Progress: {completed_count}/{len(items)} "
+                    f"(latest: {rec['id']} -> {rec.get('outcome', 'ERR')})[/dim]"
+                )
+        return rec
+
+    if pending:
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(pending)))) as pool:
+            for rec in pool.map(_eval_one, pending):
+                done_by_id[rec["id"]] = rec
+
+    details = [done_by_id[it["id"]] for it in items if it["id"] in done_by_id]
+    tp = sum(1 for d in details if d.get("outcome") == "TP")
+    fp = sum(1 for d in details if d.get("outcome") == "FP")
+    tn = sum(1 for d in details if d.get("outcome") == "TN")
+    fn = sum(1 for d in details if d.get("outcome") == "FN")
+    errors = sum(1 for d in details if "error" in d)
+    total_tokens = sum(int(d.get("tokens", 0)) for d in details)
+
+    metrics = BenchMetrics(
+        dataset=f"LeanReviewBench({len(items)})",
+        total=len(items),
+        tp=tp,
+        fp=fp,
+        tn=tn,
+        fn=fn,
+        total_tokens=total_tokens,
+        errors=errors,
+    )
+    _print_bench_summary(metrics, details, console)
+    return metrics, details
+
+
 def _print_bench_summary(
     metrics: BenchMetrics,
     details: list[dict[str, Any]],

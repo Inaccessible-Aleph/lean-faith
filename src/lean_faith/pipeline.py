@@ -18,7 +18,12 @@ from lean_faith.config import (
     load_project_config,
     parse_inline_suppressions,
 )
-from lean_faith.dep_slicer import DeclBlock, extract_review_cone_from_blocks, parse_project_blocks
+from lean_faith.dep_slicer import (
+    DeclBlock,
+    extract_review_cone_from_blocks,
+    parse_project_blocks,
+    parse_single_file_blocks,
+)
 from lean_faith.dynamic_probes import run_dynamic_probes_batch
 from lean_faith.ecosystem import run_axiom_audit_gate, run_comparator_gate, run_safeverify_gate
 from lean_faith.equiv import check_statement_equivalence
@@ -101,23 +106,34 @@ def _compute_project_review_cone(
     block_cache: dict[Path, list[DeclBlock]],
     cache_lock: threading.Lock | None = None,
 ) -> ReviewConeSummary | None:
-    """Compute Lean Compass asymmetric review cone using a per-run parsed project block cache."""
+    """Compute Lean Compass asymmetric review cone using a per-run parsed block cache.
+
+    When inside a Lake project (`lakefile.toml`/`lakefile.lean`), scans the project tree;
+    for standalone `.lean` files outside any Lake project, parses only `file_path` itself
+    so arbitrary directories (e.g. `/tmp`, `Desktop`, `benchmarks/seed_cases`) are never crawled.
+    """
     resolved = file_path.resolve()
-    project_root = find_lake_root(resolved) or resolved.parent
+    lake_root = find_lake_root(resolved)
+    cache_key = lake_root if lake_root is not None else resolved
+
     blocks: list[DeclBlock] | None
     if cache_lock is not None:
         with cache_lock:
-            blocks = block_cache.get(project_root)
+            blocks = block_cache.get(cache_key)
     else:
-        blocks = block_cache.get(project_root)
+        blocks = block_cache.get(cache_key)
 
     if blocks is None:
-        parsed = parse_project_blocks(project_root, project_root)
+        parsed = (
+            parse_project_blocks(lake_root, lake_root)
+            if lake_root is not None
+            else parse_single_file_blocks(resolved)
+        )
         if cache_lock is not None:
             with cache_lock:
-                blocks = block_cache.setdefault(project_root, parsed)
+                blocks = block_cache.setdefault(cache_key, parsed)
         else:
-            block_cache[project_root] = parsed
+            block_cache[cache_key] = parsed
             blocks = parsed
 
     if not blocks:

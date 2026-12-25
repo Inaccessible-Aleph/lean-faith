@@ -154,15 +154,113 @@ def check_shadow_alignment(
     candidate_prop: str,
     shadow_props: list[str],
     context_file: Path | None = None,
+    extra_context_code: str = "",
     timeout_s: float = 25.0,
 ) -> EquivalenceResult:
-    """ShadowBench SA-Pass check: Candidate ↔ (Shadow_1 ∧ Shadow_2 ∧ ... ∧ Shadow_k)."""
+    """ShadowBench SA-Pass check in ONE batched Lean 4 kernel invocation:
+      - Forward checks:  `Cand → S_i` for EACH auxiliary shadow `S_i` individually
+      - Backward check:  `(S_1 ∧ S_2 ∧ ... ∧ S_k) → Cand`
+      - Separation check: `¬ (Cand ↔ (S_1 ∧ ... ∧ S_k))`
+
+    A candidate passes `SA-Pass` (`EQUIVALENT`) iff EVERY individual forward shadow check
+    succeeds AND the conjunctive backward check succeeds.
+    """
     if not shadow_props:
         return EquivalenceResult(relation="ERROR", note="No shadow theorems provided.")
-    conjunction = " ∧ ".join(f"({_strip_leading_decl_wrapper(s)})" for s in shadow_props)
-    return check_statement_equivalence(
-        candidate_prop=candidate_prop,
-        reference_prop=conjunction,
-        context_file=context_file,
-        timeout_s=timeout_s,
+
+    cand = _strip_leading_decl_wrapper(candidate_prop)
+    cleaned_shadows = [_strip_leading_decl_wrapper(s) for s in shadow_props]
+
+    lake_root: Path | None = None
+    cwd = Path(".").resolve()
+    context_code = extra_context_code.rstrip() + "\n" if extra_context_code.strip() else ""
+    if context_file is not None and context_file.exists():
+        target = context_file.resolve()
+        cwd = target.parent
+        lake_root = find_lake_root(target)
+        mod = resolve_compiled_module_name(target, lake_root)
+        if mod is not None:
+            context_code = f"import {mod}\n" + context_code
+        else:
+            context_code = target.read_text(encoding="utf-8", errors="replace").rstrip() + "\n\n" + context_code
+
+    shadow_decls: list[str] = []
+    fwd_blocks: list[str] = []
+    for i, s_prop in enumerate(cleaned_shadows):
+        shadow_decls.append(f"private abbrev _Shadow_{i} : Prop := ({s_prop})")
+        fwd_blocks.append(
+            f"theorem _fwd_{i} (h : _Cand) : _Shadow_{i} := by\n"
+            f"  unfold _Cand _Shadow_{i} at *\n"
+            f"  {_BEQ_TACTIC_CHAIN}\n"
+            f"#print axioms _fwd_{i}\n"
+        )
+
+    conj_expr = " ∧ ".join(f"_Shadow_{i}" for i in range(len(cleaned_shadows)))
+    unfold_all = " ".join(["_Cand", "_RefConj", *(f"_Shadow_{i}" for i in range(len(cleaned_shadows)))])
+
+    code = (
+        f"{context_code}\n"
+        f"{_EQUIV_PREAMBLE}\n"
+        "namespace _LeanFaithSAPass\n\n"
+        f"private abbrev _Cand : Prop := ({cand})\n"
+        + "\n".join(shadow_decls)
+        + f"\nprivate abbrev _RefConj : Prop := ({conj_expr})\n\n"
+        + "\n".join(fwd_blocks)
+        + "\n"
+        f"theorem _bwd (h : _RefConj) : _Cand := by\n"
+        f"  unfold {unfold_all} at *\n"
+        f"  {_BEQ_TACTIC_CHAIN}\n"
+        "#print axioms _bwd\n\n"
+        "theorem _sep : ¬ (_Cand ↔ _RefConj) := by\n"
+        f"  unfold {unfold_all}\n"
+        "  intro hiff\n"
+        "  first | grind | (simp_all; done) | omega | decide | sorry\n"
+        "#print axioms _sep\n\n"
+        "end _LeanFaithSAPass\n"
+    )
+
+    res = run_lean_snippet(code, cwd=cwd, lake_root=lake_root, timeout_s=timeout_s)
+    combined = f"{res.stdout}\n{res.stderr}"
+    hits = parse_print_axioms_hits(combined)
+    if not hits:
+        err_line = next((ln.strip() for ln in combined.splitlines() if "error" in ln.lower()), "")
+        return EquivalenceResult(
+            relation="ERROR",
+            elapsed_ms=res.elapsed_ms,
+            note=err_line or f"SA-Pass Lean check failed (exit {res.returncode})",
+        )
+
+    fwd_results = [
+        hits.get(f"_LeanFaithSAPass._fwd_{i}", hits.get(f"_fwd_{i}", False))
+        for i in range(len(cleaned_shadows))
+    ]
+    fwd_all = all(fwd_results)
+    bwd = hits.get("_LeanFaithSAPass._bwd", hits.get("_bwd", False))
+    sep = hits.get("_LeanFaithSAPass._sep", hits.get("_sep", False))
+    passed_fwd = sum(1 for x in fwd_results if x)
+
+    if fwd_all and bwd:
+        rel = "EQUIVALENT"
+        note = f"SA-Pass PASSED: all {len(cleaned_shadows)}/{len(cleaned_shadows)} forward shadows + conjunctive backward proved."
+    elif sep:
+        rel = "SEPARATED"
+        note = f"SA-Pass SEPARATED: ¬(Cand ↔ ∧ shadows) proved ({passed_fwd}/{len(cleaned_shadows)} forward shadows held)."
+    elif fwd_all and not bwd:
+        rel = "STRONGER"
+        note = f"SA-Pass STRONGER: all {passed_fwd}/{len(cleaned_shadows)} forward shadows proved, backward not closed."
+    elif bwd and not fwd_all:
+        rel = "WEAKER"
+        failed_idx = [i for i, ok in enumerate(fwd_results) if not ok]
+        note = f"SA-Pass WEAKER: backward proved, but forward shadow(s) {failed_idx} failed."
+    else:
+        rel = "INCOMPARABLE"
+        note = f"SA-Pass INCOMPARABLE: {passed_fwd}/{len(cleaned_shadows)} forward shadows proved, backward not closed."
+
+    return EquivalenceResult(
+        relation=rel,
+        forward_proved=fwd_all,
+        backward_proved=bwd,
+        separated_proved=sep,
+        elapsed_ms=res.elapsed_ms,
+        note=note,
     )

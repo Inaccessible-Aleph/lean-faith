@@ -643,6 +643,20 @@ def _render_chunk_size(blk: DeclBlock, seen_ctx: dict[str, str]) -> int:
     return len(f"-- {blk.file_rel} :: {blk.full_name}\n") + ctx_len + len(blk.code) + 2
 
 
+def parse_single_file_blocks(file_path: Path) -> list[DeclBlock]:
+    """Parse a single standalone `.lean` file without recursively scanning its parent directory."""
+    if not file_path.is_file():
+        return []
+    raw = file_path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return []
+    file_imports = _extract_imports(raw)
+    comp = compact_lean_for_llm(raw, strip_docstrings=False)
+    rel = file_path.name
+    mod_name = _file_rel_to_module(rel)
+    return _parse_file_blocks(comp, rel, module_name=mod_name, file_imports=file_imports)
+
+
 def parse_project_blocks(formal_dir: Path, proj_root: Path) -> list[DeclBlock]:
     """Parse all `.lean` files under `formal_dir` (excluding `.lake`/`.git`/`.venv`) into `DeclBlock`s."""
     if not formal_dir.is_dir():

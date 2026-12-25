@@ -13,9 +13,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from lean_faith.dep_slicer import extract_review_cone
+from lean_faith.dep_slicer import (
+    extract_review_cone,
+    extract_review_cone_from_blocks,
+    parse_single_file_blocks,
+)
 from lean_faith.dynamic_probes import run_dynamic_probes
-from lean_faith.equiv import check_statement_equivalence
+from lean_faith.equiv import check_shadow_alignment, check_statement_equivalence
 from lean_faith.ir import render_dealiased_declaration
 from lean_faith.lean_runner import extract_file_ir, find_lake_root
 from lean_faith.pipeline import AuditConfig, audit_file, audit_git_diff
@@ -86,13 +90,20 @@ def run_mcp_server() -> None:
         decl = probe.declarations[0]
         sig_text, defs = render_dealiased_declaration(decl, dealias=dealias)
         spec_text, spec_source, bp_node_id = resolve_spec_with_blueprint(decl, path)
-        proj_root = find_lake_root(path) or path.parent
-        cone_code, cone_summary = extract_review_cone(
-            proj_root,
-            proj_root,
-            decl.declName,
-            max_chars=max_chars,
-        )
+        lake_root = find_lake_root(path)
+        if lake_root is not None:
+            cone_code, cone_summary = extract_review_cone(
+                lake_root,
+                lake_root,
+                decl.declName,
+                max_chars=max_chars,
+            )
+        else:
+            cone_code, cone_summary = extract_review_cone_from_blocks(
+                parse_single_file_blocks(path),
+                decl.declName,
+                max_chars=max_chars,
+            )
         return json.dumps(
             {
                 "ok": True,
@@ -114,15 +125,24 @@ def run_mcp_server() -> None:
     @server.tool()
     def check_equivalence(
         candidate_prop: str,
-        reference_prop: str,
+        reference_prop: str = "",
+        shadows: list[str] | None = None,
         context_file: str | None = None,
     ) -> str:
-        """Check whether two Lean 4 statements are EQUIVALENT, STRONGER, WEAKER, or SEPARATED in the kernel."""
-        res = check_statement_equivalence(
-            candidate_prop=candidate_prop,
-            reference_prop=reference_prop,
-            context_file=Path(context_file) if context_file else None,
-        )
+        """Check whether a candidate Lean 4 statement is EQUIVALENT, STRONGER, WEAKER, or SEPARATED against a reference or ShadowBench SA-Pass shadows."""
+        ctx = Path(context_file) if context_file else None
+        if shadows:
+            res = check_shadow_alignment(
+                candidate_prop=candidate_prop,
+                shadow_props=shadows,
+                context_file=ctx,
+            )
+        else:
+            res = check_statement_equivalence(
+                candidate_prop=candidate_prop,
+                reference_prop=reference_prop,
+                context_file=ctx,
+            )
         return res.model_dump_json(indent=2)
 
     @server.tool()
