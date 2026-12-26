@@ -40,46 +40,53 @@ def _has_denom_guard(decl: DeclIR, denom_pretty: str) -> bool:
 def evaluate_static_rules(
     decl: DeclIR,
     custom_junk_rules: list[JunkValueRule] | tuple[JunkValueRule, ...] = (),
+    defer_nat_sub_to_probes: bool = False,
 ) -> list[Finding]:
-    """Run Layer 1 deterministic rules (LSG001-LSG014 + custom Guard-Aware junk registry)."""
+    """Run Layer 1 deterministic rules (LSG001-LSG015 + custom Guard-Aware junk registry).
+
+    When `defer_nat_sub_to_probes=True`, per-site `Nat.sub` guard verification (`b ≤ a`)
+    is performed in Layer 2 with full path-sensitive context (`omega`/`assumption`/`simp_all`).
+    """
     findings: list[Finding] = []
     sig = decl.astSignals
 
-    # LSG001: Nat truncated subtraction without obvious order guard
-    if sig.natSubExprs:
-        if not sig.hasNatOrderGuard:
-            findings.append(
-                Finding(
-                    rule_id="LSG001",
-                    layer="L1-static",
-                    severity=Severity.WARN,
-                    sci_dimension=SCIDimension.IMPLEMENTATION,
-                    sci_category="I-NatSubTruncation",
-                    title="Unguarded Nat truncated subtraction detected",
-                    detail=(
-                        "Declaration uses natural-number subtraction (`Nat.sub`), which truncates "
-                        "to `0` whenever `a < b`, and no `Nat` order/nonzero guard was found in "
-                        "the hypotheses. Verify that truncation does not trivialize the claim."
-                    ),
-                    evidence=", ".join(sig.natSubExprs[:4]),
+    # LSG001: Per-site Nat truncated subtraction (fallback when Layer 2 probes are skipped)
+    if not defer_nat_sub_to_probes or (sig.natSubExprs and not sig.natSubSites):
+        if sig.natSubSites:
+            for site in sig.natSubSites:
+                findings.append(
+                    Finding(
+                        rule_id="LSG001",
+                        layer="L1-static",
+                        severity=Severity.WARN,
+                        sci_dimension=SCIDimension.IMPLEMENTATION,
+                        sci_category="I-NatSubTruncation",
+                        title=f"Nat subtraction guard not confirmed statically at `{site.exprPretty}`",
+                        detail=(
+                            f"Layer 2 probes did not run to verify `{site.rhsPretty} ≤ {site.lhsPretty}` "
+                            "under this site's path context. This does not prove the statement is wrong, "
+                            "but unguarded `Nat.sub` truncates to `0` when the RHS exceeds the LHS."
+                        ),
+                        evidence=f"{site.exprPretty} (unconfirmed: {site.rhsPretty} ≤ {site.lhsPretty})",
+                    )
                 )
-            )
-        else:
-            findings.append(
-                Finding(
-                    rule_id="LSG001",
-                    layer="L1-static",
-                    severity=Severity.INFO,
-                    sci_dimension=SCIDimension.IMPLEMENTATION,
-                    sci_category="I-NatSubTruncation",
-                    title="Nat subtraction present (order guard detected in premises)",
-                    detail=(
-                        "Declaration uses `Nat` subtraction alongside a `Nat` order/inequality "
-                        "premise; verify that the guard covers every subtraction site."
-                    ),
-                    evidence=", ".join(sig.natSubExprs[:4]),
+        elif sig.natSubExprs:
+            for expr_str in sig.natSubExprs:
+                findings.append(
+                    Finding(
+                        rule_id="LSG001",
+                        layer="L1-static",
+                        severity=Severity.WARN,
+                        sci_dimension=SCIDimension.IMPLEMENTATION,
+                        sci_category="I-NatSubTruncation",
+                        title=f"Nat subtraction guard not confirmed statically at `{expr_str}`",
+                        detail=(
+                            "Declaration uses natural-number subtraction (`Nat.sub`), which truncates "
+                            "to `0` whenever `a < b`. Run Layer 2 probes to check per-site guards."
+                        ),
+                        evidence=expr_str,
+                    )
                 )
-            )
 
     # LSG002: Division without denominator nonzero guard
     unguarded_divs = [
@@ -318,6 +325,27 @@ def evaluate_static_rules(
                     "or on the LHS of an implication."
                 ),
                 evidence=ty_text[:180],
+            )
+        )
+
+    # LSG016: Declaration depends on `autoImplicit`-introduced variables (potential typo)
+    if sig.autoImplicitVars:
+        vars_str = ", ".join(sig.autoImplicitVars)
+        findings.append(
+            Finding(
+                rule_id="LSG016",
+                layer="L1-static",
+                severity=Severity.WARN,
+                sci_dimension=SCIDimension.SEMANTIC,
+                sci_category="S-AutoImplicitVariable",
+                title=f"Declaration uses `autoImplicit`-introduced variable(s): {vars_str}",
+                detail=(
+                    "Re-elaborating with `set_option autoImplicit false` rejected undeclared "
+                    f"identifier(s) ({vars_str}). Lean silently quantifies undeclared names as "
+                    "implicit binders, which often hides variable typos or unintended free parameters."
+                ),
+                evidence=vars_str,
+                machine_verified=True,
             )
         )
 

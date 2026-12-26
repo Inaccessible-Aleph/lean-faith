@@ -241,21 +241,30 @@ def recheck_suggested_fix(
             )
 
         fixed_decl = probe.declarations[0]
-        l1 = evaluate_static_rules(fixed_decl, custom_junk_rules=cfg.custom_junk_rules)
+        l1 = evaluate_static_rules(
+            fixed_decl,
+            custom_junk_rules=cfg.custom_junk_rules,
+            defer_nat_sub_to_probes=True,
+        )
         batch_probes = run_dynamic_probes_batch(
             file_path=tmp_path,
             decls=[fixed_decl],
             timeout_s=min(timeout_s, cfg.probe_timeout_s),
             enable_plausible=False,
         )
-        _, l2 = batch_probes.get(fixed_decl.declName, (None, []))
+        ps, l2 = batch_probes.get(fixed_decl.declName, (None, []))
         all_f = [*l1, *l2]
         severe = [
             f"[{f.rule_id}/{f.severity.value}] {f.title}"
             for f in all_f
             if f.severity.rank() >= Severity.WARN.rank()
         ]
-        clean = len(severe) == 0
+        incomplete = ps is not None and ps.probe_status == "incomplete"
+        if incomplete:
+            severe.append(
+                f"[INCOMPLETE] Layer 2 probes did not complete: {', '.join(ps.incomplete_probes)}"
+            )
+        clean = len(severe) == 0 and not incomplete
         return FixRecheckResult(
             ran=True,
             compiles=True,
@@ -265,7 +274,11 @@ def recheck_suggested_fix(
             note=(
                 "Suggested fix compiled and passed Layers 0-2 with 0 warnings/errors."
                 if clean
-                else f"Suggested fix compiled but triggered {len(severe)} Layer 1-2 finding(s)."
+                else (
+                    "Suggested fix compiled but Layer 2 probes were INCOMPLETE."
+                    if incomplete
+                    else f"Suggested fix compiled but triggered {len(severe)} Layer 1-2 finding(s)."
+                )
             ),
         )
     finally:

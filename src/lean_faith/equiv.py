@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from lean_faith.dynamic_probes import parse_print_axioms_hits
+from lean_faith.dynamic_probes import find_lean_error_lines, parse_print_axioms_hits
 from lean_faith.ir import EquivalenceResult
 from lean_faith.lean_runner import (
     find_lake_root,
@@ -39,7 +39,7 @@ _BEQ_TACTIC_CHAIN = (
     "| omega "
     "| decide "
     "| grind "
-    "| tauto "
+    "| contradiction "
     "| sorry"
 )
 
@@ -111,13 +111,29 @@ def check_statement_equivalence(
     res = run_lean_snippet(code, cwd=cwd, lake_root=lake_root, timeout_s=timeout_s)
     combined = f"{res.stdout}\n{res.stderr}"
     hits = parse_print_axioms_hits(combined)
+    err_lines = find_lean_error_lines(combined)
 
-    if not hits:
+    required_probes = (
+        ("_LeanFaithEquiv._fwd", "_fwd"),
+        ("_LeanFaithEquiv._bwd", "_bwd"),
+        ("_LeanFaithEquiv._sep", "_sep"),
+    )
+    missing = [short for full, short in required_probes if full not in hits and short not in hits]
+
+    if res.timed_out or err_lines or missing:
         err_line = next((ln.strip() for ln in combined.splitlines() if "error" in ln.lower()), "")
+        if res.timed_out:
+            reason = f"Lean equivalence check timed out after {timeout_s}s"
+        elif err_line:
+            reason = err_line
+        elif missing:
+            reason = f"Incomplete Lean equivalence check (missing #print axioms for {', '.join(missing)})"
+        else:
+            reason = f"Lean equivalence check failed (exit {res.returncode})"
         return EquivalenceResult(
             relation="ERROR",
             elapsed_ms=res.elapsed_ms,
-            note=err_line or f"Lean equivalence check failed (exit {res.returncode})",
+            note=reason,
         )
 
     fwd = hits.get("_LeanFaithEquiv._fwd", hits.get("_fwd", False))
@@ -225,12 +241,30 @@ def check_shadow_alignment(
     res = run_lean_snippet(code, cwd=cwd, lake_root=lake_root, timeout_s=timeout_s)
     combined = f"{res.stdout}\n{res.stderr}"
     hits = parse_print_axioms_hits(combined)
-    if not hits:
+    err_lines = find_lean_error_lines(combined)
+
+    required_sa = [
+        (f"_LeanFaithSAPass._fwd_{i}", f"_fwd_{i}") for i in range(len(cleaned_shadows))
+    ] + [
+        ("_LeanFaithSAPass._bwd", "_bwd"),
+        ("_LeanFaithSAPass._sep", "_sep"),
+    ]
+    missing_sa = [short for full, short in required_sa if full not in hits and short not in hits]
+
+    if res.timed_out or err_lines or missing_sa:
         err_line = next((ln.strip() for ln in combined.splitlines() if "error" in ln.lower()), "")
+        if res.timed_out:
+            reason = f"SA-Pass Lean check timed out after {timeout_s}s"
+        elif err_line:
+            reason = err_line
+        elif missing_sa:
+            reason = f"Incomplete SA-Pass check (missing #print axioms for {', '.join(missing_sa)})"
+        else:
+            reason = f"SA-Pass Lean check failed (exit {res.returncode})"
         return EquivalenceResult(
             relation="ERROR",
             elapsed_ms=res.elapsed_ms,
-            note=err_line or f"SA-Pass Lean check failed (exit {res.returncode})",
+            note=reason,
         )
 
     fwd_results = [

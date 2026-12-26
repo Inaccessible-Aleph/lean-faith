@@ -69,7 +69,11 @@ def run_mcp_server() -> None:
         summary, findings = run_dynamic_probes(path, probe.declarations[0])
         return json.dumps(
             {
-                "ok": True,
+                "ok": summary.probe_status != "incomplete",
+                "status": "INCOMPLETE" if summary.probe_status == "incomplete" else "COMPLETE",
+                "probe_status": summary.probe_status,
+                "incomplete_probes": summary.incomplete_probes,
+                "incomplete_reasons": summary.incomplete_reasons,
                 "decl_name": probe.declarations[0].declName,
                 "probes": summary.model_dump(),
                 "findings": [f.model_dump() for f in findings],

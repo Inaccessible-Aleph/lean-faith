@@ -154,8 +154,16 @@ def _build_lean_cmd(lake_root: Path | None, lean_args: list[str]) -> list[str]:
     return [lean_exe, *lean_args]
 
 
-def _run_subprocess(cmd: list[str], cwd: Path, timeout_s: float) -> LeanExecResult:
+def _run_subprocess(
+    cmd: list[str],
+    cwd: Path,
+    timeout_s: float,
+    extra_env: dict[str, str] | None = None,
+) -> LeanExecResult:
     t0 = time.perf_counter()
+    env = _base_env()
+    if extra_env:
+        env.update(extra_env)
     try:
         proc = subprocess.run(
             cmd,
@@ -165,7 +173,7 @@ def _run_subprocess(cmd: list[str], cwd: Path, timeout_s: float) -> LeanExecResu
             encoding="utf-8",
             errors="replace",
             timeout=timeout_s,
-            env=_base_env(),
+            env=env,
         )
         elapsed = int((time.perf_counter() - t0) * 1000)
         return LeanExecResult(
@@ -201,11 +209,21 @@ def run_lean_command(
     cwd: Path,
     lake_root: Path | None = None,
     timeout_s: float = 60.0,
+    extra_lean_path: Path | None = None,
 ) -> LeanExecResult:
     """Run Lean or `lake env lean` with strict UTF-8 decoding and timeout enforcement."""
     cmd = _build_lean_cmd(lake_root, lean_args)
     run_cwd = lake_root if lake_root is not None else cwd
-    return _run_subprocess(cmd, cwd=run_cwd, timeout_s=timeout_s)
+    extra_env: dict[str, str] | None = None
+    if extra_lean_path is not None:
+        existing_lp = os.environ.get("LEAN_PATH", "")
+        new_lp = (
+            f"{extra_lean_path}{os.pathsep}{existing_lp}"
+            if existing_lp
+            else str(extra_lean_path)
+        )
+        extra_env = {"LEAN_PATH": new_lp}
+    return _run_subprocess(cmd, cwd=run_cwd, timeout_s=timeout_s, extra_env=extra_env)
 
 
 def _run_extract_probe(
@@ -384,11 +402,47 @@ def extract_olean_ir(
     return ProbeOutput.model_validate(payload)
 
 
+def compile_temp_olean(
+    file_path: Path,
+    lake_root: Path | None = None,
+    timeout_s: float = 60.0,
+) -> tuple[Path, str] | None:
+    """Pre-compile a standalone `.lean` file once into a temporary `.olean` for multi-chunk reuse.
+
+    Returns `(temp_dir, module_name)` on success (caller MUST remove `temp_dir`), or `None`
+    to fall back to inline context concatenation. Only used when no Lake `.olean` exists.
+    """
+    if lake_root is not None:
+        return None
+    mod_name = "_LeanFaithCtx"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="lean_faith_olean_"))
+    try:
+        src_path = tmp_dir / f"{mod_name}.lean"
+        olean_path = tmp_dir / f"{mod_name}.olean"
+        src_path.write_text(
+            file_path.read_text(encoding="utf-8", errors="replace"),
+            encoding="utf-8",
+        )
+        res = run_lean_command(
+            ["-R", str(tmp_dir), "-o", str(olean_path), str(src_path)],
+            cwd=tmp_dir,
+            lake_root=None,
+            timeout_s=timeout_s,
+        )
+        if res.returncode == 0 and not res.timed_out and olean_path.exists():
+            return tmp_dir, mod_name
+    except Exception:
+        pass
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    return None
+
+
 def run_lean_snippet(
     code: str,
     cwd: Path,
     lake_root: Path | None = None,
     timeout_s: float = 15.0,
+    extra_lean_path: Path | None = None,
 ) -> LeanExecResult:
     """Compile a temporary Lean 4 snippet in isolation with guaranteed Windows-safe cleanup."""
     tmp_path: Path | None = None
@@ -402,7 +456,13 @@ def run_lean_snippet(
         ) as fh:
             fh.write(code)
             tmp_path = Path(fh.name)
-        return run_lean_command([str(tmp_path)], cwd=cwd, lake_root=lake_root, timeout_s=timeout_s)
+        return run_lean_command(
+            [str(tmp_path)],
+            cwd=cwd,
+            lake_root=lake_root,
+            timeout_s=timeout_s,
+            extra_lean_path=extra_lean_path,
+        )
     finally:
         if tmp_path is not None and tmp_path.exists():
             with contextlib.suppress(OSError):

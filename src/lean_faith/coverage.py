@@ -303,10 +303,11 @@ def audit_paper_coverage(
         )
         all_pre_proof = all(r.lifecycle_stage == "pre-proof" for r in matched)
         any_pre_proof = any(r.lifecycle_stage == "pre-proof" for r in matched)
+        any_incomplete = any(r.probe_status == "incomplete" for r in matched)
         max_sev = (
             max((f.severity for f in all_findings), key=lambda s: s.rank()).value
             if all_findings
-            else "pass"
+            else ("incomplete" if any_incomplete else "pass")
         )
 
         if all_pre_proof:
@@ -316,12 +317,14 @@ def audit_paper_coverage(
                 if severe_defect
                 else f"Prove sorry-stubbed declaration(s): {', '.join(r.decl_name for r in matched)}."
             )
-        elif any_pre_proof or tcb_tainted or severe_defect:
+        elif any_pre_proof or tcb_tainted or severe_defect or any_incomplete:
             state = "Partial"
             if tcb_tainted:
                 action = f"Eliminate untrusted axioms / TCB expansion ({', '.join(rules)}) in {', '.join(r.decl_name for r in matched)}."
             elif severe_defect:
                 action = f"Repair semantic/vacuity defect ({', '.join(rules)}) in {', '.join(r.decl_name for r in matched)}."
+            elif any_incomplete:
+                action = f"Re-run incomplete Layer 2 probes for {', '.join(r.decl_name for r in matched)}."
             else:
                 action = f"Complete remaining sorry sub-declarations for `{item.item_id}`."
         else:
@@ -332,6 +335,8 @@ def audit_paper_coverage(
         ev_parts = [f"Matched {len(matched)} decl(s): {', '.join(r.decl_name for r in matched)}"]
         if tcb_tainted:
             ev_parts.append("TCB_TAINTED")
+        if any_incomplete:
+            ev_parts.append("PROBES_INCOMPLETE")
         if rules:
             ev_parts.append(f"Rules: {', '.join(rules)}")
         cov_items.append(

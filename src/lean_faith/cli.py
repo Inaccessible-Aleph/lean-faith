@@ -69,7 +69,17 @@ def _write_outputs(
         )
 
 
-def _check_exit_code(report: AuditReport, fail_on: str) -> None:
+def _check_exit_code(
+    report: AuditReport,
+    fail_on: str,
+    fail_on_incomplete: bool | None = None,
+) -> None:
+    """Exit code contract:
+      - 0: clean (or below threshold and complete / incomplete explicitly allowed)
+      - 1: findings met or exceeded `--fail-on` severity threshold
+      - 2: fatal extraction/CLI error with zero audited declarations
+      - 3: incomplete audit (probe timeout/elaboration/heartbeat error or partial file error)
+    """
     if report.errors and not report.results:
         raise typer.Exit(code=2)
     threshold = _parse_fail_on(fail_on)
@@ -79,6 +89,11 @@ def _check_exit_code(report: AuditReport, fail_on: str) -> None:
         and report.max_severity.rank() >= threshold.rank()
     ):
         raise typer.Exit(code=1)
+    effective_fail_incomplete = (
+        (threshold is not None) if fail_on_incomplete is None else fail_on_incomplete
+    )
+    if effective_fail_incomplete and report.has_incomplete:
+        raise typer.Exit(code=3)
 
 
 @app.command()
@@ -97,6 +112,8 @@ def audit(
     no_llm: Annotated[bool, typer.Option("--no-llm/--llm", help="Skip Layer 3 LLM audit (default: offline 0-token mode).")] = True,
     no_probes: Annotated[bool, typer.Option("--no-probes", help="Skip Layer 2 kernel dynamic probes.")] = False,
     no_plausible: Annotated[bool, typer.Option("--no-plausible", help="Disable Plausible QuickCheck counterexample probing.")] = False,
+    probe_chunk_size: Annotated[int | None, typer.Option("--probe-chunk-size", help="Max declarations per Layer 2 probe chunk (default 20).")] = None,
+    probe_total_timeout: Annotated[float | None, typer.Option("--probe-total-timeout", help="Total Layer 2 probe time budget in seconds (default 180).")] = None,
     model: Annotated[str, typer.Option("--model", "-m", help="LLM model for Layer 3 blind back-translation (and judge if --judge-model unset).")] = "gpt-5.4-mini",
     provider: Annotated[str | None, typer.Option("--provider", help="LLM provider: auto, openai, openai-compat, anthropic, gemini, deepseek, openrouter, ollama.")] = None,
     judge_model: Annotated[str | None, typer.Option("--judge-model", help="Optional stronger model for Call B judging (e.g. gpt-5.5, claude-sonnet-4-5, gemini-2.5-pro).")] = None,
@@ -119,6 +136,13 @@ def audit(
     html_out: Annotated[Path | None, typer.Option("--html-out", help="Write interactive HTML audit dashboard.")] = None,
     blueprint_out: Annotated[Path | None, typer.Option("--blueprint-out", help="Write Blueprint-node-grouped JSON audit summary.")] = None,
     fail_on: Annotated[str, typer.Option("--fail-on", help="Fail threshold: none, info, warn, high, critical.")] = "none",
+    fail_on_incomplete: Annotated[
+        bool | None,
+        typer.Option(
+            "--fail-on-incomplete/--allow-incomplete",
+            help="Exit code 3 when any probe or file audit is incomplete (default: enabled whenever --fail-on != none).",
+        ),
+    ] = None,
     quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal table output.")] = False,
 ) -> None:
     """Audit Lean 4 declarations for vacuity, trap reachability, axiom purity, and semantic drift."""
@@ -134,6 +158,8 @@ def audit(
         config_path=config,
         run_probes=not no_probes,
         enable_plausible=not no_plausible,
+        probe_chunk_size=probe_chunk_size,
+        probe_total_timeout_s=probe_total_timeout,
         run_llm=not no_llm,
         model=model,
         judge_model=judge_model,
@@ -163,7 +189,7 @@ def audit(
         blueprint_out=blueprint_out,
         blueprint_root=target.resolve(),
     )
-    _check_exit_code(report, fail_on)
+    _check_exit_code(report, fail_on, fail_on_incomplete=fail_on_incomplete)
 
 
 @app.command()
@@ -174,6 +200,8 @@ def diff(
     config: Annotated[Path | None, typer.Option("--config", "-c", help="Optional path to lean-faith.toml.")] = None,
     no_llm: Annotated[bool, typer.Option("--no-llm/--llm", help="Skip Layer 3 LLM audit.")] = True,
     no_plausible: Annotated[bool, typer.Option("--no-plausible", help="Disable Plausible counterexample probing.")] = False,
+    probe_chunk_size: Annotated[int | None, typer.Option("--probe-chunk-size", help="Max declarations per Layer 2 probe chunk (default 20).")] = None,
+    probe_total_timeout: Annotated[float | None, typer.Option("--probe-total-timeout", help="Total Layer 2 probe time budget in seconds (default 180).")] = None,
     no_diff_equiv: Annotated[bool, typer.Option("--no-diff-equiv", help="Skip automatic BASE-vs-HEAD equivalence check on edited theorems.")] = False,
     with_axiom_audit: Annotated[bool, typer.Option("--with-axiom-audit", help="Compose external `axiom-audit --json`.")] = False,
     model: Annotated[str, typer.Option("--model", "-m", help="LLM model for Layer 3 blind back-translation (and judge if --judge-model unset).")] = "gpt-5.4-mini",
@@ -195,6 +223,13 @@ def diff(
     html_out: Annotated[Path | None, typer.Option("--html-out", help="Write interactive HTML dashboard.")] = None,
     blueprint_out: Annotated[Path | None, typer.Option("--blueprint-out", help="Write Blueprint-node-grouped JSON audit summary.")] = None,
     fail_on: Annotated[str, typer.Option("--fail-on", help="Fail threshold.")] = "critical",
+    fail_on_incomplete: Annotated[
+        bool | None,
+        typer.Option(
+            "--fail-on-incomplete/--allow-incomplete",
+            help="Exit code 3 when any probe or file audit is incomplete (default: enabled whenever --fail-on != none).",
+        ),
+    ] = None,
     quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal output.")] = False,
 ) -> None:
     """Incrementally audit changed declarations since `--base` (with BASE-vs-HEAD equivalence check)."""
@@ -203,6 +238,8 @@ def diff(
         config_path=config,
         run_probes=True,
         enable_plausible=not no_plausible,
+        probe_chunk_size=probe_chunk_size,
+        probe_total_timeout_s=probe_total_timeout,
         check_diff_equiv=not no_diff_equiv,
         with_axiom_audit=with_axiom_audit,
         run_llm=not no_llm,
@@ -231,7 +268,7 @@ def diff(
         blueprint_out=blueprint_out,
         blueprint_root=repo.resolve(),
     )
-    _check_exit_code(report, fail_on)
+    _check_exit_code(report, fail_on, fail_on_incomplete=fail_on_incomplete)
 
 
 @app.command()
@@ -384,27 +421,65 @@ def bench(
         str,
         typer.Option("--flag-on", help="Minimum severity counted as flagged: warn (SUSPICIOUS+MISFORMALIZED) or high (MISFORMALIZED only)."),
     ] = "warn",
+    ablation: Annotated[
+        str,
+        typer.Option("--ablation", help="Layer ablation mode: auto, static (L1 only), kernel (L1+L2), llm (L1+L2+L3), or all."),
+    ] = "auto",
+    split: Annotated[
+        str,
+        typer.Option("--split", help="Project-grouped split preventing project leakage: all, dev, or test."),
+    ] = "all",
+    dev_ratio: Annotated[
+        float,
+        typer.Option("--dev-ratio", help="Fraction of projects assigned to dev when --split is dev or test."),
+    ] = 0.3,
     out: Annotated[Path | None, typer.Option("--out", help="Write JSON benchmark summary.")] = None,
 ) -> None:
-    """Run reproducible semantic-alignment benchmarks (seed or mixed LeanReviewBench+FormalRx)."""
+    """Run reproducible semantic-alignment benchmarks with trivial baselines, bootstrap CIs, project splits, and ablations."""
     from lean_faith.bench import run_leanreviewbench_full, run_mixed_benchmark, run_seed_benchmark
 
+    abl_norm = ablation.strip().lower()
     if dataset == "seed":
         seed_dir = Path("benchmarks/seed_cases")
-        metrics, details = run_seed_benchmark(
-            seed_dir=seed_dir,
-            run_llm=not no_llm,
-            model=model,
-            console=console,
-        )
-        if out is not None:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(
-                json.dumps({"metrics": metrics.to_dict(), "details": details}, indent=2),
-                encoding="utf-8",
+        if abl_norm == "all":
+            modes = ["static", "kernel"] + ([] if no_llm else ["llm"])
+            ablation_runs: dict[str, dict] = {}
+            for m_name in modes:
+                m_res, d_res = run_seed_benchmark(
+                    seed_dir=seed_dir,
+                    run_llm=(m_name == "llm"),
+                    model=model,
+                    ablation=m_name,  # type: ignore[arg-type]
+                    split=split,
+                    dev_ratio=dev_ratio,
+                    split_seed=seed,
+                    console=console,
+                )
+                ablation_runs[m_name] = {"metrics": m_res.to_dict(), "details": d_res}
+            if out is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(json.dumps({"ablation": ablation_runs}, indent=2), encoding="utf-8")
+        else:
+            abl_arg = None if abl_norm == "auto" else abl_norm
+            metrics, details = run_seed_benchmark(
+                seed_dir=seed_dir,
+                run_llm=not no_llm,
+                model=model,
+                ablation=abl_arg,  # type: ignore[arg-type]
+                split=split,
+                dev_ratio=dev_ratio,
+                split_seed=seed,
+                console=console,
             )
+            if out is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(
+                    json.dumps({"metrics": metrics.to_dict(), "details": details}, indent=2),
+                    encoding="utf-8",
+                )
     elif dataset == "mixed":
         flag_sev = Severity(flag_on.strip().lower())
+        abl_arg = "llm" if abl_norm in ("auto", "all") else abl_norm
         metrics, details = run_mixed_benchmark(
             sample_path=sample_file,
             total_limit=limit,
@@ -419,6 +494,9 @@ def bench(
             samples=samples,
             flag_threshold=flag_sev,
             force_refresh=refresh,
+            ablation=abl_arg,  # type: ignore[arg-type]
+            split=split,
+            dev_ratio=dev_ratio,
             console=console,
         )
         if out is not None and metrics is not None:
@@ -429,6 +507,7 @@ def bench(
             )
     elif dataset == "leanreviewbench":
         flag_sev = Severity(flag_on.strip().lower())
+        abl_arg = "llm" if abl_norm in ("auto", "all") else abl_norm
         metrics, details = run_leanreviewbench_full(
             repo_dir=Path(".lean-faith-cache/LeanReviewBench"),
             model=model,
@@ -442,6 +521,10 @@ def bench(
             checkpoint_path=checkpoint,
             workers=workers,
             limit=limit if limit != 30 else None,
+            ablation=abl_arg,  # type: ignore[arg-type]
+            split=split,
+            dev_ratio=dev_ratio,
+            split_seed=seed,
             console=console,
         )
         if out is not None:

@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import json
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from rich.console import Console
 from rich.table import Table
@@ -21,6 +21,157 @@ from lean_faith.ir import DeclIR, Severity, compact_lean_for_llm
 from lean_faith.lean_runner import extract_files_batch
 from lean_faith.llm_auditor import run_llm_audit
 from lean_faith.pipeline import AuditConfig, _audit_extracted_file
+from lean_faith.static_rules import evaluate_static_rules
+
+
+def compute_trivial_baselines(tp: int, fp: int, tn: int, fn: int) -> dict[str, dict[str, float]]:
+    """Compute exact 'always-misaligned' and 'always-aligned' trivial baselines for a dataset."""
+    pos = tp + fn
+    neg = fp + tn
+    n = pos + neg
+    if n == 0:
+        zero = {"accuracy": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0, "fp_rate": 0.0}
+        return {"all_misaligned": dict(zero), "all_aligned": dict(zero)}
+
+    all_mis_acc = pos / n
+    all_mis_f1 = (2 * pos / (2 * pos + neg)) if pos else 0.0
+    return {
+        "all_misaligned": {
+            "accuracy": round(all_mis_acc, 4),
+            "precision": round(all_mis_acc, 4),
+            "recall": 1.0 if pos else 0.0,
+            "f1": round(all_mis_f1, 4),
+            "fp_rate": 1.0 if neg else 0.0,
+        },
+        "all_aligned": {
+            "accuracy": round(neg / n, 4),
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "fp_rate": 0.0,
+        },
+    }
+
+
+def compute_bootstrap_ci(
+    outcomes: list[str],
+    n_resamples: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> dict[str, list[float]]:
+    """Compute deterministic percentile bootstrap 95% CIs for Accuracy and F1."""
+    valid = [o for o in outcomes if o in ("TP", "FP", "TN", "FN")]
+    if not valid:
+        return {"accuracy_ci_95": [0.0, 0.0], "f1_ci_95": [0.0, 0.0]}
+
+    rng = random.Random(seed)
+    n = len(valid)
+    accs: list[float] = []
+    f1s: list[float] = []
+    for _ in range(n_resamples):
+        sample = rng.choices(valid, k=n)
+        tp = sample.count("TP")
+        fp = sample.count("FP")
+        tn = sample.count("TN")
+        fn = sample.count("FN")
+        accs.append((tp + tn) / n)
+        denom = 2 * tp + fp + fn
+        f1s.append((2 * tp / denom) if denom else 0.0)
+
+    accs.sort()
+    f1s.sort()
+    lo_idx = max(0, int((alpha / 2.0) * n_resamples))
+    hi_idx = min(n_resamples - 1, int((1.0 - alpha / 2.0) * n_resamples))
+    return {
+        "accuracy_ci_95": [round(accs[lo_idx], 4), round(accs[hi_idx], 4)],
+        "f1_ci_95": [round(f1s[lo_idx], 4), round(f1s[hi_idx], 4)],
+    }
+
+
+def compute_per_category_recall(details: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Compute per-error-category recall across all gold-misformalized items."""
+    counts: dict[str, list[int]] = {}
+    for d in details:
+        if d.get("gold") != "misformalized":
+            continue
+        outcome = d.get("outcome")
+        if outcome not in ("TP", "FN"):
+            continue
+        cat = str(
+            d.get("error_category")
+            or d.get("sci_gold")
+            or d.get("category")
+            or d.get("dataset")
+            or "unknown"
+        ).strip()
+        if not cat or cat.lower() == "aligned":
+            cat = "unknown"
+        pair = counts.setdefault(cat, [0, 0])
+        pair[1] += 1
+        if outcome == "TP":
+            pair[0] += 1
+
+    return {
+        cat: {
+            "tp": tp_c,
+            "total": tot_c,
+            "recall": round(tp_c / tot_c, 4) if tot_c else 0.0,
+        }
+        for cat, (tp_c, tot_c) in sorted(counts.items())
+    }
+
+
+def _extract_project_group(item: dict[str, Any]) -> str:
+    """Derive a stable project-level group key to prevent cross-split leakage."""
+    for key in ("project_group", "project", "dataset"):
+        val = str(item.get(key) or "").strip()
+        if val:
+            return val
+    src = str(item.get("source") or "").strip()
+    if "/datasets/" in src:
+        tail = src.split("/datasets/", 1)[1]
+        return tail.split("/", 1)[0]
+    if src:
+        if src.startswith("LARK-Lab/FormalRx"):
+            # FormalRx rows are standalone problems; group by item id to keep them atomic
+            return f"formalrx:{item.get('id', 'unknown')}"
+        return src
+    if item.get("file"):
+        return f"seed:{Path(str(item['file'])).stem}"
+    return str(item.get("id") or "unknown")
+
+
+def split_items_by_project(
+    items: list[dict[str, Any]],
+    split: str = "all",
+    dev_ratio: float = 0.3,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Partition benchmark items by project group so no project crosses dev/test splits."""
+    annotated: list[dict[str, Any]] = []
+    for it in items:
+        copy = dict(it)
+        copy["project_group"] = _extract_project_group(it)
+        annotated.append(copy)
+
+    norm_split = split.strip().lower()
+    if norm_split == "all" or not annotated:
+        return annotated
+
+    groups = sorted({it["project_group"] for it in annotated})
+    rng = random.Random(seed)
+    rng.shuffle(groups)
+    if len(groups) == 1:
+        dev_groups = set(groups) if norm_split == "dev" else set()
+    else:
+        n_dev = max(1, min(len(groups) - 1, round(len(groups) * dev_ratio)))
+        dev_groups = set(groups[:n_dev])
+
+    if norm_split == "dev":
+        return [it for it in annotated if it["project_group"] in dev_groups]
+    if norm_split == "test":
+        return [it for it in annotated if it["project_group"] not in dev_groups]
+    raise ValueError(f"Unsupported split `{split}` (expected `all`, `dev`, or `test`).")
 
 
 @dataclass
@@ -33,6 +184,15 @@ class BenchMetrics:
     fn: int
     total_tokens: int = 0
     errors: int = 0
+    ablation_mode: str = "full"
+    project_split: str = "all"
+    bootstrap_ci_95: dict[str, list[float]] = field(default_factory=dict)
+    per_category_recall: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def accuracy(self) -> float:
+        denom = self.tp + self.fp + self.tn + self.fn
+        return (self.tp + self.tn) / denom if denom else 0.0
 
     @property
     def precision(self) -> float:
@@ -54,15 +214,21 @@ class BenchMetrics:
     def to_dict(self) -> dict[str, Any]:
         return {
             "dataset": self.dataset,
+            "ablation_mode": self.ablation_mode,
+            "project_split": self.project_split,
             "total": self.total,
             "tp": self.tp,
             "fp": self.fp,
             "tn": self.tn,
             "fn": self.fn,
+            "accuracy": round(self.accuracy, 4),
             "precision": round(self.precision, 4),
             "recall": round(self.recall, 4),
             "f1": round(self.f1, 4),
             "fp_rate": round(self.fp_rate, 4),
+            "bootstrap_ci_95": self.bootstrap_ci_95,
+            "trivial_baselines": compute_trivial_baselines(self.tp, self.fp, self.tn, self.fn),
+            "per_category_recall": self.per_category_recall,
             "total_tokens": self.total_tokens,
             "avg_tokens_per_case": round(self.total_tokens / self.total, 1) if self.total else 0.0,
             "errors": self.errors,
@@ -74,12 +240,27 @@ def run_seed_benchmark(
     run_llm: bool = False,
     model: str = "gpt-5.4-mini",
     flag_threshold: Severity = Severity.WARN,
+    ablation: Literal["static", "kernel", "llm"] | None = None,
+    split: str = "all",
+    dev_ratio: float = 0.3,
+    split_seed: int = 42,
     console: Console | None = None,
 ) -> tuple[BenchMetrics, list[dict[str, Any]]]:
-    """Run `lean-faith` over the 20-case offline seed benchmark using batch extraction."""
+    """Run `lean-faith` over the 26-case offline seed benchmark with ablation & split support."""
     console = console or Console()
     manifest_path = seed_dir / "manifest.json"
-    cases = json.loads(manifest_path.read_text(encoding="utf-8"))
+    all_cases = json.loads(manifest_path.read_text(encoding="utf-8"))
+    cases = split_items_by_project(all_cases, split=split, dev_ratio=dev_ratio, seed=split_seed)
+
+    if ablation == "static":
+        eff_probes, eff_llm, mode_label = False, False, "static"
+    elif ablation == "kernel":
+        eff_probes, eff_llm, mode_label = True, False, "kernel"
+    elif ablation == "llm":
+        eff_probes, eff_llm, mode_label = True, True, "llm"
+    else:
+        eff_probes, eff_llm = True, run_llm
+        mode_label = "llm" if run_llm else "kernel"
 
     import os
     from concurrent.futures import ThreadPoolExecutor
@@ -94,14 +275,14 @@ def run_seed_benchmark(
         cfg = AuditConfig(
             decl_name=case["decl"],
             inline_spec=case.get("informal_spec"),
-            run_probes=True,
-            run_llm=run_llm,
+            run_probes=eff_probes,
+            run_llm=eff_llm,
             model=model,
         )
         results, _, errs = _audit_extracted_file(lean_file, probe, cfg, project_cfg)
         return case, results, errs
 
-    workers = 1 if run_llm else min(len(cases), max(2, min(6, os.cpu_count() or 4)))
+    workers = 1 if eff_llm else min(max(1, len(cases)), max(2, min(6, os.cpu_count() or 4)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         audited_cases = list(pool.map(_audit_case, cases))
 
@@ -136,11 +317,15 @@ def run_seed_benchmark(
             tn += 1
             outcome = "TN"
 
+        expected_rules = case.get("expected_rules") or []
+        err_cat = (expected_rules[0] if expected_rules else "misaligned") if gold_mis else "aligned"
         details.append(
             {
                 "id": case["id"],
                 "decl": case["decl"],
+                "project_group": case.get("project_group", ""),
                 "gold": case["label"],
+                "error_category": err_cat,
                 "flagged": flagged,
                 "outcome": outcome,
                 "rules_triggered": [f.rule_id for f in res.findings],
@@ -157,6 +342,10 @@ def run_seed_benchmark(
         fn=fn,
         total_tokens=total_tokens,
         errors=errors,
+        ablation_mode=mode_label,
+        project_split=split,
+        bootstrap_ci_95=compute_bootstrap_ci([str(d.get("outcome", "")) for d in details]),
+        per_category_recall=compute_per_category_recall(details),
     )
     _print_bench_summary(metrics, details, console)
     return metrics, details
@@ -630,9 +819,12 @@ def run_mixed_benchmark(
     dealias: bool = True,
     flag_threshold: Severity = Severity.WARN,
     force_refresh: bool = False,
+    ablation: Literal["static", "kernel", "llm"] = "llm",
+    split: str = "all",
+    dev_ratio: float = 0.3,
     console: Console | None = None,
 ) -> tuple[BenchMetrics | None, list[dict[str, Any]]]:
-    """Prepare and (optionally) evaluate Layer 3 on the mixed LeanReviewBench + FormalRx sample."""
+    """Prepare and (optionally) evaluate `lean-faith` on the mixed LeanReviewBench + FormalRx sample."""
     console = console or Console()
     if force_refresh or not sample_path.exists():
         items = prepare_mixed_sample(sample_path, total_limit=total_limit, seed=seed, console=console)
@@ -646,7 +838,7 @@ def run_mixed_benchmark(
 
     from concurrent.futures import ThreadPoolExecutor
 
-    subset = items[:total_limit]
+    subset = split_items_by_project(items[:total_limit], split=split, dev_ratio=dev_ratio, seed=seed)
 
     def _eval_one(item: dict[str, Any]) -> dict[str, Any]:
         # Slice oversized informal & formal specs around target declaration
@@ -666,6 +858,30 @@ def run_mixed_benchmark(
             kind="theorem",
             prettyType=formal_sliced,
         )
+        gold_mis = item["label"] == "misformalized"
+        err_cat = str(item.get("sci_gold") or item.get("dataset") or ("misaligned" if gold_mis else "aligned"))
+        if ablation in ("static", "kernel"):
+            static_findings = evaluate_static_rules(decl)
+            flagged = any(f.severity.rank() >= flag_threshold.rank() for f in static_findings)
+            outcome = (
+                ("TP" if flagged else "FN")
+                if gold_mis
+                else ("FP" if flagged else "TN")
+            )
+            return {
+                "id": item["id"],
+                "source": item["source"],
+                "project_group": item.get("project_group", ""),
+                "gold": item["label"],
+                "error_category": err_cat,
+                "verdict": "STATIC_FLAGGED" if flagged else "STATIC_CLEAN",
+                "model_used": f"ablation:{ablation}",
+                "sci_pred": ",".join(f.rule_id for f in static_findings) or "NONE",
+                "summary": "",
+                "witness": "",
+                "outcome": outcome,
+                "tokens": 0,
+            }
         try:
             verdict, findings = run_llm_audit(
                 decl=decl,
@@ -691,7 +907,6 @@ def run_mixed_benchmark(
                 flagged = verdict.verdict in ("MISFORMALIZED", "SUSPICIOUS") and any(
                     f.severity.rank() >= flag_threshold.rank() for f in findings
                 )
-            gold_mis = item["label"] == "misformalized"
             if gold_mis and flagged:
                 outcome = "TP"
             elif gold_mis and not flagged:
@@ -708,7 +923,9 @@ def run_mixed_benchmark(
             return {
                 "id": item["id"],
                 "source": item["source"],
+                "project_group": item.get("project_group", ""),
                 "gold": item["label"],
+                "error_category": err_cat,
                 "verdict": verdict.verdict,
                 "model_used": verdict.model,
                 "sci_pred": verdict.sci_category,
@@ -732,13 +949,17 @@ def run_mixed_benchmark(
 
     metrics = BenchMetrics(
         dataset=f"mixed({sample_path.name})",
-        total=min(len(items), total_limit),
+        total=len(subset),
         tp=tp,
         fp=fp,
         tn=tn,
         fn=fn,
         total_tokens=total_tokens,
         errors=errors,
+        ablation_mode=ablation,
+        project_split=split,
+        bootstrap_ci_95=compute_bootstrap_ci([str(d.get("outcome", "")) for d in details]),
+        per_category_recall=compute_per_category_recall(details),
     )
     _print_bench_summary(metrics, details, console)
     return metrics, details
@@ -758,6 +979,10 @@ def run_leanreviewbench_full(
     checkpoint_path: Path | None = None,
     workers: int = 4,
     limit: int | None = None,
+    ablation: Literal["static", "kernel", "llm"] = "llm",
+    split: str = "all",
+    dev_ratio: float = 0.3,
+    split_seed: int = 42,
     console: Console | None = None,
 ) -> tuple[BenchMetrics, list[dict[str, Any]]]:
     """Run Layer 3 (+ Lean Compass review cone + L3b) across ALL 197 real projects in LeanReviewBench.
@@ -836,12 +1061,18 @@ def run_leanreviewbench_full(
                     continue
 
                 label = "aligned" if status in ("aligned", "ready") else "misformalized"
+                err_cat = (
+                    (row.get("mismatch_type") or row.get("error_type") or row.get("category") or ds_dir.name).strip()
+                    if label == "misformalized"
+                    else "aligned"
+                )
                 rel_proj = proj_dir.relative_to(repo_dir).as_posix()
                 items.append(
                     {
                         "id": f"lrb_{ds_dir.name}_{case_id}",
                         "source": f"MechMath/LeanReviewBench/{rel_proj}",
                         "dataset": ds_dir.name,
+                        "error_category": err_cat,
                         "decl_root": root_decl,
                         "label": label,
                         "informal_spec": informal_text,
@@ -849,6 +1080,7 @@ def run_leanreviewbench_full(
                     }
                 )
 
+    items = split_items_by_project(items, split=split, dev_ratio=dev_ratio, seed=split_seed)
     if limit is not None and limit > 0:
         items = items[:limit]
 
@@ -884,6 +1116,27 @@ def run_leanreviewbench_full(
             kind="theorem",
             prettyType=_slice_formal_around_decl(item["formal_code"], root_decl, max_chars=14500),
         )
+        gold_mis = item["label"] == "misformalized"
+        if ablation in ("static", "kernel"):
+            static_findings = evaluate_static_rules(decl)
+            flagged = any(f.severity.rank() >= flag_threshold.rank() for f in static_findings)
+            outcome = ("TP" if flagged else "FN") if gold_mis else ("FP" if flagged else "TN")
+            rec = {
+                "id": item["id"],
+                "dataset": item["dataset"],
+                "project_group": item.get("project_group", item["dataset"]),
+                "source": item["source"],
+                "gold": item["label"],
+                "error_category": item.get("error_category", item["dataset"]),
+                "verdict": "STATIC_FLAGGED" if flagged else "STATIC_CLEAN",
+                "model_used": f"ablation:{ablation}",
+                "sci_pred": ",".join(f.rule_id for f in static_findings) or "NONE",
+                "missing_context": [],
+                "summary": "",
+                "outcome": outcome,
+                "tokens": 0,
+            }
+            return rec
         try:
             verdict, findings = run_llm_audit(
                 decl=decl,
@@ -921,8 +1174,10 @@ def run_leanreviewbench_full(
             rec = {
                 "id": item["id"],
                 "dataset": item["dataset"],
+                "project_group": item.get("project_group", item["dataset"]),
                 "source": item["source"],
                 "gold": item["label"],
+                "error_category": item.get("error_category", item["dataset"]),
                 "verdict": verdict.verdict,
                 "model_used": verdict.model,
                 "sci_pred": verdict.sci_category,
@@ -974,6 +1229,10 @@ def run_leanreviewbench_full(
         fn=fn,
         total_tokens=total_tokens,
         errors=errors,
+        ablation_mode=ablation,
+        project_split=split,
+        bootstrap_ci_95=compute_bootstrap_ci([str(d.get("outcome", "")) for d in details]),
+        per_category_recall=compute_per_category_recall(details),
     )
     _print_bench_summary(metrics, details, console)
     return metrics, details
@@ -984,12 +1243,41 @@ def _print_bench_summary(
     details: list[dict[str, Any]],
     console: Console,
 ) -> None:
-    table = Table(title=f"lean-faith Benchmark: {metrics.dataset}")
+    table = Table(title=f"lean-faith Benchmark: {metrics.dataset} [{metrics.ablation_mode} | split={metrics.project_split}]")
     table.add_column("Metric", style="bold")
     table.add_column("Value")
-    for k, v in metrics.to_dict().items():
+    d = metrics.to_dict()
+    for k, v in d.items():
+        if k in ("trivial_baselines", "per_category_recall", "bootstrap_ci_95"):
+            continue
         table.add_row(k, str(v))
+    ci = d.get("bootstrap_ci_95") or {}
+    if ci:
+        table.add_row("accuracy_ci_95", str(ci.get("accuracy_ci_95")))
+        table.add_row("f1_ci_95", str(ci.get("f1_ci_95")))
+    tb = d.get("trivial_baselines") or {}
+    if tb:
+        am = tb.get("all_misaligned", {})
+        aa = tb.get("all_aligned", {})
+        table.add_row(
+            "baseline: all_misaligned",
+            f"acc={am.get('accuracy')} f1={am.get('f1')} fpr={am.get('fp_rate')}",
+        )
+        table.add_row(
+            "baseline: all_aligned",
+            f"acc={aa.get('accuracy')} f1={aa.get('f1')} fpr={aa.get('fp_rate')}",
+        )
     console.print(table)
+
+    pcr = d.get("per_category_recall") or {}
+    if pcr:
+        cat_table = Table(title="Per-Category Recall")
+        cat_table.add_column("Error Category", style="bold")
+        cat_table.add_column("TP / Total")
+        cat_table.add_column("Recall")
+        for cat, stats in pcr.items():
+            cat_table.add_row(cat, f"{stats['tp']} / {stats['total']}", f"{stats['recall']:.4f}")
+        console.print(cat_table)
 
     misses = [d for d in details if d.get("outcome") in ("FP", "FN") or "error" in d]
     if misses:

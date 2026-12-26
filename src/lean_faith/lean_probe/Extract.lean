@@ -17,6 +17,9 @@ structure NatSubSignal where
   lhsPretty : String
   rhsPretty : String
   exprPretty : String
+  pathConds : Array String
+  localBinders : Array BinderInfoIR
+  fromLocalDef : Bool
   deriving ToJson
 
 structure DivSignal where
@@ -44,7 +47,6 @@ structure AstSignals where
   suspiciousCoercions : Array String
   unusedTypeBinders : Array String
   unusedProofHyps : Array String
-  hasNatOrderGuard : Bool
   conclusionIsNatNonneg : Bool
   conclusionIsTautology : Bool
   untrustedAxioms : Array String
@@ -55,6 +57,7 @@ structure AstSignals where
   localExternDecls : Array String
   unsafeDecls : Array String
   csimpSmuggledAxioms : Array String
+  autoImplicitVars : Array String
   deriving ToJson
 
 structure DeclIR where
@@ -264,6 +267,23 @@ private def detectUnusedProofHyps
           unused := unused.push binfo.name
   return unused
 
+private structure PathContext where
+  localBinders : Array BinderInfoIR := #[]
+  pathConds : Array String := #[]
+  fromLocalDef : Bool := false
+
+private def pushPathCond (ctx : PathContext) (cond : String) : PathContext :=
+  let c := stripWs cond
+  if c.isEmpty || ctx.pathConds.contains c then ctx
+  else { ctx with pathConds := ctx.pathConds.push c }
+
+private def cleanScanBinderName (name : Name) (idx : Nat) : Name :=
+  let s := name.toString
+  if name.isAnonymous || name.hasMacroScopes || s.startsWith "_" || s.contains '✝' then
+    Name.mkSimple s!"_lf_v{idx}"
+  else
+    name
+
 private structure ScanState where
   natSubExprs : Array String := #[]
   natSubSites : Array NatSubSignal := #[]
@@ -275,7 +295,7 @@ private structure ScanState where
   seenSup : Std.HashSet String := {}
   seenCoer : Std.HashSet String := {}
 
-private partial def scanExpr (e : Expr) (st : ScanState) : MetaM ScanState := do
+private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : MetaM ScanState := do
   let mut st := st
   let fn := e.getAppFn
   let args := e.getAppArgs
@@ -284,25 +304,43 @@ private partial def scanExpr (e : Expr) (st : ScanState) : MetaM ScanState := do
     let s := shortNameOf n
     if n == ``Nat.sub && args.size >= 2 then
       let p ← ppExprStr e
-      if !st.seenNatSub.contains p then
+      let ctxKey := p ++ " || " ++ String.intercalate " && " ctx.pathConds.toList
+      if !st.seenNatSub.contains ctxKey then
         let lhsStr ← ppExprStr args[0]!
         let rhsStr ← ppExprStr args[1]!
+        let exprs' := if st.natSubExprs.contains p then st.natSubExprs else st.natSubExprs.push p
         st := { st with
-          natSubExprs := st.natSubExprs.push p
-          natSubSites := st.natSubSites.push { lhsPretty := lhsStr, rhsPretty := rhsStr, exprPretty := p }
-          seenNatSub := st.seenNatSub.insert p
+          natSubExprs := exprs'
+          natSubSites := st.natSubSites.push {
+            lhsPretty := lhsStr
+            rhsPretty := rhsStr
+            exprPretty := p
+            pathConds := ctx.pathConds
+            localBinders := ctx.localBinders
+            fromLocalDef := ctx.fromLocalDef
+          }
+          seenNatSub := st.seenNatSub.insert ctxKey
         }
     else if n == ``HSub.hSub && args.size >= 6 then
       let alpha := args[0]!
       if alpha.isConstOf ``Nat then
         let p ← ppExprStr e
-        if !st.seenNatSub.contains p then
+        let ctxKey := p ++ " || " ++ String.intercalate " && " ctx.pathConds.toList
+        if !st.seenNatSub.contains ctxKey then
           let lhsStr ← ppExprStr args[4]!
           let rhsStr ← ppExprStr args[5]!
+          let exprs' := if st.natSubExprs.contains p then st.natSubExprs else st.natSubExprs.push p
           st := { st with
-            natSubExprs := st.natSubExprs.push p
-            natSubSites := st.natSubSites.push { lhsPretty := lhsStr, rhsPretty := rhsStr, exprPretty := p }
-            seenNatSub := st.seenNatSub.insert p
+            natSubExprs := exprs'
+            natSubSites := st.natSubSites.push {
+              lhsPretty := lhsStr
+              rhsPretty := rhsStr
+              exprPretty := p
+              pathConds := ctx.pathConds
+              localBinders := ctx.localBinders
+              fromLocalDef := ctx.fromLocalDef
+            }
+            seenNatSub := st.seenNatSub.insert ctxKey
           }
     else if n == ``HDiv.hDiv && args.size >= 6 then
       let alpha := args[0]!
@@ -351,32 +389,98 @@ private partial def scanExpr (e : Expr) (st : ScanState) : MetaM ScanState := do
         }
   | _ => pure ()
 
+  -- Path-sensitive recursion for `And`, `ite`, and `dite`
+  if fn.isConstOf ``And && args.size == 2 then
+    st ← scanExpr args[0]! ctx st
+    let pStr ← ppExprStr args[0]!
+    let ctxQ := pushPathCond ctx pStr
+    st ← scanExpr args[1]! ctxQ st
+    return st
+  if (fn.isConstOf ``ite || fn.isConstOf ``dite) && args.size >= 5 then
+    st ← scanExpr args[1]! ctx st
+    let cStr ← ppExprStr args[1]!
+    let ctxThen := pushPathCond ctx cStr
+    let ctxElse := pushPathCond ctx s!"¬ ({cStr})"
+    st ← scanExpr args[3]! ctxThen st
+    st ← scanExpr args[4]! ctxElse st
+    for i in [5 : args.size] do
+      st ← scanExpr args[i]! ctx st
+    return st
+
   match e with
   | .app f a =>
-    st ← scanExpr f st
-    st ← scanExpr a st
+    st ← scanExpr f ctx st
+    st ← scanExpr a ctx st
     return st
   | .lam name dom body bi =>
-    st ← scanExpr dom st
-    Meta.withLocalDecl name bi dom fun fvar =>
-      scanExpr (body.instantiate1 fvar) st
+    st ← scanExpr dom ctx st
+    let isP ← Meta.isProp dom
+    let domStr ← ppExprStr dom
+    if isP && !bi.isInstImplicit then
+      let ctx' := pushPathCond ctx domStr
+      Meta.withLocalDecl name bi dom fun fvar =>
+        scanExpr (body.instantiate1 fvar) ctx' st
+    else
+      let useName := if bi.isInstImplicit then name else cleanScanBinderName name ctx.localBinders.size
+      let binfo : BinderInfoIR := {
+        name := useName.toString
+        prettyType := domStr
+        isProp := isP
+        isInstance := bi.isInstImplicit
+        binderKind := binderKindStr bi
+      }
+      let ctx' := { ctx with localBinders := ctx.localBinders.push binfo }
+      Meta.withLocalDecl useName bi dom fun fvar =>
+        scanExpr (body.instantiate1 fvar) ctx' st
   | .forallE name dom body bi =>
-    st ← scanExpr dom st
-    Meta.withLocalDecl name bi dom fun fvar =>
-      scanExpr (body.instantiate1 fvar) st
+    st ← scanExpr dom ctx st
+    let isP ← Meta.isProp dom
+    let domStr ← ppExprStr dom
+    if isP && !bi.isInstImplicit then
+      let ctx' := pushPathCond ctx domStr
+      Meta.withLocalDecl name bi dom fun fvar =>
+        scanExpr (body.instantiate1 fvar) ctx' st
+    else
+      let useName := if bi.isInstImplicit then name else cleanScanBinderName name ctx.localBinders.size
+      let binfo : BinderInfoIR := {
+        name := useName.toString
+        prettyType := domStr
+        isProp := isP
+        isInstance := bi.isInstImplicit
+        binderKind := binderKindStr bi
+      }
+      let ctx' := { ctx with localBinders := ctx.localBinders.push binfo }
+      Meta.withLocalDecl useName bi dom fun fvar =>
+        scanExpr (body.instantiate1 fvar) ctx' st
   | .letE name ty val body _ =>
-    st ← scanExpr ty st
-    st ← scanExpr val st
-    Meta.withLocalDecl name .default ty fun fvar =>
-      scanExpr (body.instantiate1 fvar) st
-  | .mdata _ inner => scanExpr inner st
-  | .proj _ _ inner => scanExpr inner st
+    st ← scanExpr ty ctx st
+    st ← scanExpr val ctx st
+    let isP ← Meta.isProp ty
+    let tyStr ← ppExprStr ty
+    let valStr ← ppExprStr val
+    let useName := cleanScanBinderName name ctx.localBinders.size
+    let ctx' :=
+      if isP then
+        pushPathCond ctx tyStr
+      else
+        let binfo : BinderInfoIR := {
+          name := useName.toString
+          prettyType := tyStr
+          isProp := false
+          isInstance := false
+          binderKind := "default"
+        }
+        let c1 := { ctx with localBinders := ctx.localBinders.push binfo }
+        pushPathCond c1 s!"{useName.toString} = ({valStr})"
+    Meta.withLocalDecl useName .default ty fun fvar =>
+      scanExpr (body.instantiate1 fvar) ctx' st
+  | .mdata _ inner => scanExpr inner ctx st
+  | .proj _ _ inner => scanExpr inner ctx st
   | _ => return st
 
-private def checkPremiseSignals (binders : Array (FVarId × BinderInfoIR × Expr))
-    : Bool × Bool := Id.run do
+private def checkHasSupBoundHyp (binders : Array (FVarId × BinderInfoIR × Expr))
+    : Bool := Id.run do
   let mut hasSupBound := false
-  let mut hasNatOrder := false
   for (_, binfo, dom) in binders do
     if binfo.isProp then
       let consts := dom.getUsedConstants
@@ -385,10 +489,7 @@ private def checkPremiseSignals (binders : Array (FVarId × BinderInfoIR × Expr
         if s == "BddAbove" || s == "BddBelow" || s == "Summable" ||
            s == "Finite" || s == "Fintype" then
           hasSupBound := true
-        if c == ``LE.le || c == ``LT.lt || c == ``GE.ge || c == ``GT.gt || c == ``Ne then
-          if dom.getUsedConstants.contains ``Nat then
-            hasNatOrder := true
-  return (hasSupBound, hasNatOrder)
+  return hasSupBound
 
 private partial def collectLocalDefs
     (env : Environment)
@@ -594,6 +695,7 @@ private def inspectDeclaration
     (extraRoots : List Name)
     (name : Name)
     (cinfo : ConstantInfo)
+    (autoImplicitVars : Array String := #[])
     : MetaM DeclIR := do
   let kind := match cinfo with
     | .thmInfo _ => "theorem"
@@ -614,7 +716,7 @@ private def inspectDeclaration
   let conclIsTaut := isSyntacticTautology concl
   let unusedType := detectUnusedTypeBinders bindersFull concl
   let unusedHyps := detectUnusedProofHyps env bindersFull proofOpt usesSorry
-  let (hasSupBound, hasNatOrder) := checkPremiseSignals bindersFull
+  let hasSupBound := checkHasSupBoundHyp bindersFull
   let (localDefs, localBodies) ← collectLocalDefs env extraRoots cinfo.type.getUsedConstants
   let tcb := collectTcbSignals env extraRoots name
   let usedConsts := collectUniqueConstants (#[cinfo.type] ++ localBodies)
@@ -622,12 +724,12 @@ private def inspectDeclaration
     if binfo.isProp then some dom else none
   let premiseConsts := collectUniqueConstants premiseExprs
   let mut scanSt : ScanState := {}
-  scanSt ← scanExpr cinfo.type scanSt
+  scanSt ← scanExpr cinfo.type { fromLocalDef := false } scanSt
   for b in localBodies do
-    scanSt ← scanExpr b scanSt
+    scanSt ← scanExpr b { fromLocalDef := true } scanSt
   let binderIRs := bindersFull.map fun (_, b, _) => b
   return {
-    schemaVersion := "0.4"
+    schemaVersion := "0.5"
     declName := name.toString
     kind := kind
     usesSorry := usesSorry
@@ -649,7 +751,6 @@ private def inspectDeclaration
       suspiciousCoercions := scanSt.suspiciousCoercions
       unusedTypeBinders := unusedType
       unusedProofHyps := unusedHyps
-      hasNatOrderGuard := hasNatOrder
       conclusionIsNatNonneg := conclIsNatNonneg
       conclusionIsTautology := conclIsTaut
       untrustedAxioms := untrusted
@@ -660,6 +761,7 @@ private def inspectDeclaration
       localExternDecls := tcb.localExternDecls
       unsafeDecls := tcb.unsafeDecls
       csimpSmuggledAxioms := tcb.csimpSmuggledAxioms
+      autoImplicitVars := autoImplicitVars
     }
   }
 
@@ -680,6 +782,7 @@ private def runExtraction
     (env : Environment)
     (extraRoots : List Name)
     (targetDecls : Array (Name × ConstantInfo))
+    (autoImpMap : Std.HashMap Name (Array String) := {})
     : IO (Array DeclIR) := do
   let coreCtx : Core.Context := {
     fileName := "<lean-faith-probe>"
@@ -690,7 +793,7 @@ private def runExtraction
   let action : MetaM (Array DeclIR) := do
     let mut results : Array DeclIR := #[]
     for (n, ci) in targetDecls do
-      let ir ← inspectDeclaration env extraRoots n ci
+      let ir ← inspectDeclaration env extraRoots n ci (autoImpMap.getD n #[])
       results := results.push ir
     return results
   let (res, _) ← (action.run').toIO coreCtx coreState
@@ -731,6 +834,55 @@ private def emitJson (out : ProbeOutput) : IO Unit := do
 private def emitBatchJson (out : BatchProbeOutput) : IO Unit := do
   IO.println (toJson out).compress
 
+private partial def exprHasImplicitBinder (e : Expr) : Bool :=
+  match e with
+  | .forallE _ _ body bi => bi == .implicit || exprHasImplicitBinder body
+  | _ => false
+
+private def extractAutoImplicitIdent (msgText : String) : Option String :=
+  if (msgText.splitOn "autoImplicit").length <= 1 then
+    none
+  else
+    let btParts := msgText.splitOn "`"
+    if btParts.length >= 2 && !(stripWs btParts[1]!).isEmpty then
+      some (stripWs btParts[1]!)
+    else
+      let sqParts := msgText.splitOn "'"
+      if sqParts.length >= 2 && !(stripWs sqParts[1]!).isEmpty then
+        some (stripWs sqParts[1]!)
+      else
+        none
+
+private def detectAutoImplicitVars
+    (inputCtx : Parser.InputContext)
+    (parserState : Parser.ModuleParserState)
+    (baseEnv : Environment)
+    (headerMsgs : MessageLog)
+    (normalEnv : Environment)
+    (targetDecls : Array (Name × ConstantInfo))
+    : IO (Std.HashMap Name (Array String)) := do
+  if !(targetDecls.any fun (_, ci) => exprHasImplicitBinder ci.type) then
+    return {}
+  let optsNoAuto := Options.empty.setBool `autoImplicit false
+  let s2 ← Elab.IO.processCommands
+    inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs optsNoAuto)
+  let mut declRanges : Array (Name × Nat × Nat) := #[]
+  for (n, _) in targetDecls do
+    if let some rng := declRangeExt.find? normalEnv n then
+      declRanges := declRanges.push (n, rng.range.pos.line, rng.range.endPos.line)
+  let mut out : Std.HashMap Name (Array String) := {}
+  for m in s2.commandState.messages.toList do
+    if m.severity == .error then
+      let txt ← m.data.toString
+      if let some ident := extractAutoImplicitIdent txt then
+        let errLine := m.pos.line
+        for (n, startL, endL) in declRanges do
+          if startL <= errLine && errLine <= endL then
+            let cur := out.getD n #[]
+            if !cur.contains ident then
+              out := out.insert n (cur.push ident)
+  return out
+
 private def extractSingleFile
     (target : String)
     (declFilter : Option String)
@@ -747,9 +899,10 @@ private def extractSingleFile
       declarations := #[]
     }
   let input ← IO.FS.readFile path
-  let envOpt ← Elab.runFrontend input Options.empty target `LeanFaithTarget
-  match envOpt with
-  | none =>
+  let inputCtx := Parser.mkInputContext input target
+  let (header, parserState, headerMsgs) ← Parser.parseHeader inputCtx
+  let (baseEnv, headerMsgs) ← Elab.processHeader header Options.empty headerMsgs inputCtx
+  if headerMsgs.hasErrors then
     return {
       schemaVersion := "0.2"
       leanVersion := Lean.versionString
@@ -759,22 +912,36 @@ private def extractSingleFile
       error := some "Lean elaboration failed with errors"
       declarations := #[]
     }
-  | some env =>
-    let mut targetDecls : Array (Name × ConstantInfo) := #[]
-    for (n, ci) in env.constants.map₂.toList do
-      if shouldIncludeDecl declFilter n ci then
-        targetDecls := targetDecls.push (n, ci)
-    targetDecls := targetDecls.qsort fun a b => a.1.toString < b.1.toString
-    let irs ← runExtraction env extraRoots targetDecls
+  let baseEnv := baseEnv.setMainModule `LeanFaithTarget
+  let s1 ← Elab.IO.processCommands
+    inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty)
+  if s1.commandState.messages.hasErrors then
     return {
       schemaVersion := "0.2"
       leanVersion := Lean.versionString
       mode := "file"
       target := target
-      ok := true
-      error := none
-      declarations := irs
+      ok := false
+      error := some "Lean elaboration failed with errors"
+      declarations := #[]
     }
+  let env := s1.commandState.env
+  let mut targetDecls : Array (Name × ConstantInfo) := #[]
+  for (n, ci) in env.constants.map₂.toList do
+    if shouldIncludeDecl declFilter n ci then
+      targetDecls := targetDecls.push (n, ci)
+  targetDecls := targetDecls.qsort fun a b => a.1.toString < b.1.toString
+  let autoImpMap ← detectAutoImplicitVars inputCtx parserState baseEnv headerMsgs env targetDecls
+  let irs ← runExtraction env extraRoots targetDecls autoImpMap
+  return {
+    schemaVersion := "0.2"
+    leanVersion := Lean.versionString
+    mode := "file"
+    target := target
+    ok := true
+    error := none
+    declarations := irs
+  }
 
 end LeanFaithProbe
 

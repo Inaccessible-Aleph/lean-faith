@@ -44,7 +44,10 @@ class VerdictCache:
         except Exception:
             return None
 
-    def put(self, fingerprint: str, verdict: LLMVerdict) -> None:
+    def put(self, fingerprint: str, verdict: LLMVerdict, *, complete: bool = True) -> None:
+        """Persist a completed LLM verdict; never cache incomplete, skipped, or unspecified runs."""
+        if not complete or not verdict.ran or verdict.verdict in ("SKIPPED", "UNSPECIFIED"):
+            return
         with self._lock:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             self._data[fingerprint] = verdict.model_dump()

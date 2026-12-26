@@ -2,6 +2,19 @@
 
 All notable changes to `lean-faith` are documented in this file.
 
+## [Unreleased]
+
+### Reliability & Core Audit Guarantees (P0)
+- **Never treat incomplete probes or errors as `PASS`**: Added declaration chunking (default 20 decls/chunk, configurable via `--probe-chunk-size` / `lean-faith.toml`), timeout bisection down to singletons, partial `#print axioms` harvesting, total probe time budget (`--probe-total-timeout`), temp `.olean` precompilation reuse for standalone multi-chunk files, and per-probe line-range Lean error / `maxHeartbeats` detection.
+- Added `probe_status` (`complete` / `incomplete` / `skipped`) and `incomplete_probes` across IR, Terminal, Markdown, JSON, SARIF (`LSG900`), HTML, Blueprint JSON, and MCP outputs.
+- Added `--fail-on-incomplete / --allow-incomplete` (default fail with distinct exit code `3` whenever `--fail-on != none`, synced in `action.yml`), refused caching incomplete/skipped verdicts in `VerdictCache`, and tightened `equiv.py` so partial timeouts/missing `#print axioms` always return `ERROR`.
+- **Per-site path-sensitive `Nat.sub` guard verification (`LSG001` & `LSG206`)**: Replaced the whole-declaration `hasNatOrderGuard` boolean with path-sensitive `scanExpr` tracking (`∀`/`→`, `P ∧ Q`, `ite`/`dite` then & else branches) and context-aware deduplication (`seenNatSub`), verifying `b ≤ a` per site in Layer 2 via `omega`/`assumption`/`simp_all` and including path conditions in `LSG206` reachability goals.
+
+### Detection & Benchmarks (P1–P2)
+- **Expanded falsification boundary values (`LSG202`)**: Extracted integer/natural literals `c` from premises and conclusion (`c - 1`, `c`, `c + 1`, non-negative for `Nat`), deterministically prioritized `0`/`1` under the 27-combination cap, and fixed `refine absurd (_lf_h ...) ?_ <;>` backtracking for hypotheses-guarded statements.
+- **New rule `LSG016` (`warn`, `S-AutoImplicitVariable`)**: Detects `autoImplicit`-introduced variables via single-header dual-pass re-elaboration with `set_option autoImplicit false` (zero false positives on explicit `{α : Type}` and `variable` declarations; supports inline ignore and `lean-faith.toml`).
+- **Comparable benchmarks (`bench.py` & `README.md`)**: Added `all_misaligned` / `all_aligned` trivial baselines, per-error-category recall, deterministic 95% bootstrap CIs, project-grouped `--split dev|test|all` preventing project leakage, `--ablation static|kernel|llm|all`, and explicit calibration-corpus disclosure in `README.md`.
+
 ## [1.1.2] - 2026-12-25
 
 ### Benchmarks & Verification

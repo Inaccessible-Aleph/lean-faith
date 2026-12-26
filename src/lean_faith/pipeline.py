@@ -76,6 +76,8 @@ class AuditConfig:
     comparator_paranoid: bool = False
     check_diff_equiv: bool = True
     probe_timeout_s: float | None = None
+    probe_chunk_size: int | None = None
+    probe_total_timeout_s: float | None = None
     extract_timeout_s: float = 90.0
 
 
@@ -184,6 +186,12 @@ def _audit_extracted_file(
         return [], skipped_unchanged, errors
 
     probe_timeout = cfg.probe_timeout_s if cfg.probe_timeout_s is not None else project_cfg.probe_timeout_s
+    probe_chunk_size = cfg.probe_chunk_size if cfg.probe_chunk_size is not None else project_cfg.probe_chunk_size
+    probe_total_timeout = (
+        cfg.probe_total_timeout_s
+        if cfg.probe_total_timeout_s is not None
+        else project_cfg.probe_total_timeout_s
+    )
     plausible_on = cfg.enable_plausible and project_cfg.enable_plausible
     if cfg.run_probes:
         batch_probes = run_dynamic_probes_batch(
@@ -191,10 +199,13 @@ def _audit_extracted_file(
             decls=[d for d, _, _, _, _ in active_decls],
             timeout_s=probe_timeout,
             enable_plausible=plausible_on,
+            chunk_size=probe_chunk_size,
+            total_timeout_s=probe_total_timeout,
         )
     else:
         batch_probes = {
-            d.declName: (DynamicProbeSummary(ran=False), []) for d, _, _, _, _ in active_decls
+            d.declName: (DynamicProbeSummary(ran=False, probe_status="skipped"), [])
+            for d, _, _, _, _ in active_decls
         }
 
     local_block_cache = block_cache if block_cache is not None else {}
@@ -202,7 +213,13 @@ def _audit_extracted_file(
     for decl, spec_text, spec_source, bp_node_id, fp in active_decls:
         lifecycle = "pre-proof" if decl.usesSorry else "post-proof"
         findings: list[Finding] = []
-        findings.extend(evaluate_static_rules(decl, custom_junk_rules=project_cfg.custom_junk_rules))
+        findings.extend(
+            evaluate_static_rules(
+                decl,
+                custom_junk_rules=project_cfg.custom_junk_rules,
+                defer_nat_sub_to_probes=cfg.run_probes,
+            )
+        )
         probe_summary, probe_findings = batch_probes[decl.declName]
         findings.extend(probe_findings)
         review_cone = _compute_project_review_cone(
@@ -283,7 +300,11 @@ def _audit_extracted_file(
                 )
                 findings.extend(llm_findings)
                 if cache and cfg.use_cache:
-                    cache.put(fp, llm_verdict)
+                    cache.put(
+                        fp,
+                        llm_verdict,
+                        complete=(probe_summary.probe_status != "incomplete"),
+                    )
 
         filtered_findings, suppressed_rules = apply_config_and_suppressions(
             decl_name=decl.declName,
@@ -304,6 +325,8 @@ def _audit_extracted_file(
                 blueprint_node_id=bp_node_id,
                 local_defs=decl.localDefs,
                 review_cone=review_cone,
+                probe_status=probe_summary.probe_status,
+                incomplete_probes=list(probe_summary.incomplete_probes),
                 dynamic_probes=probe_summary,
                 diff_equivalence=diff_eq,
                 llm_verdict=llm_verdict,
@@ -421,23 +444,50 @@ def _audit_joint_roots(
 
     findings: list[Finding] = []
     for d in matched_decls:
-        findings.extend(evaluate_static_rules(d, custom_junk_rules=project_cfg.custom_junk_rules))
+        findings.extend(
+            evaluate_static_rules(
+                d,
+                custom_junk_rules=project_cfg.custom_junk_rules,
+                defer_nat_sub_to_probes=cfg.run_probes,
+            )
+        )
 
     probe_timeout = cfg.probe_timeout_s if cfg.probe_timeout_s is not None else project_cfg.probe_timeout_s
+    probe_chunk_size = cfg.probe_chunk_size if cfg.probe_chunk_size is not None else project_cfg.probe_chunk_size
+    probe_total_timeout = (
+        cfg.probe_total_timeout_s
+        if cfg.probe_total_timeout_s is not None
+        else project_cfg.probe_total_timeout_s
+    )
     plausible_on = cfg.enable_plausible and project_cfg.enable_plausible
-    probe_summary = DynamicProbeSummary(ran=False)
+    probe_summary = DynamicProbeSummary(ran=False, probe_status="skipped")
     if cfg.run_probes:
         batch_probes = run_dynamic_probes_batch(
             file_path=file_path,
             decls=matched_decls,
             timeout_s=probe_timeout,
             enable_plausible=plausible_on,
+            chunk_size=probe_chunk_size,
+            total_timeout_s=probe_total_timeout,
         )
+        agg_inc_probes: list[str] = []
+        agg_inc_reasons: list[str] = []
         for d in matched_decls:
             ps, pf = batch_probes[d.declName]
             findings.extend(pf)
             if ps.ran:
                 probe_summary = ps
+            for ip in ps.incomplete_probes:
+                agg_inc_probes.append(f"{d.declName}:{ip}")
+            agg_inc_reasons.extend(ps.incomplete_reasons)
+        if agg_inc_probes:
+            probe_summary = probe_summary.model_copy(
+                update={
+                    "probe_status": "incomplete",
+                    "incomplete_probes": list(dict.fromkeys(agg_inc_probes)),
+                    "incomplete_reasons": list(dict.fromkeys(agg_inc_reasons)),
+                }
+            )
 
     local_block_cache = block_cache if block_cache is not None else {}
     review_cone = _compute_project_review_cone(
@@ -473,7 +523,11 @@ def _audit_joint_roots(
             )
             findings.extend(llm_findings)
             if cache and cfg.use_cache:
-                cache.put(fp, llm_verdict)
+                cache.put(
+                    fp,
+                    llm_verdict,
+                    complete=(probe_summary.probe_status != "incomplete"),
+                )
 
     filtered_findings, suppressed_rules = apply_config_and_suppressions(
         decl_name=matched_decls[0].declName,
@@ -495,6 +549,8 @@ def _audit_joint_roots(
             blueprint_node_id=bp_node_id,
             local_defs=merged_defs,
             review_cone=review_cone,
+            probe_status=probe_summary.probe_status,
+            incomplete_probes=list(probe_summary.incomplete_probes),
             dynamic_probes=probe_summary,
             llm_verdict=llm_verdict,
             findings=filtered_findings,

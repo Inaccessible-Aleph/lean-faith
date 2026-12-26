@@ -31,6 +31,8 @@ class ProjectConfig:
     exclude_globs: list[str] = field(default_factory=list)
     enable_plausible: bool = True
     probe_timeout_s: float = 15.0
+    probe_chunk_size: int = 20
+    probe_total_timeout_s: float = 180.0
     custom_junk_rules: list[JunkValueRule] = field(default_factory=list)
     source_path: Path | None = None
 
@@ -83,6 +85,8 @@ def load_project_config(start_path: Path, explicit_config: Path | None = None) -
     excludes = [str(g).strip() for g in (paths_tbl.get("exclude") or []) if str(g).strip()]
     enable_plausible = bool(probes_tbl.get("enable_plausible", True))
     probe_timeout = float(probes_tbl.get("timeout_seconds", 15.0))
+    probe_chunk_size = max(1, int(probes_tbl.get("chunk_size", 20)))
+    probe_total_timeout = float(probes_tbl.get("total_timeout_seconds", 180.0))
 
     custom_junk: list[JunkValueRule] = []
     for entry in raw.get("junk_values") or []:
@@ -98,6 +102,8 @@ def load_project_config(start_path: Path, explicit_config: Path | None = None) -
         exclude_globs=excludes,
         enable_plausible=enable_plausible,
         probe_timeout_s=probe_timeout,
+        probe_chunk_size=probe_chunk_size,
+        probe_total_timeout_s=probe_total_timeout,
         custom_junk_rules=custom_junk,
         source_path=cfg_path,
     )

@@ -53,8 +53,8 @@ $ uvx lean-faith audit demo.lean
 | Layer | Mechanism | Cost | What It Catches |
 | --- | --- | --- | --- |
 | **Layer 0** | Zero-Mathlib Lean 4 metaprogramming ([Extract.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/lean_probe/Extract.lean): `runFrontend` + `importModules`, auto-cached native binary, multi-core parallel batching) + **Lean Compass Asymmetric Review-Cone Slicer** ([dep_slicer.py](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/dep_slicer.py)) + live **`verso-blueprint`** query (`lake exe vbp query metadata`) | 0 tokens | Exact kernel `Expr`, `Not`-safe binder decomposition, `Nat.sub`/`HDiv` operand extraction, transitive axiom audit, local `def` closure + `LocalDef_k` de-aliasing, asymmetric theorem proof-body pruning (`-94.5%` across 194 real projects), prioritized `key_local_defs` checklist, and Blueprint node attribution (`--blueprint-out`) |
-| **Layer 1** | 15 deterministic rules (`LSG001`–`LSG015`, mapped to **FormalRx SCI** taxonomy) backed by a **declarative Guard-Aware Junk-Value Registry** ([junk_registry.toml](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/junk_registry.toml), calibrated across 15,193 real Mathlib 4 theorems & extensible via `lean-faith.toml`) + **native Lean 4 IDE Linter** ([LeanFaithLinter.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/lean/LeanFaithLinter.lean)) + `LSG010` `@[csimp]`/`@[implemented_by]` TCB-expansion audit + optional `axiom-audit`, `SafeVerify` & **`lake comparator` (`nanoda`)** gates | 0 tokens | Unguarded `Nat.sub`, div-by-0, `sSup`/`tsum`, `Real.log`/`sqrt`, `deriv`/`fderiv`, `tprod`, Bochner `integral`, panicking `head!`/`get!`, `formal-conjectures` `sInf ∅ = 0` & misplaced `answer(...)` (`LSG015`), ghost binders, unused hyps, shadowed `def`s, untrusted axioms, and **`@[csimp]`/`@[implemented_by]` + `native_decide` axiom smuggling (`LSG010`)** |
-| **Layer 2** | Single-process batched `#print axioms` probes (`LSG201`–`LSG207`) + `.olean` `import` reuse + auto-detected `Plausible` (`LSG204`) + **`BEq+` & ShadowBench `SA-Pass` / `SA-Pass_soft` Engine (`lean-faith equiv --shadow`, `lean-faith shadow-gen`)** | 0 tokens | Vacuous premises (`LSG201`), pre-proof falsifiability (`LSG202`), no-hypothesis triviality (`LSG203`), Plausible shrunk counterexamples (`LSG204`), leave-one-out redundant hypotheses (`LSG205`), machine-proved reachable `Nat.sub`/div-by-0 traps (`LSG206`), PR statement weakening (`LSG207`), and continuous `SA-Pass_soft ∈ [0, 1]` shadow completeness |
+| **Layer 1** | 16 deterministic rules (`LSG001`–`LSG016`, mapped to **FormalRx SCI** taxonomy) backed by a **declarative Guard-Aware Junk-Value Registry** ([junk_registry.toml](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/junk_registry.toml), extensible via `lean-faith.toml`) + **native Lean 4 IDE Linter** ([LeanFaithLinter.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/lean/LeanFaithLinter.lean)) + `LSG010` `@[csimp]`/`@[implemented_by]` TCB-expansion audit + `LSG016` `autoImplicit` re-elaboration check + optional `axiom-audit`, `SafeVerify` & **`lake comparator` (`nanoda`)** gates | 0 tokens | Unconfirmed `Nat.sub` guards (per-site), div-by-0, `sSup`/`tsum`, `Real.log`/`sqrt`, `deriv`/`fderiv`, `tprod`, Bochner `integral`, panicking `head!`/`get!`, `formal-conjectures` `sInf ∅ = 0` & misplaced `answer(...)` (`LSG015`), **`autoImplicit`-introduced typo variables (`LSG016`)**, ghost binders, unused hyps, shadowed `def`s, untrusted axioms, and **`@[csimp]`/`@[implemented_by]` + `native_decide` axiom smuggling (`LSG010`)** |
+| **Layer 2** | Chunked, bisection-resilient `#print axioms` probes (`LSG201`–`LSG207`) + `.olean` / temp `.olean` `import` reuse + strict `INCOMPLETE` reporting (exit code `3`, never `PASS` on timeout/error) + per-site path-sensitive `Nat.sub` guard proof (`b ≤ a`) + literal-aware boundary falsification + auto-detected `Plausible` (`LSG204`) + **`BEq+` & ShadowBench `SA-Pass` / `SA-Pass_soft` Engine (`lean-faith equiv --shadow`, `lean-faith shadow-gen`)** | 0 tokens | Vacuous premises (`LSG201`), pre-proof falsifiability with extracted boundary literals (`LSG202`), no-hypothesis triviality (`LSG203`), Plausible shrunk counterexamples (`LSG204`), leave-one-out redundant hypotheses (`LSG205`), path-sensitive reachable `Nat.sub`/div-by-0 traps (`LSG206`), PR statement weakening (`LSG207`), and continuous `SA-Pass_soft ∈ [0, 1]` shadow completeness |
 | **Layer 3 + 3b** | **Provider-Agnostic Asymmetric 2-Call Hybrid** (OpenAI, DeepSeek, Anthropic, Gemini, OpenRouter, Ollama, `--base-url`) + **Multi-Root Joint Audit (`--roots`)** + **`FaithAlign` 3-State Abstention (`UNDECIDABLE` / `LSG304`)** + **Hardened Sandboxed Python Numerical Falsifier (`num_falsifier.py`)** + **Kernel Refutation Lifter (`--verify-witness`)** + **Minimal Correction L0–2 Re-Audit (`--suggest-fix`)** | On-demand (cached) | Contravariant quantifier-scope traps (`S-QuantifierScope`), model-erasing over-abstraction (`C-IncompleteFormalization`), unmentioned extra typeclass restrictions (`C-ExtraHypothesis`), context-gap abstention with exact `missing_context` retrieval targets (`LSG304`), deep analytic sign bugs, kernel-certified lifted refutations (`LSG301`), and L0–2 verified minimal signature diffs. |
 | **Coverage** | **`LeanTrail`-Inspired 5-State Paper/Blueprint Coverage Engine (`lean-faith coverage`)** | 0 tokens (optional `--llm`) | Maps every theorem/lemma/definition in a LaTeX paper or Verso Blueprint to `Formalized` / `Partial` / `Statement only` / `Blueprint only` / `Missing` + TCB/axiom taint (`LSG009`/`LSG010`), and exports a dependency-ordered **AI Agent Task Queue** (`--export-tasks tasks.json`). |
 
@@ -197,7 +197,7 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 
 | Rule ID | Layer | Default Severity | SCI Category | What It Detects |
 | --- | --- | --- | --- | --- |
-| `LSG001` | L1 Static | `warn` / `info` | `I-NatSubTruncation` | `Nat.sub` without (`warn`) or with (`info`) a `Nat` order guard in premises |
+| `LSG001` | L1 / L2 Kernel | `warn` | `I-NatSubTruncation` | Per-site `Nat.sub` guard (`b ≤ a`) not confirmed under local path context (`∀`/`→`/`∧`/`ite`/`dite`) via `omega`/`assumption`/`simp_all`; verified guarded sites emit no alert |
 | `LSG002` | L1 Static | `warn` | `I-TotalisedDivision` | Division without explicit nonzero/positivity denominator guard (`≠ 0`, `> 0`, `NeZero`) |
 | `LSG003` | L1 Registry | `high` / `info` | `C-MissingBoundedness` | `sSup`/`iSup`/`sInf`/`iInf`/`tsum` without `BddAbove`/`BddBelow`/`Summable`/`Finite` (`info` on complete lattices like `ENNReal`) |
 | `LSG004` | L1 Static | `high` | `S-UnusedQuantifierBinder` | Explicit non-`Prop` quantified variable never referenced anywhere in statement |
@@ -212,13 +212,15 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG013` | L1 Registry | `warn` | `C-MissingIntegrability` | Bochner/interval `MeasureTheory.integral` without `Integrable`/`ContinuousOn`/`MemLp` guard |
 | `LSG014` | L1 Registry | `warn` | `I-PanicDefaultValue` | Bang getters (`List.head!`, `List.get!`, `Array.get!`, `Option.get!`) without nonempty/bounds guard |
 | `LSG015` | L1 Static | `high` / `warn` | `S-MisplacedAnswerMacro` / `I-EmptySetInfZeroTrap` | `formal-conjectures` misplaced `answer(...)` macro inside quantifier/implication, or `sInf {...} = 0` on `ℝ` without `Nonempty`/`BddBelow` guard |
+| `LSG016` | L1 Static | `warn` | `S-AutoImplicitVariable` | Declaration relies on `autoImplicit`-introduced variable(s) (verified via `set_option autoImplicit false`; explicit `{α : Type}` and `variable` declarations do not trigger) |
+| `LSG900` | L2 Status | `warning` (SARIF) | `H-IncompleteProbeAudit` | Dynamic kernel probes timed out, hit `maxHeartbeats`, or failed to elaborate — marked `INCOMPLETE` across all reports and exits `3` unless `--allow-incomplete` |
 | `EXT-COMPARATOR` | External | `critical` | `H-IndependentKernelFailure` | External `lake comparator` / `nanoda` Rust independent kernel replay rejection (`--comparator-config`) |
 | `LSG201` | L2 Kernel | `critical` | `I-VacuousTruth` | Kernel proved premises imply `False` (`Not`-safe; skips legitimate `¬ P` / `→ False` theorems) |
 | `LSG202` | L2 Kernel | `critical` | `S-ProvablyFalse` | Kernel proved negation of a `sorry` stub (statement is provably false before proof search!) |
 | `LSG203` | L2 Kernel | `high` | `C-TrivialWithoutHyps` | Kernel proved conclusion directly after stripping all `Prop` hypotheses |
 | `LSG204` | L2 Kernel | `critical` | `S-CounterexampleFound` | `Plausible` QuickCheck found a shrunk concrete counterexample to a `sorry` stub |
 | `LSG205` | L2 Kernel | `warn` | `C-RedundantHypothesis` | Leave-one-out ablation proved conclusion still follows after dropping a hypothesis |
-| `LSG206` | L2 Kernel | `high` | `I-ReachableTruncationTrap` | Kernel proved `Nat.sub` underflow (`a < b`) or `denom = 0` is reachable under the theorem's own premises |
+| `LSG206` | L2 Kernel | `high` | `I-ReachableTruncationTrap` | Kernel proved `Nat.sub` underflow (`a < b`) or `denom = 0` is reachable under the theorem's premises **and** local path conditions (`ite`/`dite`/`∧`) |
 | `LSG207` | L2 Kernel | `critical` / `high` | `S-StatementWeakening` | `lean-faith diff` proved `HEAD` statement is strictly `WEAKER` or `SEPARATED` from `BASE` |
 | `LSG301` | L3 Witness | `critical` | FormalRx SCI | LLM semantic divergence with Lean 4 kernel-verified counterexample witness |
 | `LSG302` | L3 / L3b | `high` / `warn` | FormalRx SCI | Concrete witness-backed or sandbox-converged numerical semantic divergence |
@@ -241,6 +243,8 @@ exclude = ["Archive/**", "Scratch/**"]
 [probes]
 enable_plausible = true
 timeout_seconds = 15
+chunk_size = 20
+total_timeout_seconds = 180
 
 # Optional: add custom domain-specific Guard-Aware junk-value rules
 [[junk_values]]
@@ -276,36 +280,47 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
     post-pr-comment: "true"   # Upsert PR summary comment with fix suggestions & review cone
     numeric-check: "false"    # Keep false on untrusted external PRs
     fail-on: critical
+    allow-incomplete: "false" # Default false: exit code 3 if any probe times out or fails to elaborate
 ```
 
-**Outputs**: Terminal table, JSON, SARIF 2.1.0, GitHub PR Markdown with one-click `suggestion` blocks & Lean Compass review-cone checklist, interactive HTML dashboard (`--html-out`), and `verso-blueprint` node-grouped JSON export (`--blueprint-out`).
+**CLI Exit Codes**: `0` = clean (or below `--fail-on` and complete), `1` = findings met `--fail-on`, `2` = fatal extraction/CLI error, `3` = `INCOMPLETE` audit (probe timeout / `maxHeartbeats` / elaboration error / partial file failure when `--fail-on != none`, overrideable with `--allow-incomplete` or enforced via `--fail-on-incomplete`).
+
+**Outputs**: Terminal table, JSON, SARIF 2.1.0 (`LSG900` for incomplete probes), GitHub PR Markdown with one-click `suggestion` blocks & Lean Compass review-cone checklist, interactive HTML dashboard (`--html-out`), and `verso-blueprint` node-grouped JSON export (`--blueprint-out`).
 
 ---
 
-## Reproducible Benchmarks & Real-World Stress Tests
+## Reproducible Benchmarks & Calibration Disclosure
 
-### 1. Semantic Misformalization Benchmarks (All Complete 0-Error Runs)
+### 1. Semantic Misformalization Benchmarks (With Trivial Baselines & 95% Bootstrap CIs)
 
-| Suite | Backend / Mode | Cases (0 Errors) | Accuracy | Precision | Recall | F1 | FP Rate | Avg Tokens / Case |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `seed_v0` (offline regression) | Layers 0–2 (**0 tokens**) | **26 / 26** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.0%** | **0** |
-| **Held-Out Public Suite (`seed=2026`)** | **OpenAI** (`gpt-5.4-mini` + `gpt-5.5`) + Dep Slicer + L3b | **50 / 50** | **98.0%** | **96.3%** | **100.0%** | **98.1%** | **4.2%** | 10,386 |
-| **Held-Out Public Suite (`seed=2026`)** | **DeepSeek** (`deepseek-chat` + `deepseek-reasoner`) + Dep Slicer + L3b | **50 / 50** | **90.0%** | **100.0%** | **80.8%** | **89.4%** | **0.0%** | 15,614 |
-| **Full `MechMath/LeanReviewBench` (`v1.0.0`, binary)** | **DeepSeek** (`deepseek-chat` + `deepseek-reasoner`) + Lean Compass | **197 / 197** | **74.6%** | **83.7%** | **70.7%** | **76.6%** | 19.8% | 20,341 |
-| **Full `MechMath/LeanReviewBench` (`v1.1.2`, 3-state overall)** | **DeepSeek** (`FaithAlign` `UNDECIDABLE` = non-flag; 19.8% abstention) | **197 / 197** | **72.6%** | **86.0%** | **63.8%** | **73.3%** | **14.8%** | 20,385 |
-| ↳ **`v1.1.2` Selective on Decided Cases** _(80.2% coverage)_ | **DeepSeek** (excluding 39 `UNDECIDABLE` context-gap items) | **158 / 158** | **80.4%** | **86.0%** | **79.6%** | **82.7%** | 18.5% | — |
-| _Reference: `LeanReviewBench` paper baseline_ | _GPT-6.1 Sol (proprietary frontier)_ | _197 / 197_ | _82.7%_ | — | — | _84.4%_ | — | — |
+Every dataset below is reported alongside its **all-misaligned** and **all-aligned** trivial baselines and deterministic 2,000-resample 95% bootstrap confidence intervals computed strictly from saved 0-error JSON runs (`benchmarks/results/`). Unrun cells are left blank (`—`).
 
-_Full 197-case `LeanReviewBench` `v1.1.2` breakdown (0 errors): enabling `FaithAlign` 3-state abstention (`UNDECIDABLE`, `39 / 197 = 19.8%`: 16 aligned, 23 misformalized) cuts overall FP rate from **19.8% → 14.8%**, raises precision from **83.7% → 86.0%**, and achieves **80.4% accuracy / 82.7% F1** on the 158 decided cases while surfacing exact `missing_context` symbols on opaque `type_of%` / unexpanded external predicates for Agent retrieval._
+| Suite | Backend / Mode | Cases (0 Errors) | Accuracy (95% CI) | Precision | Recall | F1 (95% CI) | FP Rate | Trivial Baselines (`all_mis` / `all_ok`) | Avg Tokens |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| `seed_v0` _(ablation: static only)_ | Layer 1 static only (**0 tokens**) | **26 / 26** | 80.8% `[65.4, 96.2]` | 86.7% | 81.3% | 83.9% `[69.0, 95.7]` | 20.0% | `all_mis`: 61.5% Acc / 76.2% F1 · `all_ok`: 38.5% Acc | **0** |
+| `seed_v0` _(ablation: static + kernel)_ | Layers 0–2 (**0 tokens**) | **26 / 26** | **100.0%** `[100.0, 100.0]` | **100.0%** | **100.0%** | **100.0%** `[100.0, 100.0]` | **0.0%** | `all_mis`: 61.5% Acc / 76.2% F1 · `all_ok`: 38.5% Acc | **0** |
+| `seed_v0` _(ablation: + LLM)_ | Layers 0–3 | _not run_ | — | — | — | — | — | `all_mis`: 61.5% Acc / 76.2% F1 · `all_ok`: 38.5% Acc | — |
+| **Held-Out Public Suite (`seed=2026`)** | **OpenAI** (`gpt-5.4-mini` + `gpt-5.5`) + Dep Slicer + L3b | **50 / 50** | **98.0%** `[94.0, 100.0]` | **96.3%** | **100.0%** | **98.1%** `[93.3, 100.0]` | **4.2%** | `all_mis`: 52.0% Acc / 68.4% F1 · `all_ok`: 48.0% Acc | 10,386 |
+| **Held-Out Public Suite (`seed=2026`)** | **DeepSeek** (`deepseek-chat` + `deepseek-reasoner`) + Dep Slicer + L3b | **50 / 50** | **90.0%** `[82.0, 98.0]` | **100.0%** | **80.8%** | **89.4%** `[78.8, 97.8]` | **0.0%** | `all_mis`: 52.0% Acc / 68.4% F1 · `all_ok`: 48.0% Acc | 15,614 |
+| **Full `MechMath/LeanReviewBench` (`v1.0.0`, binary)** | **DeepSeek** (`deepseek-chat` + `deepseek-reasoner`) + Lean Compass | **197 / 197** | **74.6%** `[68.5, 80.7]` | **83.7%** | **70.7%** | **76.6%** `[70.1, 82.5]` | 19.8% | `all_mis`: 58.9% Acc / 74.1% F1 · `all_ok`: 41.1% Acc | 20,341 |
+| **Full `MechMath/LeanReviewBench` (`v1.1.2`, 3-state overall)** | **DeepSeek** (`FaithAlign` `UNDECIDABLE` = non-flag; 19.8% abstention) | **197 / 197** | **72.6%** `[66.5, 78.7]` | **86.0%** | **63.8%** | **73.3%** `[66.7, 79.6]` | **14.8%** | `all_mis`: 58.9% Acc / 74.1% F1 · `all_ok`: 41.1% Acc | 20,385 |
+| ↳ **`v1.1.2` Selective on Decided Cases** _(80.2% coverage)_ | **DeepSeek** (excluding 39 `UNDECIDABLE` context-gap items) | **158 / 158** | **80.4%** `[74.1, 86.1]` | **86.0%** | **79.6%** | **82.7%** `[76.4, 88.3]` | 18.5% | `all_mis`: 58.9% Acc / 74.1% F1 · `all_ok`: 41.1% Acc | — |
+| _Reference: `LeanReviewBench` paper (`arXiv:2611.30361`)_ | _GPT-6.1 Sol (paper reports 110 mis / 87 aligned → `all_mis` 55.8% Acc / 71.7% F1)_ | _197 / 197_ | _82.7%_ | — | — | _84.4%_ | — | _`all_mis`: 55.8% Acc / 71.7% F1 · `all_ok`: 44.2% Acc_ | — |
 
-### 2. Real-World Large-Corpus False-Positive Stress Tests (18,025 Production Theorems · 0 Tokens)
+_Notes on comparability & honest interpretation:_
+- _Our local `MechMath/LeanReviewBench` clone's `index.csv` labels 116 misaligned / 81 aligned (`all_misaligned`: 58.9% Acc / 74.1% F1), whereas the paper reports 110 misaligned / 87 aligned (`all_misaligned`: 55.8% Acc / 71.7% F1). On `v1.1.2` overall (`n = 197`), penalizing all 39 `UNDECIDABLE` abstentions as FN yields 73.3% F1 (`[66.7, 79.6]`), which overlaps the `all_misaligned` F1 baseline (74.1%); on the 158 decided cases (`80.2%` coverage), selective F1 rises to 82.7% (`[76.4, 88.3]`)._
+- _Static-only and static+kernel ablations on `Held-Out 50` and `LeanReviewBench 197`, as well as project-grouped `--split test` LLM runs, have not yet been executed and are intentionally left blank rather than estimated._
 
-| Production Lean 4 / Mathlib 4 Corpus | Method | Theorems | `CRITICAL` | `HIGH+` | `WARN+` | Key Signal Breakdown |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| **Lean 4.34.1 Standard Library** _(7 core modules)_ | Kernel `Extract.lean --mode olean` (`LSG001`–`LSG014`) | **2,832** | **0 (0.00%)** | **1 (0.04%)** | **118 (4.17%)** | `LSG005`: 0, `LSG009`: 0, `LSG010`: 0 _(outside `Nat.Basic`/`Nat.Div`: `WARN+ 1.26%`)_ |
-| **`google-deepmind/formal-conjectures`** _(2,437 Mathlib 4 files)_ | Calibrated Guard-Aware Registry (`LSG003`/`007`/`011`–`014`) | **12,028** | **0 (0.00%)** | **104 (0.86%)** | **339 (2.82%)** | `LSG007`: 1.98%, `LSG003`: 0.86%, `LSG013`: 0.11%, `LSG011`: 0.04%, `LSG012`: 0.00% |
-| **`MechMath/LeanReviewBench`** _(197 real Mathlib 4 projects)_ | Calibrated Guard-Aware Registry (`LSG003`/`007`/`011`–`014`) | **3,165** | **0 (0.00%)** | **2 (0.06%)** | **47 (1.48%)** | `LSG011`: 0.82%, `LSG007`: 0.32%, `LSG013`: 0.32%, `LSG003`: 0.06% |
-| **Combined Production Corpora** | **0-Token Offline Rules** | **18,025** | **0 (0.00%)** | **107 (0.59%)** | **504 (2.80%)** | **`fail-on: critical` yields 0.00% FP across 18,025 production theorems** |
+### 2. Rule-Calibration Corpora vs. Independent False-Positive Evaluation (Disclosure)
+
+> **Important Calibration Disclosure:** `google-deepmind/formal-conjectures` (12,028 theorems) and `MechMath/LeanReviewBench` (3,165 theorems) were **used during `v1.0.0` / `v1.1.0` development to calibrate `junk_registry.toml` guard patterns** (e.g., `Real.log` `atTop`/`PNat` guards, `sInf`/`ENNReal` guards). Therefore, the post-calibration hit rates below are **in-sample calibration diagnostics, NOT independent held-out false-positive rates**. An independent, uncalibrated Mathlib 4 held-out corpus stress test has not yet been run (left blank below).
+
+| Lean 4 / Mathlib 4 Corpus | Role | Method | Theorems | `CRITICAL` | `HIGH+` | `WARN+` | Key Signal Breakdown |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Lean 4.34.1 Standard Library** _(7 core modules)_ | In-development check | Kernel `Extract.lean --mode olean` (`LSG001`–`LSG014`, pre-`LSG016`) | **2,832** | **0 (0.00%)** | **1 (0.04%)** | **118 (4.17%)** | `LSG005`: 0, `LSG009`: 0, `LSG010`: 0 _(outside `Nat.Basic`/`Nat.Div`: `WARN+ 1.26%`)_ |
+| **`google-deepmind/formal-conjectures`** _(2,437 files)_ | **Calibration corpus** _(used to tune `junk_registry.toml`)_ | Guard-Aware Registry (`LSG003`/`007`/`011`–`014`) | **12,028** | **0 (0.00%)** | **104 (0.86%)** | **339 (2.82%)** | `LSG007`: 1.98%, `LSG003`: 0.86%, `LSG013`: 0.11%, `LSG011`: 0.04%, `LSG012`: 0.00% |
+| **`MechMath/LeanReviewBench`** _(197 projects)_ | **Calibration corpus** _(used to tune `junk_registry.toml` & dep slicer)_ | Guard-Aware Registry (`LSG003`/`007`/`011`–`014`) | **3,165** | **0 (0.00%)** | **2 (0.06%)** | **47 (1.48%)** | `LSG011`: 0.82%, `LSG007`: 0.32%, `LSG013`: 0.32%, `LSG003`: 0.06% |
+| **Independent Held-Out Mathlib 4 Corpus** | **Held-out FP evaluation** | _Not yet run_ | — | — | — | — | _Pending independent corpus run (not calibrated on)_ |
 
 ### 3. Lean Compass Asymmetric Review-Cone Compression (194 Real Lean 4 Projects · 0 Tokens)
 
@@ -332,11 +347,11 @@ Evaluated across 30 true Lean 4 reference theorems (15 structurally distinct equ
 | **Mean `SA-Pass_soft` on Misaligned Mutants (`n = 15`)** | **0.561** |
 
 ```bash
-# Reproduce all benchmarks locally
+# Reproduce benchmarks locally (including layer ablation & zero-leakage project splits)
 uv sync --extra bench
-uv run lean-faith bench --dataset seed
-uv run lean-faith bench --dataset mixed --limit 50 --seed 2026 --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner
-uv run lean-faith bench --dataset leanreviewbench --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner --workers 16 --checkpoint lrb197.jsonl
+uv run lean-faith bench --dataset seed --ablation all
+uv run lean-faith bench --dataset mixed --limit 50 --seed 2026 --split test --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner
+uv run lean-faith bench --dataset leanreviewbench --split test --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner --workers 16 --checkpoint lrb197.jsonl
 ```
 
 ---

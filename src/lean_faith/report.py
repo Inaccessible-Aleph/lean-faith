@@ -36,6 +36,8 @@ def render_terminal(report: AuditReport, console: Console | None = None) -> None
     )
     if report.skipped_unchanged_decls:
         header += f" | Skipped unchanged: {report.skipped_unchanged_decls}"
+    if report.incomplete_count:
+        header += f" | [bold magenta]Incomplete: {report.incomplete_count}[/bold magenta]"
     if report.lean_version:
         header += f" | Lean: {report.lean_version}"
     console.print(Panel(header, expand=False))
@@ -59,12 +61,20 @@ def render_terminal(report: AuditReport, console: Console | None = None) -> None
 
     for r in report.results:
         sev = r.max_severity
+        is_inc = r.probe_status == "incomplete"
         if sev is None:
-            risk_str = "[green]PASS[/green]"
+            risk_str = "[bold magenta]INCOMPLETE[/bold magenta]" if is_inc else "[green]PASS[/green]"
         else:
-            risk_str = f"[{_SEV_STYLE[sev]}]{sev.value.upper()}[/{_SEV_STYLE[sev]}]"
+            inc_tag = " [bold magenta](INCOMPLETE)[/bold magenta]" if is_inc else ""
+            risk_str = f"[{_SEV_STYLE[sev]}]{sev.value.upper()}[/{_SEV_STYLE[sev]}]{inc_tag}"
 
         notes: list[str] = []
+        if is_inc:
+            inc_list = ", ".join(r.incomplete_probes) or "unknown"
+            reasons = ", ".join(r.dynamic_probes.incomplete_reasons) or "incomplete"
+            notes.append(
+                f"[bold magenta][INCOMPLETE][/bold magenta] Probes unfinished: {inc_list} ({reasons})"
+            )
         if r.diff_equivalence is not None:
             notes.append(f"[bold blue][DIFF-EQUIV: {r.diff_equivalence.relation}][/bold blue] {r.diff_equivalence.note}")
         for f in r.findings:
@@ -98,13 +108,23 @@ def render_terminal(report: AuditReport, console: Console | None = None) -> None
 
 def render_markdown(report: AuditReport) -> str:
     """Render a concise GitHub PR comment Markdown summary with native `suggestion` blocks."""
+    if report.max_severity is not None:
+        highest_label = (
+            f"{report.max_severity.value.upper()} (INCOMPLETE)"
+            if report.has_incomplete
+            else report.max_severity.value.upper()
+        )
+    else:
+        highest_label = "INCOMPLETE" if report.has_incomplete else "PASS"
+
     lines = [
         "<!-- lean-faith-report -->",
         f"## `lean-faith` Semantic Specification Audit (`{report.target}`)",
         "",
         f"- **Declarations audited**: {len(report.results)}",
         f"- **Skipped unchanged (proof-only edits)**: `{report.skipped_unchanged_decls}`",
-        f"- **Highest risk**: `{(report.max_severity.value.upper() if report.max_severity else 'PASS')}`",
+        f"- **Incomplete declarations**: `{report.incomplete_count}`",
+        f"- **Highest risk**: `{highest_label}`",
         f"- **Total LLM tokens**: `{report.total_tokens}`",
         "",
     ]
@@ -130,8 +150,15 @@ def render_markdown(report: AuditReport) -> str:
         "| --- | --- | --- | --- |",
     ])
     for r in report.results:
-        risk = r.max_severity.value.upper() if r.max_severity else "PASS"
+        is_inc = r.probe_status == "incomplete"
+        if r.max_severity is not None:
+            risk = f"{r.max_severity.value.upper()} (INCOMPLETE)" if is_inc else r.max_severity.value.upper()
+        else:
+            risk = "INCOMPLETE" if is_inc else "PASS"
         summary_items: list[str] = []
+        if is_inc:
+            inc_list = ", ".join(r.incomplete_probes) or "unknown"
+            summary_items.append(f"**INCOMPLETE**: probes did not finish (`{inc_list}`)")
         if r.diff_equivalence is not None:
             summary_items.append(f"`[DIFF: {r.diff_equivalence.relation}]`")
         for f in r.findings:
@@ -207,6 +234,47 @@ def render_sarif(report: AuditReport) -> str:
     results_list: list[dict[str, Any]] = []
 
     for r in report.results:
+        if r.probe_status == "incomplete":
+            if "LSG900" not in rules_map:
+                rules_map["LSG900"] = {
+                    "id": "LSG900",
+                    "name": "IncompleteProbeAudit",
+                    "shortDescription": {"text": "Dynamic kernel probes did not complete"},
+                    "fullDescription": {
+                        "text": (
+                            "One or more Layer 2 kernel probes timed out, hit maxHeartbeats, "
+                            "or failed to elaborate. Unchecked declarations are never treated as PASS."
+                        )
+                    },
+                    "properties": {"sci_dimension": "H", "layer": "L2-probe"},
+                }
+            inc_list = ", ".join(r.incomplete_probes) or "unknown"
+            reasons = ", ".join(r.dynamic_probes.incomplete_reasons) or "incomplete"
+            results_list.append(
+                {
+                    "ruleId": "LSG900",
+                    "level": "warning",
+                    "message": {
+                        "text": (
+                            f"[{r.decl_name}] INCOMPLETE: dynamic probes did not complete "
+                            f"({inc_list}; reasons: {reasons})."
+                        )
+                    },
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {"uri": r.file_path.replace("\\", "/")},
+                            }
+                        }
+                    ],
+                    "properties": {
+                        "declaration": r.decl_name,
+                        "probe_status": "incomplete",
+                        "incomplete_probes": r.incomplete_probes,
+                        "fingerprint": r.fingerprint,
+                    },
+                }
+            )
         for f in r.findings:
             if f.rule_id not in rules_map:
                 rules_map[f.rule_id] = {
@@ -265,11 +333,23 @@ def render_sarif(report: AuditReport) -> str:
 def render_html(report: AuditReport) -> str:
     """Render a zero-dependency interactive HTML audit dashboard."""
     cards: list[str] = []
-    counts = {"critical": 0, "high": 0, "warn": 0, "info": 0, "pass": 0}
+    counts = {"critical": 0, "high": 0, "warn": 0, "info": 0, "incomplete": 0, "pass": 0}
     for r in report.results:
-        sev_key = r.max_severity.value if r.max_severity else "pass"
+        is_inc = r.probe_status == "incomplete"
+        if r.max_severity is not None:
+            sev_key = r.max_severity.value
+        else:
+            sev_key = "incomplete" if is_inc else "pass"
         counts[sev_key] += 1
         findings_html = ""
+        if is_inc:
+            inc_list = html.escape(", ".join(r.incomplete_probes) or "unknown")
+            reasons = html.escape(", ".join(r.dynamic_probes.incomplete_reasons) or "incomplete")
+            findings_html += (
+                f'<div class="finding sev-incomplete">'
+                f'<strong>INCOMPLETE</strong> — Dynamic probes did not complete: '
+                f'<code>{inc_list}</code> ({reasons})</div>'
+            )
         for f in r.findings:
             badge = '<span class="badge kernel">MACHINE_VERIFIED</span>' if f.machine_verified else ""
             ev = f'<div class="ev">{html.escape(f.evidence)}</div>' if f.evidence else ""
@@ -332,6 +412,8 @@ def render_html(report: AuditReport) -> str:
                 f'(-{c.compression_ratio * 100:.0f}%)</span>'
             )
         meta_pills.append(f'<span class="pill sev-{sev_key}">{sev_key.upper()}</span>')
+        if is_inc and sev_key != "incomplete":
+            meta_pills.append('<span class="pill sev-incomplete">INCOMPLETE</span>')
 
         cards.append(
             f'<section class="card" data-sev="{sev_key}">'
@@ -349,7 +431,7 @@ def render_html(report: AuditReport) -> str:
 <title>lean-faith Audit Report — {html.escape(report.target)}</title>
 <style>
 :root {{ --bg:#0d1117; --card:#161b22; --fg:#e6edf3; --muted:#8b949e; --border:#30363d;
-        --crit:#f85149; --high:#ff7b72; --warn:#d29922; --info:#58a6ff; --pass:#3fb950; --kern:#bc8cff; }}
+        --crit:#f85149; --high:#ff7b72; --warn:#d29922; --info:#58a6ff; --inc:#d2a8ff; --pass:#3fb950; --kern:#bc8cff; }}
 body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--fg); padding:24px; }}
 .wrap {{ max-width:1040px; margin:0 auto; }}
 header {{ display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:1px solid var(--border); padding-bottom:16px; margin-bottom:20px; }}
@@ -364,6 +446,7 @@ header {{ display:flex; justify-content:space-between; align-items:center; flex-
 .pill.sev-critical {{ color:var(--crit); border-color:var(--crit); }}
 .pill.sev-high {{ color:var(--high); border-color:var(--high); }}
 .pill.sev-warn {{ color:var(--warn); border-color:var(--warn); }}
+.pill.sev-incomplete {{ color:var(--inc); border-color:var(--inc); }}
 .pill.sev-pass {{ color:var(--pass); border-color:var(--pass); }}
 .pill.bp {{ color:var(--info); border-color:var(--info); }}
 .pill.cone {{ color:var(--kern); border-color:var(--kern); }}
@@ -372,6 +455,7 @@ header {{ display:flex; justify-content:space-between; align-items:center; flex-
 .finding.sev-high {{ border-left-color:var(--high); }}
 .finding.sev-warn {{ border-left-color:var(--warn); }}
 .finding.sev-info {{ border-left-color:var(--info); }}
+.finding.sev-incomplete {{ border-left-color:var(--inc); color:var(--inc); }}
 .finding.sev-pass {{ border-left-color:var(--pass); color:var(--pass); }}
 .badge.kernel {{ background:rgba(188,140,255,.15); color:var(--kern); padding:1px 6px; border-radius:4px; font-size:11px; }}
 .sci {{ color:var(--muted); font-family:ui-monospace,monospace; font-size:12px; }}
@@ -392,6 +476,7 @@ header {{ display:flex; justify-content:space-between; align-items:center; flex-
   <button class="filter-btn" onclick="filterCards('critical',this)">Critical ({counts['critical']})</button>
   <button class="filter-btn" onclick="filterCards('high',this)">High ({counts['high']})</button>
   <button class="filter-btn" onclick="filterCards('warn',this)">Warn ({counts['warn']})</button>
+  <button class="filter-btn" onclick="filterCards('incomplete',this)">Incomplete ({counts['incomplete']})</button>
   <button class="filter-btn" onclick="filterCards('pass',this)">Pass ({counts['pass']})</button>
 </div>
 {"".join(cards)}
@@ -442,7 +527,13 @@ def render_blueprint_summary(
             "decl_name": r.decl_name,
             "file_path": r.file_path,
             "lifecycle_stage": r.lifecycle_stage,
-            "max_severity": r.max_severity.value if r.max_severity else "pass",
+            "probe_status": r.probe_status,
+            "incomplete_probes": list(r.incomplete_probes),
+            "max_severity": (
+                r.max_severity.value
+                if r.max_severity
+                else ("incomplete" if r.probe_status == "incomplete" else "pass")
+            ),
             "finding_rules": [f.rule_id for f in r.findings],
             "review_cone_compression": (
                 r.review_cone.compression_ratio if r.review_cone else None
@@ -456,10 +547,11 @@ def render_blueprint_summary(
         bp = nodes_by_id.get(nid)
         sevs = [d.max_severity for d in decls if d.max_severity is not None]
         max_sev = max(sevs, key=lambda s: s.rank()) if sevs else None
+        any_inc = any(d.probe_status == "incomplete" for d in decls)
         if not decls:
             status = "UNAUDITED"
         elif max_sev is None:
-            status = "PASS"
+            status = "INCOMPLETE" if any_inc else "PASS"
             audited_nodes += 1
         elif max_sev.rank() >= Severity.HIGH.rank():
             status = "FAIL"
@@ -477,7 +569,11 @@ def render_blueprint_summary(
                 "uses": list(bp.uses) if bp else [],
                 "declared_lean_decls": list(bp.lean_decls) if bp else [d.decl_name for d in decls],
                 "status": status,
-                "max_severity": max_sev.value if max_sev else ("unaudited" if not decls else "pass"),
+                "max_severity": (
+                    max_sev.value
+                    if max_sev
+                    else ("unaudited" if not decls else ("incomplete" if any_inc else "pass"))
+                ),
                 "finding_count": sum(len(d.findings) for d in decls),
                 "declarations": [_decl_entry(d) for d in decls],
             }

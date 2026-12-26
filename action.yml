@@ -73,6 +73,10 @@ inputs:
     description: "Minimum severity to exit non-zero: none, warn, high, critical."
     required: false
     default: "critical"
+  allow-incomplete:
+    description: "Allow exit 0 when Layer 2 probes are incomplete (default false: exit code 3 when fail-on != none)."
+    required: false
+    default: "false"
 
 outputs:
   sarif-file:
@@ -137,6 +141,9 @@ runs:
           ARGS+=(--markdown-out "${{ inputs.markdown-output }}")
         fi
         ARGS+=(--fail-on "${{ inputs.fail-on }}")
+        if [ "${{ inputs.allow-incomplete }}" = "true" ]; then
+          ARGS+=(--allow-incomplete)
+        fi
         uv run --from "${{ github.action_path }}" lean-faith "$CMD" "${ARGS[@]}"
 
     - name: Post or update PR summary comment (with fix suggestions & review cone)

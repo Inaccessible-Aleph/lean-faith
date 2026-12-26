@@ -47,6 +47,9 @@ class NatSubSignal(BaseModel):
     lhsPretty: str
     rhsPretty: str
     exprPretty: str
+    pathConds: list[str] = Field(default_factory=list)
+    localBinders: list[BinderInfoIR] = Field(default_factory=list)
+    fromLocalDef: bool = False
 
 
 class DivSignal(BaseModel):
@@ -74,7 +77,6 @@ class AstSignals(BaseModel):
     suspiciousCoercions: list[str] = Field(default_factory=list)
     unusedTypeBinders: list[str] = Field(default_factory=list)
     unusedProofHyps: list[str] = Field(default_factory=list)
-    hasNatOrderGuard: bool = False
     conclusionIsNatNonneg: bool = False
     conclusionIsTautology: bool = False
     untrustedAxioms: list[str] = Field(default_factory=list)
@@ -85,6 +87,7 @@ class AstSignals(BaseModel):
     localExternDecls: list[str] = Field(default_factory=list)
     unsafeDecls: list[str] = Field(default_factory=list)
     csimpSmuggledAxioms: list[str] = Field(default_factory=list)
+    autoImplicitVars: list[str] = Field(default_factory=list)
 
 
 class DeclIR(BaseModel):
@@ -130,6 +133,9 @@ class DynamicProbeSummary(BaseModel):
     ran: bool = False
     batched: bool = False
     used_olean_import: bool = False
+    probe_status: Literal["complete", "incomplete", "skipped"] = "skipped"
+    incomplete_probes: list[str] = Field(default_factory=list)
+    incomplete_reasons: list[str] = Field(default_factory=list)
     vacuity_checked: bool = False
     premises_contradictory: bool = False
     falsifiability_checked: bool = False
@@ -235,6 +241,8 @@ class DeclAuditResult(BaseModel):
     blueprint_node_id: str | None = None
     local_defs: list[LocalDefIR] = Field(default_factory=list)
     review_cone: ReviewConeSummary | None = None
+    probe_status: Literal["complete", "incomplete", "skipped"] = "skipped"
+    incomplete_probes: list[str] = Field(default_factory=list)
     dynamic_probes: DynamicProbeSummary = Field(default_factory=DynamicProbeSummary)
     diff_equivalence: EquivalenceResult | None = None
     llm_verdict: LLMVerdict = Field(default_factory=LLMVerdict)
@@ -271,6 +279,14 @@ class AuditReport(BaseModel):
         if not sevs:
             return None
         return max(sevs, key=lambda s: s.rank())
+
+    @property
+    def incomplete_count(self) -> int:
+        return sum(1 for r in self.results if r.probe_status == "incomplete")
+
+    @property
+    def has_incomplete(self) -> bool:
+        return self.incomplete_count > 0 or bool(self.errors)
 
 
 def _normalize_ws(text: str) -> str:
