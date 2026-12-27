@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from importlib import resources
 from pathlib import Path
 from typing import Annotated
 
@@ -27,6 +28,23 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _resolve_seed_cases_dir() -> Path | None:
+    """Locate the 26-case seed benchmark directory from CWD, editable repo, or installed wheel."""
+    candidates = [
+        Path("benchmarks/seed_cases"),
+        Path(__file__).resolve().parents[2] / "benchmarks" / "seed_cases",
+    ]
+    try:
+        pkg_seed = Path(str(resources.files("lean_faith").joinpath("_seed_cases")))
+        candidates.append(pkg_seed)
+    except Exception:
+        pass
+    for c in candidates:
+        if c.is_dir() and (c / "manifest.json").is_file():
+            return c
+    return None
 
 
 def _parse_fail_on(value: str) -> Severity | None:
@@ -143,6 +161,10 @@ def audit(
             help="Exit code 3 when any probe or file audit is incomplete (default: enabled whenever --fail-on != none).",
         ),
     ] = None,
+    no_inline_ignore: Annotated[bool, typer.Option("--no-inline-ignore", help="Ignore all `-- lean-faith: ignore*` inline comments.")] = False,
+    no_repo_config: Annotated[bool, typer.Option("--no-repo-config", help="Ignore auto-discovered repository `lean-faith.toml` (only honor explicit `--config`).")] = False,
+    allow_empty: Annotated[bool, typer.Option("--allow-empty", help="Allow exit code 0 when a target directory contains zero `.lean` files.")] = False,
+    strict: Annotated[bool, typer.Option("--strict", help="CI gate strict mode: enables `--no-inline-ignore`, `--no-repo-config`, and fails on empty targets.")] = False,
     quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal table output.")] = False,
 ) -> None:
     """Audit Lean 4 declarations for vacuity, trap reachability, axiom purity, and semantic drift."""
@@ -177,6 +199,10 @@ def audit(
         comparator_config=comparator_config,
         comparator_paranoid=comparator_paranoid,
         use_cache=not no_cache,
+        ignore_inline_suppressions=no_inline_ignore or strict,
+        ignore_repo_config=no_repo_config or strict,
+        allow_empty=allow_empty,
+        strict=strict,
     )
     report = audit_path(target, cfg)
     _write_outputs(
@@ -230,6 +256,9 @@ def diff(
             help="Exit code 3 when any probe or file audit is incomplete (default: enabled whenever --fail-on != none).",
         ),
     ] = None,
+    no_inline_ignore: Annotated[bool, typer.Option("--no-inline-ignore", help="Ignore all `-- lean-faith: ignore*` inline comments.")] = False,
+    no_repo_config: Annotated[bool, typer.Option("--no-repo-config", help="Ignore repository `lean-faith.toml` (only honor explicit `--config`).")] = False,
+    strict: Annotated[bool, typer.Option("--strict", help="CI gate strict mode: enables `--no-inline-ignore` and `--no-repo-config`.")] = False,
     quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal output.")] = False,
 ) -> None:
     """Incrementally audit changed declarations since `--base` (with BASE-vs-HEAD equivalence check)."""
@@ -256,6 +285,9 @@ def diff(
         suggest_fix=suggest_fix,
         comparator_config=comparator_config,
         comparator_paranoid=comparator_paranoid,
+        ignore_inline_suppressions=no_inline_ignore or strict,
+        ignore_repo_config=no_repo_config or strict,
+        strict=strict,
     )
     report = audit_git_diff(base, repo.resolve(), cfg)
     _write_outputs(
@@ -440,7 +472,13 @@ def bench(
 
     abl_norm = ablation.strip().lower()
     if dataset == "seed":
-        seed_dir = Path("benchmarks/seed_cases")
+        seed_dir = _resolve_seed_cases_dir()
+        if seed_dir is None:
+            console.print(
+                "[bold red]Seed benchmark directory not found.[/bold red] "
+                "Run from a lean-faith checkout or reinstall a lean-faith wheel containing bundled seed cases."
+            )
+            raise typer.Exit(code=2)
         if abl_norm == "all":
             modes = ["static", "kernel"] + ([] if no_llm else ["llm"])
             ablation_runs: dict[str, dict] = {}

@@ -40,6 +40,7 @@ structure LocalDefIR where
   prettyType : String
   prettyBody : String
   shadowsStandard : Bool
+  structureFields : Array String := #[]
   deriving ToJson
 
 structure AstSignals where
@@ -68,6 +69,7 @@ structure DeclIR where
   schemaVersion : String
   declName : String
   kind : String
+  isPrivate : Bool := false
   usesSorry : Bool
   axiomsUsed : Array String
   docstring : Option String
@@ -92,6 +94,10 @@ structure ProbeOutput where
   ok : Bool
   error : Option String
   declarations : Array DeclIR
+  definitions : Array LocalDefIR := #[]
+  kernelTCBypass : Bool := false
+  kernelTCBypassLines : Array Nat := #[]
+  evalSkippedCount : Nat := 0
   deriving ToJson
 
 structure BatchProbeOutput where
@@ -117,8 +123,12 @@ private def isStdModule (extraRoots : List Name) (modName : Name) : Bool :=
   let root := modName.getRoot
   stdLibRoots.contains root || extraRoots.contains root
 
+private def userVisibleName (n : Name) : Name :=
+  if isPrivateName n then privateToUserName n else n
+
 private def isLocalDecl (env : Environment) (extraRoots : List Name) (declName : Name) : Bool :=
-  if declName.isInternal || declName.isInternalDetail then
+  let u := userVisibleName declName
+  if u.isInternal || u.isInternalDetail then
     false
   else if env.constants.map₂.contains declName then
     true
@@ -837,30 +847,55 @@ private partial def collectLocalDefs
     if !isLocalDecl env extraRoots name then
       continue
     let some cinfo := env.find? name | continue
-    let (kind, bodyExpr?, nextConsts) :=
+    let (kind, bodyExpr?, nextConsts, structFields) :=
       match cinfo with
       | .defnInfo v =>
-        ("def", some v.value, v.type.getUsedConstants ++ v.value.getUsedConstants)
+        ("def", some v.value, v.type.getUsedConstants ++ v.value.getUsedConstants, #[])
       | .inductInfo v =>
-        ("inductive", none, v.type.getUsedConstants)
+        if isStructure env name then
+          let fields := getStructureFieldsFlattened env name (includeSubobjectFields := false)
+          let fieldStrs := fields.map Name.toString
+          let ctorConsts := v.ctors.foldl (init := #[]) fun acc c =>
+            match env.find? c with
+            | some ci => acc ++ ci.type.getUsedConstants
+            | none => acc
+          ("structure", none, v.type.getUsedConstants ++ ctorConsts, fieldStrs)
+        else
+          ("inductive", none, v.type.getUsedConstants, #[])
       | .opaqueInfo v =>
-        ("opaque", some v.value, v.type.getUsedConstants)
+        ("opaque", some v.value, v.type.getUsedConstants ++ v.value.getUsedConstants, #[])
       | .axiomInfo v =>
-        ("axiom", none, v.type.getUsedConstants)
-      | _ => ("other", none, #[])
-    if kind == "def" || kind == "inductive" || kind == "opaque" || kind == "axiom" then
+        ("axiom", none, v.type.getUsedConstants, #[])
+      | _ => ("other", none, #[], #[])
+    if kind == "def" || kind == "structure" || kind == "inductive" || kind == "opaque" || kind == "axiom" then
       let aliasName := s!"LocalDef_{out.size + 1}"
       let tyStr ← ppExprStr cinfo.type
-      let bodyStr ← match bodyExpr? with
-        | some b => ppExprStr b
-        | none => pure "<inductive/axiom>"
+      let bodyStr ←
+        if kind == "structure" then
+          let fields := getStructureFieldsFlattened env name (includeSubobjectFields := false)
+          let mut fieldLines : Array String := #[]
+          for f in fields do
+            let projName := name ++ f
+            match env.find? projName with
+            | some pi =>
+              let pTy ← ppExprStr pi.type
+              fieldLines := fieldLines.push s!"{f} : {pTy}"
+            | none =>
+              fieldLines := fieldLines.push f.toString
+          pure ("structure { " ++ String.intercalate "; " fieldLines.toList ++ " }")
+        else
+          match bodyExpr? with
+          | some b => ppExprStr b
+          | none => pure "<inductive/axiom>"
+      let uName := userVisibleName name
       out := out.push {
-        name := name.toString
+        name := uName.toString
         alias := aliasName
         kind := kind
         prettyType := tyStr
         prettyBody := bodyStr
-        shadowsStandard := shadowsStandardName name
+        shadowsStandard := shadowsStandardName uName
+        structureFields := structFields
       }
       if let some b := bodyExpr? then
         bodies := bodies.push b
@@ -1031,6 +1066,21 @@ private def collectUniqueConstants (exprs : Array Expr) : Array String := Id.run
         seen := seen.insert c.toString
   return seen.toArray.qsort (· < ·)
 
+private def isSyntheticExampleName (n : Name) : Bool :=
+  (shortNameOf (userVisibleName n)).startsWith "__lf_example_L"
+
+private def displayNameForDecl (n : Name) : String :=
+  let u := userVisibleName n
+  let s := shortNameOf u
+  if s.startsWith "__lf_example_L" then
+    let suffix := toString (s.drop "__lf_example_".length)
+    match u with
+    | .str .anonymous _ => s!"example@{suffix}"
+    | .str pre _ => s!"{pre}.example@{suffix}"
+    | _ => s!"example@{suffix}"
+  else
+    u.toString
+
 private def inspectDeclaration
     (env : Environment)
     (extraRoots : List Name)
@@ -1038,12 +1088,18 @@ private def inspectDeclaration
     (name : Name)
     (cinfo : ConstantInfo)
     (autoImplicitVars : Array String := #[])
+    (isExample : Bool := false)
     : MetaM (DeclIR × Std.HashMap Name (Array String)) := do
-  let kind := match cinfo with
-    | .thmInfo _ => "theorem"
-    | .defnInfo _ => "def"
-    | .axiomInfo _ => "axiom"
-    | _ => "other"
+  let kind :=
+    if isExample || isSyntheticExampleName name then "example"
+    else match cinfo with
+      | .thmInfo _ => "theorem"
+      | .defnInfo _ => "def"
+      | .opaqueInfo _ => "opaque"
+      | .axiomInfo _ => "axiom"
+      | _ => "other"
+  let isPriv := isPrivateName name
+  let dispName := displayNameForDecl name
   let proofOpt := cinfo.value? (allowOpaque := true)
   let (axioms, axCache1) := collectAxiomsCached env axCache name
   let usesSorry := axioms.contains "sorryAx"
@@ -1074,8 +1130,9 @@ private def inspectDeclaration
   let binderIRs := bindersFull.map fun (_, b, _) => b
   return ({
     schemaVersion := "0.5"
-    declName := name.toString
+    declName := dispName
     kind := kind
+    isPrivate := isPriv
     usesSorry := usesSorry
     axiomsUsed := axioms
     docstring := docOpt
@@ -1116,52 +1173,136 @@ private def isCompilerAuxThmName (name : Name) : Bool :=
   let s := shortNameOf name
   s == "sizeOf_spec" || s == "inj" || s == "injEq" || s == "noConfusion" ||
   s == "noConfusionType" || s == "eq_def" || s == "brecOn" || s == "below" ||
-  s == "ibelow" || s == "congr_simp" || s == "congr_eq" || s.startsWith "eq_"
+  s == "ibelow" || s == "congr_simp" || s == "congr_eq" || s.startsWith "eq_" ||
+  s == "mk" || s == "rec" || s == "recOn" || s == "casesOn" || s == "ctorIdx" ||
+  s == "toCtorIdx" || s == "elim"
 
-private def shouldIncludeDecl
+private def shouldIncludeDeclM
     (env : Environment)
     (isFileMode : Bool)
     (declFilter : Option String)
+    (exampleNames : Std.HashSet Name)
     (name : Name)
     (cinfo : ConstantInfo)
-    : Bool :=
-  if name.isInternal || name.isInternalDetail then
-    false
-  else
-    match declFilter with
-    | some target =>
-      name.toString == target || shortNameOf name == target
-    | none =>
-      match cinfo with
-      | .thmInfo _ =>
-        if isCompilerAuxThmName name then
-          false
-        else if isFileMode then
-          (declRangeExt.find? env name).isSome
+    : MetaM Bool := do
+  let u := userVisibleName name
+  let isEx := exampleNames.contains name || isSyntheticExampleName name
+  if !isEx && (u.isInternal || u.isInternalDetail || env.isProjectionFn name) then
+    return false
+  let disp := displayNameForDecl name
+  match declFilter with
+  | some target =>
+    return name.toString == target || u.toString == target || disp == target || shortNameOf u == target
+  | none =>
+    match cinfo with
+    | .thmInfo _ =>
+      if isCompilerAuxThmName u then
+        return false
+      else if isFileMode then
+        return (declRangeExt.find? env name).isSome
+      else
+        return true
+    | .defnInfo _ | .opaqueInfo _ =>
+      if !isEx && isCompilerAuxThmName u then
+        return false
+      if isFileMode && !isEx && (declRangeExt.find? env name).isNone then
+        return false
+      if ← Meta.isInstance name then
+        return false
+      try
+        Meta.isProp cinfo.type
+      catch _ =>
+        return false
+    | _ => return false
+
+private def collectFileDefinitionsM
+    (env : Environment)
+    (exampleNames : Std.HashSet Name)
+    : MetaM (Array LocalDefIR) := do
+  let mut defs : Array LocalDefIR := #[]
+  let mut names : Array (Name × ConstantInfo) := #[]
+  for (n, ci) in env.constants.map₂.toList do
+    let u := userVisibleName n
+    if exampleNames.contains n || isSyntheticExampleName n then continue
+    if u.isInternal || u.isInternalDetail || isCompilerAuxThmName u then continue
+    if (declRangeExt.find? env n).isNone then continue
+    match ci with
+    | .defnInfo _ | .inductInfo _ | .opaqueInfo _ | .axiomInfo _ =>
+      let isP ← try Meta.isProp ci.type catch _ => pure false
+      if isP then continue
+      names := names.push (n, ci)
+    | _ => continue
+  names := names.qsort fun a b => (userVisibleName a.1).toString < (userVisibleName b.1).toString
+  for (n, ci) in names do
+    let u := userVisibleName n
+    let (kind, bodyStr, structFields) ← match ci with
+      | .defnInfo v => pure ("def", ← ppExprStr v.value, #[])
+      | .opaqueInfo v => pure ("opaque", ← ppExprStr v.value, #[])
+      | .axiomInfo _ => pure ("axiom", "<axiom>", #[])
+      | .inductInfo v =>
+        if isStructure env n then
+          let fields := getStructureFieldsFlattened env n (includeSubobjectFields := false)
+          let fieldStrs := fields.map Name.toString
+          let mut fieldLines : Array String := #[]
+          for f in fields do
+            match env.find? (n ++ f) with
+            | some pi =>
+              let pTy ← ppExprStr pi.type
+              fieldLines := fieldLines.push s!"{f} : {pTy}"
+            | none =>
+              fieldLines := fieldLines.push f.toString
+          pure ("structure", "structure { " ++ String.intercalate "; " fieldLines.toList ++ " }", fieldStrs)
         else
-          true
-      | _ => false
+          let mut ctorLines : Array String := #[]
+          for c in v.ctors do
+            match env.find? c with
+            | some cci =>
+              let cTy ← ppExprStr cci.type
+              ctorLines := ctorLines.push s!"{shortNameOf c} : {cTy}"
+            | none => ctorLines := ctorLines.push (shortNameOf c)
+          pure ("inductive", "inductive { " ++ String.intercalate "; " ctorLines.toList ++ " }", #[])
+      | _ => pure ("other", "", #[])
+    let tyStr ← ppExprStr ci.type
+    defs := defs.push {
+      name := u.toString
+      alias := s!"FileDef_{defs.size + 1}"
+      kind := kind
+      prettyType := tyStr
+      prettyBody := bodyStr
+      shadowsStandard := shadowsStandardName u
+      structureFields := structFields
+    }
+  return defs
 
 private def runExtraction
     (env : Environment)
     (extraRoots : List Name)
-    (targetDecls : Array (Name × ConstantInfo))
+    (isFileMode : Bool)
+    (declFilter : Option String)
+    (candidates : Array (Name × ConstantInfo))
     (autoImpMap : Std.HashMap Name (Array String) := {})
-    : IO (Array DeclIR) := do
+    (exampleNames : Std.HashSet Name := {})
+    : IO (Array DeclIR × Array (Name × ConstantInfo) × Array LocalDefIR) := do
   let coreCtx : Core.Context := {
     fileName := "<lean-faith-probe>"
     fileMap := default
     maxHeartbeats := 0
   }
   let coreState : Core.State := { env := env }
-  let action : MetaM (Array DeclIR) := do
+  let action : MetaM (Array DeclIR × Array (Name × ConstantInfo) × Array LocalDefIR) := do
+    let mut selected : Array (Name × ConstantInfo) := #[]
+    for (n, ci) in candidates do
+      if ← shouldIncludeDeclM env isFileMode declFilter exampleNames n ci then
+        selected := selected.push (n, ci)
+    selected := selected.qsort fun a b => displayNameForDecl a.1 < displayNameForDecl b.1
     let mut results : Array DeclIR := #[]
     let mut axCache : Std.HashMap Name (Array String) := {}
-    for (n, ci) in targetDecls do
-      let (ir, nextCache) ← inspectDeclaration env extraRoots axCache n ci (autoImpMap.getD n #[])
+    for (n, ci) in selected do
+      let (ir, nextCache) ← inspectDeclaration env extraRoots axCache n ci (autoImpMap.getD n #[]) (exampleNames.contains n)
       axCache := nextCache
       results := results.push ir
-    return results
+    let fileDefs ← if isFileMode then collectFileDefinitionsM env exampleNames else pure #[]
+    return (results, selected, fileDefs)
   let (res, _) ← (action.run').toIO coreCtx coreState
   return res
 
@@ -1219,6 +1360,202 @@ private def extractAutoImplicitIdent (msgText : String) : Option String :=
       else
         none
 
+private partial def syntaxContainsKind (stx : Syntax) (targetKind : Name) : Bool :=
+  if stx.getKind == targetKind then
+    true
+  else
+    match stx with
+    | .node _ _ args => args.any fun a => syntaxContainsKind a targetKind
+    | _ => false
+
+private def isSkipKernelTCSetOption (stx : Syntax) : Bool :=
+  if stx.getKind == `Lean.Parser.Command.set_option && stx.getNumArgs >= 2 then
+    match stx[1] with
+    | .ident _ _ optName _ =>
+      if optName == `debug.skipKernelTC then
+        let valStr := if stx.getNumArgs >= 4 then stripWs stx[3].prettyPrint.pretty else ""
+        valStr != "false"
+      else
+        false
+    | _ => false
+  else
+    false
+
+private partial def hasSkipKernelTC (stx : Syntax) : Bool :=
+  if isSkipKernelTCSetOption stx then
+    true
+  else
+    match stx with
+    | .node _ _ args => args.any hasSkipKernelTC
+    | _ => false
+
+private partial def stripSkipKernelTC (stx : Syntax) : Option Syntax :=
+  if isSkipKernelTCSetOption stx then
+    none
+  else if stx.getKind == `Lean.Parser.Command.in && stx.getNumArgs >= 3 then
+    if isSkipKernelTCSetOption stx[0] then
+      stripSkipKernelTC stx[2]
+    else
+      match stripSkipKernelTC stx[2] with
+      | some inner' => some (stx.setArg 2 inner')
+      | none => none
+  else
+    some stx
+
+private partial def findExampleAtomSpan (stx : Syntax) : Option (String.Pos.Raw × String.Pos.Raw) :=
+  if stx.getKind == `Lean.Parser.Command.example && stx.getNumArgs >= 1 then
+    match stx[0].getPos?, stx[0].getTailPos? with
+    | some p1, some p2 => some (p1, p2)
+    | _, _ => none
+  else
+    match stx with
+    | .node _ _ args => args.findSome? findExampleAtomSpan
+    | _ => none
+
+private def sanitizeScopesNoSkipKernelTC (cstate : Elab.Command.State) : Bool × Elab.Command.State := Id.run do
+  let mut found := false
+  let mut newScopes : List Elab.Command.Scope := []
+  for sc in cstate.scopes do
+    if sc.opts.getBool `debug.skipKernelTC false then
+      found := true
+      newScopes := newScopes ++ [{ sc with opts := sc.opts.setBool `debug.skipKernelTC false }]
+    else
+      newScopes := newScopes ++ [sc]
+  return (found, if found then { cstate with scopes := newScopes } else cstate)
+
+private structure AuditedElabResult where
+  commandState : Elab.Command.State
+  exampleNames : Std.HashSet Name := {}
+  kernelTCBypass : Bool := false
+  kernelTCBypassLines : Array Nat := #[]
+  evalSkippedCount : Nat := 0
+
+private def processCommandsAudited
+    (input : String)
+    (inputCtx : Parser.InputContext)
+    (parserState : Parser.ModuleParserState)
+    (initState : Elab.Command.State)
+    (captureExamples : Bool := true)
+    : IO AuditedElabResult := do
+  let mut pstate := parserState
+  let mut cstate := { initState with messages := {} }
+  let mut allMessages : MessageLog := initState.messages
+  let mut exampleNames : Std.HashSet Name := {}
+  let mut skipBypass := false
+  let mut skipLines : Array Nat := #[]
+  let mut evalSkipped : Nat := 0
+  let mut exCounter : Nat := 0
+
+  while true do
+    let scope := cstate.scopes.head!
+    let pmctx : Parser.ParserModuleContext := {
+      env := cstate.env
+      options := scope.opts
+      currNamespace := scope.currNamespace
+      openDecls := scope.openDecls
+    }
+    let (stx, pstate', msgs') := Parser.parseCommand inputCtx pmctx pstate {}
+    pstate := pstate'
+    allMessages := allMessages ++ msgs'
+    cstate := { cstate with messages := {} }
+    if Parser.isTerminalCommand stx then
+      break
+
+    -- 1. Never execute `#eval` during static/kernel auditing
+    if syntaxContainsKind stx `Lean.Parser.Command.eval then
+      evalSkipped := evalSkipped + 1
+      continue
+
+    -- 2. Detect and refuse `set_option debug.skipKernelTC true`
+    let mut cmdStxOpt : Option Syntax := some stx
+    if hasSkipKernelTC stx then
+      skipBypass := true
+      if let some pos := stx.getPos? then
+        let line := (inputCtx.fileMap.toPosition pos).line
+        if !skipLines.contains line then
+          skipLines := skipLines.push line
+      cmdStxOpt := stripSkipKernelTC stx
+
+    let some cmdStx := cmdStxOpt | continue
+
+    -- 3. Capture `example` commands by elaborating as named synthetic defs in the exact same scope
+    let cmdCtx : Elab.Command.Context := {
+      fileName := inputCtx.fileName
+      fileMap := inputCtx.fileMap
+      snap? := none
+      cancelTk? := none
+    }
+    let mut elaboratedExample := false
+    if captureExamples then
+      if let some (exStart, exEnd) := findExampleAtomSpan cmdStx then
+        if let (some cmdStart, some cmdEnd) := (cmdStx.getPos?, cmdStx.getTailPos?) then
+          exCounter := exCounter + 1
+          let line := (inputCtx.fileMap.toPosition exStart).line
+          let synName := s!"__lf_example_L{line}_{exCounter}"
+          let srcStr := inputCtx.inputString
+          let prefixPart := ({ str := srcStr, startPos := cmdStart, stopPos := exStart } : Substring.Raw).toString
+          let suffixPart := ({ str := srcStr, startPos := exEnd, stopPos := cmdEnd } : Substring.Raw).toString
+          let rewrittenSrc := prefixPart ++ s!"def {synName}" ++ suffixPart ++ "\n"
+          let rwCtx := Parser.mkInputContext rewrittenSrc inputCtx.fileName
+          let (rwStx, _, rwMsgs) := Parser.parseCommand rwCtx pmctx {} {}
+          if !rwMsgs.hasErrors && !Parser.isTerminalCommand rwStx then
+            let rwCmdCtx : Elab.Command.Context := {
+              fileName := inputCtx.fileName
+              fileMap := rwCtx.fileMap
+              snap? := none
+              cancelTk? := none
+            }
+            match ← (((Elab.Command.elabCommandTopLevel rwStx).run rwCmdCtx).run cstate).toBaseIO with
+            | .ok (_, tryState) =>
+              if !tryState.messages.hasErrors then
+                let fullName := scope.currNamespace ++ Name.mkSimple synName
+                if tryState.env.constants.map₂.contains fullName then
+                  exampleNames := exampleNames.insert fullName
+                else
+                  for (cn, _) in tryState.env.constants.map₂.toList do
+                    if shortNameOf (userVisibleName cn) == synName then
+                      exampleNames := exampleNames.insert cn
+                allMessages := allMessages ++ tryState.messages
+                cstate := { tryState with messages := {} }
+                elaboratedExample := true
+            | .error _ => pure ()
+
+    if !elaboratedExample then
+      match ← (((Elab.Command.elabCommandTopLevel cmdStx).run cmdCtx).run cstate).toBaseIO with
+      | .ok (_, nextState) =>
+        allMessages := allMessages ++ nextState.messages
+        cstate := { nextState with messages := {} }
+      | .error ex =>
+        let msgStr ← ex.toMessageData.toString
+        let errPos :=
+          match ex.getRef.getPos? with
+          | some p => inputCtx.fileMap.toPosition p
+          | none =>
+            match cmdStx.getPos? with
+            | some p => inputCtx.fileMap.toPosition p
+            | none => { line := 1, column := 0 }
+        let errMsg : Message := {
+          fileName := inputCtx.fileName
+          pos := errPos
+          data := MessageData.ofFormat msgStr
+          severity := .error
+        }
+        allMessages := allMessages.add errMsg
+
+    -- Guard against macros that programmatically enable `debug.skipKernelTC`
+    let (macroSkip, cleanState) := sanitizeScopesNoSkipKernelTC cstate
+    if macroSkip then
+      skipBypass := true
+      cstate := cleanState
+
+  return {
+    commandState := { cstate with messages := allMessages }
+    exampleNames := exampleNames
+    kernelTCBypass := skipBypass
+    kernelTCBypassLines := skipLines
+    evalSkippedCount := evalSkipped
+  }
+
 private def detectAutoImplicitVars
     (input : String)
     (inputCtx : Parser.InputContext)
@@ -1235,8 +1572,8 @@ private def detectAutoImplicitVars
      (input.splitOn "set_option autoImplicit true").length <= 1 then
     return {}
   let optsNoAuto := Options.empty.setBool `autoImplicit false
-  let s2 ← Elab.IO.processCommands
-    inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs optsNoAuto)
+  let s2 ← processCommandsAudited
+    input inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs optsNoAuto) (captureExamples := false)
   let mut declRanges : Array (Name × Nat × Nat × Nat × Nat) := #[]
   for (n, _) in targetDecls do
     if let some rng := declRangeExt.find? normalEnv n then
@@ -1288,26 +1625,29 @@ private def extractSingleFile
       declarations := #[]
     }
   let baseEnv := baseEnv.setMainModule `LeanFaithTarget
-  let s1 ← Elab.IO.processCommands
-    inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty)
+  let s1 ← processCommandsAudited
+    input inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty) (captureExamples := true)
   if s1.commandState.messages.hasErrors then
+    let mut errMsg := "Lean elaboration failed with errors"
+    if s1.kernelTCBypass then
+      errMsg := "Kernel TC bypass (`debug.skipKernelTC`) detected and blocked; elaboration failed under kernel type checking"
     return {
       schemaVersion := "0.2"
       leanVersion := Lean.versionString
       mode := "file"
       target := target
       ok := false
-      error := some "Lean elaboration failed with errors"
+      error := some errMsg
       declarations := #[]
+      kernelTCBypass := s1.kernelTCBypass
+      kernelTCBypassLines := s1.kernelTCBypassLines
+      evalSkippedCount := s1.evalSkippedCount
     }
   let env := s1.commandState.env
-  let mut targetDecls : Array (Name × ConstantInfo) := #[]
-  for (n, ci) in env.constants.map₂.toList do
-    if shouldIncludeDecl env true declFilter n ci then
-      targetDecls := targetDecls.push (n, ci)
-  targetDecls := targetDecls.qsort fun a b => a.1.toString < b.1.toString
-  let autoImpMap ← detectAutoImplicitVars input inputCtx parserState baseEnv headerMsgs env targetDecls
-  let irs ← runExtraction env extraRoots targetDecls autoImpMap
+  let candidates := env.constants.map₂.toList.toArray
+  let (_, selected, _) ← runExtraction env extraRoots true declFilter candidates {} s1.exampleNames
+  let autoImpMap ← detectAutoImplicitVars input inputCtx parserState baseEnv headerMsgs env selected
+  let (irs, _, fileDefs) ← runExtraction env extraRoots true declFilter selected autoImpMap s1.exampleNames
   return {
     schemaVersion := "0.2"
     leanVersion := Lean.versionString
@@ -1316,6 +1656,10 @@ private def extractSingleFile
     ok := true
     error := none
     declarations := irs
+    definitions := fileDefs
+    kernelTCBypass := s1.kernelTCBypass
+    kernelTCBypassLines := s1.kernelTCBypassLines
+    evalSkippedCount := s1.evalSkippedCount
   }
 
 end LeanFaithProbe
@@ -1371,14 +1715,12 @@ def main (args : List String) : IO UInt32 := do
               declarations := #[]
             }
             return 1
-        let mut targetDecls : Array (Name × ConstantInfo) := #[]
+        let mut candidates : Array (Name × ConstantInfo) := #[]
         let modData := env.header.moduleData[modIdx.toNat]!
         for n in modData.constNames do
           if let some ci := env.find? n then
-            if shouldIncludeDecl env false cfg.declFilter n ci then
-              targetDecls := targetDecls.push (n, ci)
-        targetDecls := targetDecls.qsort fun a b => a.1.toString < b.1.toString
-        let irs ← runExtraction env cfg.extraRoots targetDecls
+            candidates := candidates.push (n, ci)
+        let (irs, _, _) ← runExtraction env cfg.extraRoots false cfg.declFilter candidates {} {}
         emitJson {
           schemaVersion := "0.2"
           leanVersion := Lean.versionString

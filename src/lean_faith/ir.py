@@ -70,6 +70,7 @@ class LocalDefIR(BaseModel):
     prettyType: str
     prettyBody: str
     shadowsStandard: bool
+    structureFields: list[str] = Field(default_factory=list)
 
 
 class AstSignals(BaseModel):
@@ -98,6 +99,7 @@ class DeclIR(BaseModel):
     schemaVersion: str = "0.1"
     declName: str
     kind: str
+    isPrivate: bool = False
     usesSorry: bool = False
     axiomsUsed: list[str] = Field(default_factory=list)
     docstring: str | None = None
@@ -122,6 +124,10 @@ class ProbeOutput(BaseModel):
     ok: bool = False
     error: str | None = None
     declarations: list[DeclIR] = Field(default_factory=list)
+    definitions: list[LocalDefIR] = Field(default_factory=list)
+    kernelTCBypass: bool = False
+    kernelTCBypassLines: list[int] = Field(default_factory=list)
+    evalSkippedCount: int = 0
 
 
 class Finding(BaseModel):
@@ -265,7 +271,7 @@ class DeclAuditResult(BaseModel):
 
 class AuditReport(BaseModel):
     tool: str = "lean-faith"
-    version: str = "1.1.3"
+    version: str = "1.1.4"
     lean_version: str = ""
     target: str
     results: list[DeclAuditResult] = Field(default_factory=list)

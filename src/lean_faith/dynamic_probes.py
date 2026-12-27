@@ -28,6 +28,7 @@ from lean_faith.lean_runner import (
     is_plausible_available,
     resolve_compiled_module_name,
     run_lean_snippet,
+    sanitize_lean_source_for_probe,
 )
 
 _PROBE_PREAMBLE = """
@@ -380,7 +381,7 @@ def _make_roundtrip_probes(
     If `rfl` fails for ANY reason (numeric type loss, coercion drift, shadowing, match, notation),
     all derived probe verdicts for `decl` are discarded and marked `INCOMPLETE (roundtrip_type_mismatch)`.
     """
-    if not decl.declName or decl.declName.startswith("_"):
+    if decl.kind == "example" or not decl.declName or decl.declName.startswith("_"):
         return []
     open_prefix = _extract_module_open_prefix(decl.declName)
     lvl_suf = _level_params_suffix(decl)
@@ -420,30 +421,183 @@ def _make_roundtrip_probes(
     return specs
 
 
+def _local_def_unfold_names(decl: DeclIR) -> list[str]:
+    """Return local `def` names safe to pass to `simp only [...] at *`."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for ld in decl.localDefs:
+        if ld.kind != "def":
+            continue
+        nm = ld.name.strip()
+        if nm and nm not in seen and all(_is_valid_lean_ident(p) for p in nm.split(".")):
+            seen.add(nm)
+            names.append(nm)
+    return names[:16]
+
+
+def _local_struct_map(decl: DeclIR) -> dict[str, list[str]]:
+    """Map both full and short structure names to their flattened field lists."""
+    smap: dict[str, list[str]] = {}
+    for ld in decl.localDefs:
+        if ld.kind == "structure":
+            fields = [f for f in ld.structureFields if _is_valid_lean_ident(f)]
+            smap[ld.name] = fields
+            short = ld.name.split(".")[-1]
+            if short not in smap:
+                smap[short] = fields
+    return smap
+
+
+def _binder_head_name(pretty_type: str) -> str:
+    t = _strip_outer_parens(pretty_type)
+    if not t:
+        return ""
+    tok = t.split()[0].lstrip("@")
+    return tok
+
+
+def _is_potentially_uninhabited_binder(b, struct_map: dict[str, list[str]], local_names: set[str]) -> bool:
+    ty = _strip_outer_parens(b.prettyType)
+    if not ty:
+        return False
+    head = _binder_head_name(ty)
+    if head in struct_map or head in local_names:
+        return True
+    if head in ("Empty", "PEmpty", "False", "Fin", "Subtype"):
+        return True
+    return bool(ty.startswith("{") and "//" in ty)
+
+
+def _build_vacuity_destructure_prefix(decl: DeclIR) -> tuple[str, bool]:
+    """Build Lean core tactic steps to unfold local defs and expose structure/Subtype/Fin fields.
+
+    Returns `(tactic_prefix, has_local_defs_or_structs)`.
+    """
+    unfold_names = _local_def_unfold_names(decl)
+    struct_map = _local_struct_map(decl)
+    local_type_names = {
+        nm
+        for ld in decl.localDefs
+        if ld.kind in ("structure", "inductive", "def")
+        for nm in (ld.name, ld.name.split(".")[-1])
+    }
+
+    steps: list[str] = []
+    if unfold_names:
+        ulist = ", ".join(unfold_names)
+        steps.append(f"(try dsimp only [{ulist}] at *)")
+        steps.append(f"(try simp only [{ulist}] at *)")
+
+    # Map field name -> nested structure fields (for 2-level nested structure projections like `o.inner.h1`)
+    struct_field_types: dict[tuple[str, str], str] = {}
+    for ld in decl.localDefs:
+        if ld.kind == "structure" and ld.prettyBody.startswith("structure {"):
+            inner = ld.prettyBody[len("structure {") :].rstrip(" }")
+            for seg in inner.split(";"):
+                if ":" not in seg:
+                    continue
+                fname, fty = seg.split(":", 1)
+                fname = fname.strip()
+                # Field projection type is `StructName → FieldType`
+                parts = fty.split("→")
+                ret_ty = parts[-1].strip() if parts else fty.strip()
+                ret_head = _binder_head_name(ret_ty)
+                if ret_head in struct_map:
+                    struct_field_types[(ld.name, fname)] = ret_head
+                    struct_field_types[(ld.name.split(".")[-1], fname)] = ret_head
+
+    destructured_any = bool(unfold_names)
+    for b in decl.binders:
+        if b.isInstance or not _is_valid_lean_ident(b.name):
+            continue
+        ty = _strip_outer_parens(b.prettyType)
+        head = _binder_head_name(ty)
+        if head in struct_map:
+            destructured_any = True
+            for f in struct_map[head][:12]:
+                steps.append(f"(try have := {b.name}.{f})")
+                nested_s = struct_field_types.get((head, f))
+                if nested_s and nested_s in struct_map:
+                    for nf in struct_map[nested_s][:8]:
+                        steps.append(f"(try have := {b.name}.{f}.{nf})")
+            steps.append(f"(try cases {b.name})")
+        elif head in ("Empty", "PEmpty"):
+            destructured_any = True
+            steps.append(f"(try cases {b.name})")
+        elif head == "Fin":
+            destructured_any = True
+            steps.append(f"(try have := {b.name}.isLt)")
+        elif head == "Subtype" or (ty.startswith("{") and "//" in ty):
+            destructured_any = True
+            steps.append(f"(try have := {b.name}.property)")
+            steps.append(f"(try cases {b.name})")
+        elif b.isProp and (ty.startswith("∃") or head == "Exists"):
+            if any(sn in ty for sn in struct_map):
+                destructured_any = True
+                steps.append(f"(try (cases {b.name} with | intro _lf_w _lf_hw => (try cases _lf_w)))")
+        elif b.isProp and head in local_type_names:
+            destructured_any = True
+            steps.append(f"(try cases {b.name})")
+
+    if unfold_names and any("have :=" in s or "cases " in s for s in steps):
+        ulist = ", ".join(unfold_names)
+        steps.append(f"(try simp only [{ulist}] at *)")
+
+    return ("; ".join(steps) + "; " if steps else ""), destructured_any
+
+
 def _make_vacuity_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
     if decl.conclusionIsFalse or decl.conclusionIsNot:
         return None
     prop_binders = [b for b in decl.binders if b.isProp and not b.isInstance]
-    if not prop_binders:
+    struct_map = _local_struct_map(decl)
+    local_names = {
+        nm
+        for ld in decl.localDefs
+        if ld.kind in ("structure", "inductive", "def")
+        for nm in (ld.name, ld.name.split(".")[-1])
+    }
+    has_uninhabitable_val = any(
+        not b.isProp and not b.isInstance and _is_potentially_uninhabited_binder(b, struct_map, local_names)
+        for b in decl.binders
+    )
+    if not prop_binders and not has_uninhabitable_val:
         return None
     binders_str = " ".join(_format_binder(b.name, b.prettyType, b.binderKind) for b in decl.binders)
     probe_name = f"_lf_vac_{idx}_{_sanitize_ident(decl.declName)}"
     open_prefix = _extract_module_open_prefix(decl.declName)
     has_open_val = any(not b.isProp and not b.isInstance for b in decl.binders)
-    arith_only = all(
-        _ARITH_ONLY_RE.match(b.prettyType) and not _NON_OMEGA_TYPE_RE.search(b.prettyType)
-        for b in prop_binders
+    unfold_prefix, has_local = _build_vacuity_destructure_prefix(decl)
+    arith_only = (
+        bool(prop_binders)
+        and not has_local
+        and not has_uninhabitable_val
+        and all(
+            _ARITH_ONLY_RE.match(b.prettyType) and not _NON_OMEGA_TYPE_RE.search(b.prettyType)
+            for b in prop_binders
+        )
+    )
+    local_branch = (
+        f"(exfalso; {unfold_prefix}(first | contradiction | omega | (simp_all; done) | grind); done)"
+        if unfold_prefix
+        else ""
     )
     if not has_open_val:
         named_props = [b.name for b in prop_binders if _is_valid_lean_ident(b.name)]
         dec_branch = f"(exfalso; revert {' '.join(named_props)}; decide)" if named_props else "(exfalso; decide)"
-        tactic = (
-            f"first | contradiction | (exfalso; omega) | {dec_branch} | (exfalso; simp_all; done) | grind | sorry"
-        )
+        parts = ["contradiction", "(exfalso; omega)", dec_branch, "(exfalso; simp_all; done)"]
+        if local_branch:
+            parts.append(local_branch)
+        parts.extend(["grind", "sorry"])
+        tactic = "first | " + " | ".join(parts)
     elif arith_only:
         tactic = "first | contradiction | (exfalso; omega) | (exfalso; simp_all; done) | sorry"
     else:
-        tactic = "first | contradiction | (exfalso; omega) | (exfalso; simp_all; done) | grind | sorry"
+        parts = ["contradiction", "(exfalso; omega)", "(exfalso; simp_all; done)"]
+        if local_branch:
+            parts.append(local_branch)
+        parts.extend(["grind", "sorry"])
+        tactic = "first | " + " | ".join(parts)
     block = (
         f"{open_prefix}"
         f"theorem {probe_name} {binders_str} : False := by\n"
@@ -736,18 +890,39 @@ def _make_falsifiability_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
                     merged.append(c)
                 if len(merged) >= 27:
                     break
+        unfold_names_ref = _local_def_unfold_names(decl)
+        unfold_ref_branch = (
+            f" | ((try simp only [{', '.join(unfold_names_ref)}] at *); (first | decide | omega | (simp; done)); done)"
+            if unfold_names_ref
+            else ""
+        )
         for combo in merged:
             it_val = iter(combo)
             call_args = [*implicit_type_args, *(next(it_val) if sk == "val" else "?_" for sk in slot_kinds)]
             args_str = " ".join(call_args)
             branches.append(
-                f"(refine absurd (_lf_h {args_str}) ?_ <;> first | decide | omega | (simp; done))"
+                f"(refine absurd (_lf_h {args_str}) ?_ <;> first | decide | omega | (simp; done){unfold_ref_branch})"
             )
 
+    unfold_names = _local_def_unfold_names(decl)
+    unfold_prefix = f"(try simp only [{', '.join(unfold_names)}] at *); " if unfold_names else ""
     if len(val_choices) == 0:
-        branches.extend(["omega", "(revert _lf_h; decide)", "(simp_all; done)", "grind", "sorry"])
+        branches.extend([
+            "omega",
+            "(revert _lf_h; decide)",
+            "(simp_all; done)",
+            *([f"({unfold_prefix}(first | omega | (revert _lf_h; decide) | (simp_all; done) | grind); done)"] if unfold_prefix else []),
+            "grind",
+            "sorry",
+        ])
     else:
-        branches.extend(["omega", "(revert _lf_h; decide)", "(simp_all; done)", "sorry"])
+        branches.extend([
+            "omega",
+            "(revert _lf_h; decide)",
+            "(simp_all; done)",
+            *([f"({unfold_prefix}(first | omega | (simp_all; done) | grind); done)"] if unfold_prefix else []),
+            "sorry",
+        ])
     first_chain = "\n    | ".join(branches)
     block = (
         f"{open_prefix}"
@@ -1296,7 +1471,8 @@ def run_dynamic_probes_batch(
     target = file_path.resolve()
     lake_root = find_lake_root(target)
     source_text = target.read_text(encoding="utf-8", errors="replace")
-    has_private_decls = bool(_PRIVATE_DECL_RE.search(source_text))
+    sanitized_source = sanitize_lean_source_for_probe(source_text)
+    has_private_decls = bool(_PRIVATE_DECL_RE.search(source_text)) or any(d.isPrivate for d in decls)
     compiled_mod = None if has_private_decls else resolve_compiled_module_name(target, lake_root)
     used_olean = compiled_mod is not None
     effective_chunk_size = max(1, chunk_size)
@@ -1315,9 +1491,9 @@ def run_dynamic_probes_batch(
             context_code = f"import {temp_mod}\n"
             used_olean = True
         else:
-            context_code = source_text.rstrip() + "\n\n"
+            context_code = sanitized_source.rstrip() + "\n\n"
     else:
-        context_code = source_text.rstrip() + "\n\n"
+        context_code = sanitized_source.rstrip() + "\n\n"
 
     try:
         summaries: dict[str, DynamicProbeSummary] = {}

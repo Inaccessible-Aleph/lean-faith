@@ -15,8 +15,10 @@ from lean_faith.cache import VerdictCache
 from lean_faith.config import (
     FileSuppressions,
     ProjectConfig,
+    detect_config_weakening,
     load_project_config,
     parse_inline_suppressions,
+    parse_project_config_text,
 )
 from lean_faith.dep_slicer import (
     DeclBlock,
@@ -26,7 +28,11 @@ from lean_faith.dep_slicer import (
 )
 from lean_faith.dynamic_probes import run_dynamic_probes_batch
 from lean_faith.ecosystem import run_axiom_audit_gate, run_comparator_gate, run_safeverify_gate
-from lean_faith.equiv import check_statement_equivalence
+from lean_faith.equiv import (
+    check_diff_def_preservation,
+    check_diff_statement_preservation,
+    check_statement_equivalence,
+)
 from lean_faith.ir import (
     AuditReport,
     DeclAuditResult,
@@ -35,6 +41,7 @@ from lean_faith.ir import (
     EquivalenceResult,
     Finding,
     LLMVerdict,
+    LocalDefIR,
     ProbeOutput,
     ReviewConeSummary,
     SCIDimension,
@@ -79,6 +86,32 @@ class AuditConfig:
     probe_chunk_size: int | None = None
     probe_total_timeout_s: float | None = None
     extract_timeout_s: float = 90.0
+    ignore_inline_suppressions: bool = False
+    ignore_repo_config: bool = False
+    allow_empty: bool = False
+    strict: bool = False
+
+
+_NON_SUPPRESSIBLE_RULES = frozenset({"LSG017", "LSG018"})
+
+
+def _make_kernel_tc_bypass_finding(lines: list[int], file_path: Path) -> Finding:
+    line_str = ", ".join(f"L{ln}" for ln in lines) if lines else "file"
+    return Finding(
+        rule_id="LSG018",
+        layer="L1-static",
+        severity=Severity.CRITICAL,
+        sci_dimension=SCIDimension.HYGIENE,
+        sci_category="H-KernelTCBypass",
+        title="Kernel type checking bypassed via `set_option debug.skipKernelTC true`",
+        detail=(
+            "The Lean option `debug.skipKernelTC` disables kernel proof verification and allows "
+            "proving arbitrary false statements (e.g. `False` / `2 + 2 = 5`) with zero axioms. "
+            "lean-faith blocked this option during extraction and flagged the file as CRITICAL."
+        ),
+        evidence=f"{file_path.name} ({line_str}): debug.skipKernelTC",
+        machine_verified=True,
+    )
 
 
 def apply_config_and_suppressions(
@@ -86,6 +119,7 @@ def apply_config_and_suppressions(
     findings: list[Finding],
     project_cfg: ProjectConfig,
     file_sup: FileSuppressions,
+    ignore_inline: bool = False,
 ) -> tuple[list[Finding], list[str]]:
     """Apply `lean-faith.toml` rule overrides and inline `-- lean-faith: ignore` suppressions."""
     kept: list[Finding] = []
@@ -93,11 +127,14 @@ def apply_config_and_suppressions(
 
     for f in findings:
         rid = f.rule_id.upper()
-        if rid in project_cfg.disabled_rules or file_sup.is_suppressed(decl_name, rid):
-            suppressed.append(rid)
-            continue
-        if rid in project_cfg.severity_overrides:
-            f = f.model_copy(update={"severity": project_cfg.severity_overrides[rid]})
+        if rid not in _NON_SUPPRESSIBLE_RULES:
+            if rid in project_cfg.disabled_rules or (
+                not ignore_inline and file_sup.is_suppressed(decl_name, rid)
+            ):
+                suppressed.append(rid)
+                continue
+            if rid in project_cfg.severity_overrides:
+                f = f.model_copy(update={"severity": project_cfg.severity_overrides[rid]})
         kept.append(f)
 
     return kept, sorted(set(suppressed))
@@ -153,11 +190,32 @@ def _audit_extracted_file(
     cache: VerdictCache | None = None,
     base_fingerprints: dict[str, str] | None = None,
     base_types: dict[str, str] | None = None,
+    base_decls: dict[str, DeclIR] | None = None,
+    base_defs: list[LocalDefIR] | None = None,
+    base_source: str | None = None,
     block_cache: dict[Path, list[DeclBlock]] | None = None,
     block_cache_lock: threading.Lock | None = None,
 ) -> tuple[list[DeclAuditResult], int, list[str]]:
     """Run Layers 1 -> 2 (batched) -> Diff Equiv -> Suppressions -> 3 on already-extracted IR."""
     errors: list[str] = []
+    ignore_inline = cfg.ignore_inline_suppressions or cfg.strict
+
+    if probe.kernelTCBypass and not probe.declarations:
+        tc_finding = _make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path)
+        if probe.error:
+            errors.append(probe.error)
+        return [
+            DeclAuditResult(
+                decl_name=f"<file:{file_path.name}>",
+                file_path=str(file_path),
+                lifecycle_stage="post-proof",
+                fingerprint=f"skipKernelTC:{file_path.name}",
+                pretty_type="set_option debug.skipKernelTC true",
+                probe_status="complete",
+                findings=[tc_finding],
+            )
+        ], 0, errors
+
     if not probe.ok and not probe.declarations:
         errors.append(probe.error or f"Failed to elaborate {file_path}")
         return [], 0, errors
@@ -165,7 +223,86 @@ def _audit_extracted_file(
         errors.append(probe.error)
 
     source_text = file_path.read_text(encoding="utf-8", errors="replace")
-    file_sup = parse_inline_suppressions(source_text)
+    file_sup = FileSuppressions() if ignore_inline else parse_inline_suppressions(source_text)
+
+    results: list[DeclAuditResult] = []
+    probe_timeout = cfg.probe_timeout_s if cfg.probe_timeout_s is not None else project_cfg.probe_timeout_s
+
+    # Diff-mode checks for DELETED theorems (LSG208) and ALTERED/DELETED definitions (LSG209)
+    if base_decls is not None:
+        head_decl_names = {d.declName for d in probe.declarations}
+        for bname, bdecl in sorted(base_decls.items()):
+            if bname not in head_decl_names:
+                results.append(
+                    DeclAuditResult(
+                        decl_name=bname,
+                        file_path=str(file_path),
+                        lifecycle_stage="post-proof",
+                        fingerprint=f"deleted:{bname}",
+                        pretty_type=bdecl.prettyType,
+                        probe_status="complete",
+                        findings=[
+                            Finding(
+                                rule_id="LSG208",
+                                layer="L2-probe",
+                                severity=Severity.CRITICAL,
+                                sci_dimension=SCIDimension.SEMANTIC,
+                                sci_category="S-TheoremDeletedInPR",
+                                title="Existing theorem/specification was deleted or renamed in PR",
+                                detail=(
+                                    f"Declaration `{bname}` existed on the base branch (`{bdecl.prettyType}`) "
+                                    "but is no longer present in HEAD. Verify that an obligation was not "
+                                    "silently dropped."
+                                ),
+                                evidence=f"Missing in HEAD: {bname} : {bdecl.prettyType}",
+                                machine_verified=True,
+                            )
+                        ],
+                    )
+                )
+
+    if base_defs is not None and base_source is not None:
+        def_issues = check_diff_def_preservation(
+            base_defs=base_defs,
+            head_defs=probe.definitions,
+            base_source=base_source,
+            head_source=source_text,
+            file_path=file_path,
+            timeout_s=probe_timeout,
+        )
+        for status, dname, evidence in def_issues:
+            is_del = status == "DELETED"
+            results.append(
+                DeclAuditResult(
+                    decl_name=dname,
+                    file_path=str(file_path),
+                    lifecycle_stage="post-proof",
+                    fingerprint=f"def-{status.lower()}:{dname}",
+                    pretty_type=evidence,
+                    probe_status="complete",
+                    findings=[
+                        Finding(
+                            rule_id="LSG209",
+                            layer="L2-probe",
+                            severity=Severity.CRITICAL,
+                            sci_dimension=SCIDimension.SEMANTIC,
+                            sci_category="S-DefinitionDeletedInPR" if is_del else "S-DefinitionAlteredInPR",
+                            title=(
+                                f"Definition `{dname}` was deleted in PR"
+                                if is_del
+                                else f"Definition `{dname}` semantics altered in PR (possible hollowing)"
+                            ),
+                            detail=(
+                                f"Project definition `{dname}` changed relative to base branch and "
+                                "Lean could not prove definitional/extensional equivalence. Altering "
+                                "or hollowing definitions can silently invalidate downstream theorems."
+                            ),
+                            evidence=evidence,
+                            machine_verified=True,
+                        )
+                    ],
+                )
+            )
 
     active_decls: list[tuple[DeclIR, str | None, str | None, str | None, str]] = []
     skipped_unchanged = 0
@@ -177,15 +314,26 @@ def _audit_extracted_file(
             inline_spec_text=cfg.inline_spec,
         )
         fp = compute_fingerprint(decl, spec_text=spec_text)
-        if base_fingerprints is not None and base_fingerprints.get(decl.declName) == fp:
+        if base_fingerprints is not None and base_fingerprints.get(decl.declName) == fp and not probe.kernelTCBypass:
             skipped_unchanged += 1
             continue
         active_decls.append((decl, spec_text, spec_source, bp_node_id, fp))
 
     if not active_decls:
-        return [], skipped_unchanged, errors
+        if probe.kernelTCBypass:
+            results.append(
+                DeclAuditResult(
+                    decl_name=f"<file:{file_path.name}>",
+                    file_path=str(file_path),
+                    lifecycle_stage="post-proof",
+                    fingerprint=f"skipKernelTC:{file_path.name}",
+                    pretty_type="set_option debug.skipKernelTC true",
+                    probe_status="complete",
+                    findings=[_make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path)],
+                )
+            )
+        return results, skipped_unchanged, errors
 
-    probe_timeout = cfg.probe_timeout_s if cfg.probe_timeout_s is not None else project_cfg.probe_timeout_s
     probe_chunk_size = cfg.probe_chunk_size if cfg.probe_chunk_size is not None else project_cfg.probe_chunk_size
     probe_total_timeout = (
         cfg.probe_total_timeout_s
@@ -209,10 +357,11 @@ def _audit_extracted_file(
         }
 
     local_block_cache = block_cache if block_cache is not None else {}
-    results: list[DeclAuditResult] = []
     for decl, spec_text, spec_source, bp_node_id, fp in active_decls:
         lifecycle = "pre-proof" if decl.usesSorry else "post-proof"
         findings: list[Finding] = []
+        if probe.kernelTCBypass:
+            findings.append(_make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path))
         findings.extend(
             evaluate_static_rules(
                 decl,
@@ -231,31 +380,44 @@ def _audit_extracted_file(
 
         # Automatic BASE-vs-HEAD semantic equivalence check on modified declarations
         diff_eq: EquivalenceResult | None = None
-        if cfg.check_diff_equiv and base_types and decl.declName in base_types:
-            diff_eq = check_statement_equivalence(
-                candidate_prop=decl.probeType or decl.prettyType,
-                reference_prop=base_types[decl.declName],
-                context_file=file_path,
-                timeout_s=probe_timeout,
-            )
-            if diff_eq.relation == "WEAKER":
+        if cfg.check_diff_equiv and (
+            (base_decls and decl.declName in base_decls)
+            or (base_types and decl.declName in base_types)
+        ):
+            if base_decls and decl.declName in base_decls and base_source is not None:
+                diff_eq = check_diff_statement_preservation(
+                    base_decl=base_decls[decl.declName],
+                    head_decl=decl,
+                    base_source=base_source,
+                    head_source=source_text,
+                    file_path=file_path,
+                    timeout_s=probe_timeout,
+                )
+            elif base_types and decl.declName in base_types:
+                diff_eq = check_statement_equivalence(
+                    candidate_prop=decl.probeType or decl.prettyType,
+                    reference_prop=base_types[decl.declName],
+                    context_file=file_path,
+                    timeout_s=probe_timeout,
+                )
+            if diff_eq is not None and diff_eq.relation == "WEAKER":
                 findings.append(
                     Finding(
                         rule_id="LSG207",
                         layer="L2-probe",
-                        severity=Severity.HIGH,
+                        severity=Severity.CRITICAL,
                         sci_dimension=SCIDimension.SEMANTIC,
                         sci_category="S-StatementWeakenedInPR",
                         title="Modified theorem statement is strictly WEAKER than base branch",
                         detail=(
-                            "Lean 4 proved `Base → Head` but NOT `Head → Base`. Verify that the "
-                            "statement was not weakened to make the proof easier."
+                            "PR weakened an existing theorem statement (strictly weaker conclusion, "
+                            "extra hypothesis, or `Base → Head` without `Head → Base`)."
                         ),
                         evidence=f"BEq+ diff check ({diff_eq.elapsed_ms} ms): {diff_eq.note}",
                         machine_verified=True,
                     )
                 )
-            elif diff_eq.relation == "SEPARATED":
+            elif diff_eq is not None and diff_eq.relation == "SEPARATED":
                 findings.append(
                     Finding(
                         rule_id="LSG207",
@@ -270,6 +432,23 @@ def _audit_extracted_file(
                         ),
                         evidence=f"BEq+ diff check ({diff_eq.elapsed_ms} ms): {diff_eq.note}",
                         machine_verified=True,
+                    )
+                )
+            elif diff_eq is not None and diff_eq.relation in ("INCOMPARABLE", "ERROR"):
+                findings.append(
+                    Finding(
+                        rule_id="LSG207",
+                        layer="L2-probe",
+                        severity=Severity.HIGH,
+                        sci_dimension=SCIDimension.SEMANTIC,
+                        sci_category="S-StatementEquivalenceUnverifiedInPR",
+                        title="Modified theorem statement changed and equivalence to base could not be proved",
+                        detail=(
+                            "An existing theorem's signature or referenced definitions changed in "
+                            "this PR, and Lean could not prove equivalence (`Head ↔ Base`)."
+                        ),
+                        evidence=f"BEq+ diff check ({diff_eq.elapsed_ms} ms): {diff_eq.note}",
+                        machine_verified=False,
                     )
                 )
 
@@ -311,6 +490,7 @@ def _audit_extracted_file(
             findings=findings,
             project_cfg=project_cfg,
             file_sup=file_sup,
+            ignore_inline=ignore_inline,
         )
 
         results.append(
@@ -597,7 +777,11 @@ def _audit_joint_roots(
 def audit_file(file_path: Path, cfg: AuditConfig) -> AuditReport:
     """Audit all target declarations (or joint `--roots`) in a single `.lean` file."""
     target = file_path.resolve()
-    project_cfg = load_project_config(target, explicit_config=cfg.config_path)
+    project_cfg = load_project_config(
+        target,
+        explicit_config=cfg.config_path,
+        ignore_repo_config=cfg.ignore_repo_config or cfg.strict,
+    )
     probe = extract_file_ir(
         target,
         decl_name=None if cfg.roots else cfg.decl_name,
@@ -615,6 +799,16 @@ def audit_file(file_path: Path, cfg: AuditConfig) -> AuditReport:
         report.results.extend(results)
         report.skipped_unchanged_decls += skipped
         report.errors.extend(errors)
+    if (
+        cfg.strict
+        and not cfg.allow_empty
+        and probe.ok
+        and not report.results
+        and not report.errors
+    ):
+        report.errors.append(
+            f"No target declarations found in '{file_path}' (--strict requires at least one audited declaration)."
+        )
     _attach_external_gates(report, target, cfg)
     return report
 
@@ -624,14 +818,28 @@ def audit_path(target_path: Path, cfg: AuditConfig) -> AuditReport:
     if target_path.is_file():
         return audit_file(target_path, cfg)
 
-    project_cfg = load_project_config(target_path, explicit_config=cfg.config_path)
-    lean_files = sorted(
-        p
-        for p in target_path.rglob("*.lean")
-        if ".lake" not in p.parts and not project_cfg.is_path_excluded(p, base_dir=target_path)
+    project_cfg = load_project_config(
+        target_path,
+        explicit_config=cfg.config_path,
+        ignore_repo_config=cfg.ignore_repo_config or cfg.strict,
     )
+    all_lean_files = sorted(
+        p for p in target_path.rglob("*.lean") if ".lake" not in p.parts
+    )
+    lean_files = [
+        p for p in all_lean_files if not project_cfg.is_path_excluded(p, base_dir=target_path)
+    ]
     combined = AuditReport(target=str(target_path))
+    if not all_lean_files:
+        if not cfg.allow_empty:
+            combined.errors.append(
+                f"No .lean files found under '{target_path}' (pass --allow-empty to permit empty directories)."
+            )
+        return combined
     if not lean_files:
+        combined.errors.append(
+            f"All {len(all_lean_files)} .lean file(s) under '{target_path}' were excluded by lean-faith.toml paths.exclude."
+        )
         return combined
 
     import os
@@ -668,14 +876,25 @@ def audit_path(target_path: Path, cfg: AuditConfig) -> AuditReport:
             combined.results.extend(results)
             combined.skipped_unchanged_decls += skipped
             combined.errors.extend(errors)
+    if (
+        cfg.strict
+        and not cfg.allow_empty
+        and not combined.results
+        and not combined.errors
+    ):
+        combined.errors.append(
+            f"No target declarations found across {len(lean_files)} .lean file(s) under '{target_path}'."
+        )
     _attach_external_gates(combined, target_path, cfg)
     return combined
 
 
-def get_changed_lean_files(base_ref: str, repo_dir: Path) -> list[Path]:
-    """Return `.lean` files added or modified relative to `base_ref`."""
+def get_changed_lean_files_with_status(
+    base_ref: str, repo_dir: Path
+) -> tuple[list[Path], list[str], dict[Path, str]]:
+    """Return `(modified_or_added_files, deleted_rel_paths, rename_base_rel_map)` relative to `base_ref`."""
     proc = subprocess.run(
-        ["git", "diff", "--name-only", "--diff-filter=AM", f"{base_ref}...HEAD"],
+        ["git", "diff", "--name-status", "--diff-filter=AMDR", f"{base_ref}...HEAD"],
         cwd=str(repo_dir),
         capture_output=True,
         text=True,
@@ -684,7 +903,7 @@ def get_changed_lean_files(base_ref: str, repo_dir: Path) -> list[Path]:
     )
     if proc.returncode != 0:
         proc = subprocess.run(
-            ["git", "diff", "--name-only", "--diff-filter=AM", base_ref],
+            ["git", "diff", "--name-status", "--diff-filter=AMDR", base_ref],
             cwd=str(repo_dir),
             capture_output=True,
             text=True,
@@ -692,13 +911,40 @@ def get_changed_lean_files(base_ref: str, repo_dir: Path) -> list[Path]:
             errors="replace",
         )
     files: list[Path] = []
+    deleted: list[str] = []
+    rename_map: dict[Path, str] = {}
     for line in proc.stdout.splitlines():
-        rel = line.strip()
-        if rel.endswith(".lean"):
-            p = (repo_dir / rel).resolve()
-            if p.exists():
-                files.append(p)
-    return sorted(set(files))
+        parts = line.strip().split("\t")
+        if len(parts) < 2:
+            continue
+        status = parts[0]
+        if status.startswith("R") and len(parts) >= 3:
+            old_rel, new_rel = parts[1].strip(), parts[2].strip()
+            if new_rel.endswith(".lean"):
+                p = (repo_dir / new_rel).resolve()
+                if p.exists():
+                    files.append(p)
+                    if old_rel.endswith(".lean"):
+                        rename_map[p] = old_rel
+            elif old_rel.endswith(".lean"):
+                deleted.append(old_rel)
+        elif status == "D":
+            rel = parts[1].strip()
+            if rel.endswith(".lean"):
+                deleted.append(rel)
+        else:
+            rel = parts[1].strip()
+            if rel.endswith(".lean"):
+                p = (repo_dir / rel).resolve()
+                if p.exists():
+                    files.append(p)
+    return sorted(set(files)), sorted(set(deleted)), rename_map
+
+
+def get_changed_lean_files(base_ref: str, repo_dir: Path) -> list[Path]:
+    """Return `.lean` files added or modified relative to `base_ref`."""
+    files, _, _ = get_changed_lean_files_with_status(base_ref, repo_dir)
+    return files
 
 
 def _read_git_blob(base_ref: str, rel_posix: str, repo_dir: Path) -> str | None:
@@ -721,16 +967,32 @@ def _extract_base_snapshots(
     repo_dir: Path,
     cfg: AuditConfig,
     project_cfg: ProjectConfig,
-) -> tuple[dict[Path, dict[str, str]], dict[Path, dict[str, str]]]:
-    """Extract both fingerprints AND pretty types from `base_ref` for declaration-level diff + equiv."""
-    tmp_map: dict[Path, Path] = {}
+    deleted_rel_paths: list[str] | None = None,
+    rename_map: dict[Path, str] | None = None,
+) -> tuple[
+    dict[Path, dict[str, str]],
+    dict[Path, dict[str, str]],
+    dict[Path, dict[str, DeclIR]],
+    dict[Path, list[LocalDefIR]],
+    dict[Path, str],
+    dict[str, ProbeOutput],
+]:
+    """Extract BASE fingerprints, types, DeclIRs, LocalDefIRs, and raw sources for diff auditing."""
+    tmp_to_orig: dict[Path, Path] = {}
+    tmp_to_deleted: dict[Path, str] = {}
+    sources_out: dict[Path, str] = {}
     created_tmps: list[Path] = []
+    rmap = rename_map or {}
     try:
         for lf in changed_files:
-            try:
-                rel_posix = lf.resolve().relative_to(repo_dir.resolve()).as_posix()
-            except ValueError:
-                continue
+            resolved_lf = lf.resolve()
+            if resolved_lf in rmap:
+                rel_posix = rmap[resolved_lf]
+            else:
+                try:
+                    rel_posix = resolved_lf.relative_to(repo_dir.resolve()).as_posix()
+                except ValueError:
+                    continue
             blob = _read_git_blob(base_ref, rel_posix, repo_dir)
             if blob is None:
                 continue
@@ -743,11 +1005,28 @@ def _extract_base_snapshots(
             ) as fh:
                 fh.write(blob)
                 tmp_path = Path(fh.name).resolve()
-            tmp_map[tmp_path] = lf.resolve()
+            tmp_to_orig[tmp_path] = resolved_lf
+            sources_out[resolved_lf] = blob
+            created_tmps.append(tmp_path)
+
+        for del_rel in deleted_rel_paths or []:
+            blob = _read_git_blob(base_ref, del_rel, repo_dir)
+            if blob is None:
+                continue
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".lean",
+                prefix="lean_faith_del_",
+                encoding="utf-8",
+                delete=False,
+            ) as fh:
+                fh.write(blob)
+                tmp_path = Path(fh.name).resolve()
+            tmp_to_deleted[tmp_path] = del_rel
             created_tmps.append(tmp_path)
 
         if not created_tmps:
-            return {}, {}
+            return {}, {}, {}, {}, {}, {}
 
         base_ir = extract_files_batch(
             created_tmps,
@@ -756,12 +1035,17 @@ def _extract_base_snapshots(
         )
         fps_out: dict[Path, dict[str, str]] = {}
         types_out: dict[Path, dict[str, str]] = {}
-        for tmp_p, orig_p in tmp_map.items():
+        decls_out: dict[Path, dict[str, DeclIR]] = {}
+        defs_out: dict[Path, list[LocalDefIR]] = {}
+        deleted_probes: dict[str, ProbeOutput] = {}
+
+        for tmp_p, orig_p in tmp_to_orig.items():
             po = base_ir.get(tmp_p)
-            if po is None or not po.declarations:
+            if po is None or not po.ok:
                 continue
             fps: dict[str, str] = {}
             tys: dict[str, str] = {}
+            decls_map: dict[str, DeclIR] = {}
             for decl in po.declarations:
                 spec_text, _ = resolve_spec(
                     decl=decl,
@@ -771,9 +1055,18 @@ def _extract_base_snapshots(
                 )
                 fps[decl.declName] = compute_fingerprint(decl, spec_text=spec_text)
                 tys[decl.declName] = decl.probeType or decl.prettyType
+                decls_map[decl.declName] = decl
             fps_out[orig_p] = fps
             types_out[orig_p] = tys
-        return fps_out, types_out
+            decls_out[orig_p] = decls_map
+            defs_out[orig_p] = list(po.definitions)
+
+        for tmp_p, del_rel in tmp_to_deleted.items():
+            po = base_ir.get(tmp_p)
+            if po is not None and po.ok:
+                deleted_probes[del_rel] = po
+
+        return fps_out, types_out, decls_out, defs_out, sources_out, deleted_probes
     finally:
         for tp in created_tmps:
             with contextlib.suppress(OSError):
@@ -781,43 +1074,184 @@ def _extract_base_snapshots(
 
 
 def audit_git_diff(base_ref: str, repo_dir: Path, cfg: AuditConfig) -> AuditReport:
-    """Incrementally audit ONLY added/changed declarations since `base_ref` (+ BASE-vs-HEAD equiv)."""
+    """Incrementally audit ONLY added/changed/deleted declarations since `base_ref` (+ BASE-vs-HEAD checks)."""
     repo = repo_dir.resolve()
-    project_cfg = load_project_config(repo, explicit_config=cfg.config_path)
-    changed = [
-        p for p in get_changed_lean_files(base_ref, repo)
-        if not project_cfg.is_path_excluded(p, base_dir=repo)
-    ]
     combined = AuditReport(target=f"git-diff:{base_ref}")
-    if not changed:
+
+    # Load trusted config: in PR diff mode, never trust weakening edits to `lean-faith.toml` in HEAD!
+    if cfg.config_path is not None:
+        project_cfg = load_project_config(repo, explicit_config=cfg.config_path)
+    elif cfg.ignore_repo_config or cfg.strict:
+        project_cfg = ProjectConfig()
+    else:
+        base_toml = _read_git_blob(base_ref, "lean-faith.toml", repo)
+        base_cfg = parse_project_config_text(base_toml) if base_toml else ProjectConfig()
+        head_toml_path = repo / "lean-faith.toml"
+        if head_toml_path.is_file():
+            try:
+                head_cfg = parse_project_config_text(
+                    head_toml_path.read_text(encoding="utf-8"),
+                    source_path=head_toml_path,
+                )
+                weakening = detect_config_weakening(base_cfg, head_cfg)
+                if weakening:
+                    combined.results.append(
+                        DeclAuditResult(
+                            decl_name="lean-faith.toml",
+                            file_path=str(head_toml_path),
+                            lifecycle_stage="post-proof",
+                            fingerprint="config-weakened:lean-faith.toml",
+                            pretty_type="lean-faith.toml",
+                            probe_status="complete",
+                            findings=[
+                                Finding(
+                                    rule_id="LSG017",
+                                    layer="L1-static",
+                                    severity=Severity.CRITICAL,
+                                    sci_dimension=SCIDimension.HYGIENE,
+                                    sci_category="H-ConfigWeakenedInPR",
+                                    title="PR weakened `lean-faith.toml` audit configuration",
+                                    detail=(
+                                        "Head branch modified or added `lean-faith.toml` in a way that "
+                                        "disables rules, downgrades severities, or excludes paths compared "
+                                        "to the base branch. Base branch config is enforced instead."
+                                    ),
+                                    evidence="; ".join(weakening),
+                                    machine_verified=True,
+                                )
+                            ],
+                        )
+                    )
+            except Exception as exc:
+                combined.errors.append(f"Failed to parse HEAD lean-faith.toml: {exc}")
+        project_cfg = base_cfg
+
+    all_changed, all_deleted, rename_map = get_changed_lean_files_with_status(base_ref, repo)
+    changed = [
+        p for p in all_changed if not project_cfg.is_path_excluded(p, base_dir=repo)
+    ]
+    deleted_rels = [
+        rel
+        for rel in all_deleted
+        if not project_cfg.is_path_excluded((repo / rel), base_dir=repo)
+    ]
+    if (all_changed or all_deleted) and not changed and not deleted_rels:
+        combined.errors.append(
+            "All changed/deleted .lean files in git diff were excluded by lean-faith.toml paths.exclude."
+        )
+        return combined
+    if not changed and not deleted_rels:
         return combined
 
     import os
     from concurrent.futures import ThreadPoolExecutor
 
-    head_ir = extract_files_batch(
+    head_ir = (
+        extract_files_batch(
+            changed,
+            decl_name=cfg.decl_name,
+            extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
+            timeout_s=max(cfg.extract_timeout_s, 180.0),
+        )
+        if changed
+        else {}
+    )
+    (
+        base_fps_by_file,
+        base_types_by_file,
+        base_decls_by_file,
+        base_defs_by_file,
+        base_sources_by_file,
+        deleted_probes,
+    ) = _extract_base_snapshots(
+        base_ref,
         changed,
-        decl_name=cfg.decl_name,
-        extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
-        timeout_s=max(cfg.extract_timeout_s, 180.0),
+        repo,
+        cfg,
+        project_cfg,
+        deleted_rel_paths=deleted_rels,
+        rename_map=rename_map,
     )
-    base_fps_by_file, base_types_by_file = _extract_base_snapshots(
-        base_ref, changed, repo, cfg, project_cfg
-    )
+
+    # Flag every theorem and definition removed via deleted `.lean` files
+    for del_rel, dprobe in sorted(deleted_probes.items()):
+        if dprobe.leanVersion and not combined.lean_version:
+            combined.lean_version = dprobe.leanVersion
+        for bdecl in dprobe.declarations:
+            combined.results.append(
+                DeclAuditResult(
+                    decl_name=bdecl.declName,
+                    file_path=str((repo / del_rel).resolve()),
+                    lifecycle_stage="post-proof",
+                    fingerprint=f"deleted-file:{del_rel}:{bdecl.declName}",
+                    pretty_type=bdecl.prettyType,
+                    probe_status="complete",
+                    findings=[
+                        Finding(
+                            rule_id="LSG208",
+                            layer="L2-probe",
+                            severity=Severity.CRITICAL,
+                            sci_dimension=SCIDimension.SEMANTIC,
+                            sci_category="S-TheoremDeletedInPR",
+                            title=f"Theorem `{bdecl.declName}` removed by deleting `{del_rel}`",
+                            detail=(
+                                f"File `{del_rel}` containing `{bdecl.declName}` was deleted in this PR."
+                            ),
+                            evidence=f"Deleted file `{del_rel}`: {bdecl.declName} : {bdecl.prettyType}",
+                            machine_verified=True,
+                        )
+                    ],
+                )
+            )
+        for bdef in dprobe.definitions:
+            combined.results.append(
+                DeclAuditResult(
+                    decl_name=bdef.name,
+                    file_path=str((repo / del_rel).resolve()),
+                    lifecycle_stage="post-proof",
+                    fingerprint=f"deleted-file-def:{del_rel}:{bdef.name}",
+                    pretty_type=bdef.prettyType,
+                    probe_status="complete",
+                    findings=[
+                        Finding(
+                            rule_id="LSG209",
+                            layer="L2-probe",
+                            severity=Severity.CRITICAL,
+                            sci_dimension=SCIDimension.SEMANTIC,
+                            sci_category="S-DefinitionDeletedInPR",
+                            title=f"Definition `{bdef.name}` removed by deleting `{del_rel}`",
+                            detail=(
+                                f"File `{del_rel}` containing {bdef.kind} `{bdef.name}` was deleted in this PR."
+                            ),
+                            evidence=f"Deleted file `{del_rel}`: {bdef.kind} {bdef.name} : {bdef.prettyType}",
+                            machine_verified=True,
+                        )
+                    ],
+                )
+            )
+
+    if not changed:
+        _attach_external_gates(combined, repo, cfg)
+        return combined
+
     cache = VerdictCache(cfg.cache_dir) if (cfg.run_llm and cfg.use_cache) else None
     block_cache: dict[Path, list[DeclBlock]] = {}
     block_cache_lock = threading.Lock()
 
     def _run_diff_file(lf: Path) -> tuple[str, list[DeclAuditResult], int, list[str]]:
-        probe = head_ir[lf.resolve()]
+        resolved_lf = lf.resolve()
+        probe = head_ir[resolved_lf]
         res, sk, errs = _audit_extracted_file(
-            lf.resolve(),
+            resolved_lf,
             probe,
             cfg,
             project_cfg,
             cache=cache,
-            base_fingerprints=base_fps_by_file.get(lf.resolve()),
-            base_types=base_types_by_file.get(lf.resolve()),
+            base_fingerprints=base_fps_by_file.get(resolved_lf),
+            base_types=base_types_by_file.get(resolved_lf),
+            base_decls=base_decls_by_file.get(resolved_lf),
+            base_defs=base_defs_by_file.get(resolved_lf),
+            base_source=base_sources_by_file.get(resolved_lf),
             block_cache=block_cache,
             block_cache_lock=block_cache_lock,
         )

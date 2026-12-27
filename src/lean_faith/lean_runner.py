@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -82,8 +83,59 @@ def _get_lean_version_and_prefix() -> tuple[str, str]:
     return (v_proc.stdout.strip(), p_proc.stdout.strip())
 
 
+_SECRET_ENV_SUBSTRINGS = (
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "APIKEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "AUTH_HEADER",
+)
+_SECRET_ENV_SUFFIXES = (
+    "_KEY",
+    "_SECRET",
+    "_TOKEN",
+    "_PASSWORD",
+    "_PASSWD",
+    "_PAT",
+    "_APIKEY",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+)
+_SAFE_ENV_ALLOWLIST = frozenset({
+    "LEAN_PATH",
+    "LEAN_SYSROOT",
+    "ELAN_HOME",
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "PYTHONUTF8",
+    "LEAN_FAITH_CACHE_DIR",
+    "LEAN_FAITH_NO_NATIVE_PROBE",
+})
+
+
+def _is_sensitive_env_var(name: str) -> bool:
+    up = name.upper()
+    if up in _SAFE_ENV_ALLOWLIST:
+        return False
+    if any(sub in up for sub in _SECRET_ENV_SUBSTRINGS):
+        return True
+    return any(up.endswith(suf) for suf in _SECRET_ENV_SUFFIXES)
+
+
 def _base_env() -> dict[str, str]:
-    env = os.environ.copy()
+    """Build a secret-scrubbed environment for untrusted Lean / Lake / Extract subprocesses.
+
+    Lean elaboration is Turing-complete (`#eval`, macros, `initialize`); stripping API keys,
+    tokens, and credentials from child Lean environments prevents untrusted PR code from
+    exfiltrating CI or LLM secrets even when `--llm` is enabled in the parent process.
+    """
+    env = {k: v for k, v in os.environ.items() if not _is_sensitive_env_var(k)}
     env["PYTHONUTF8"] = "1"
     _, prefix = _get_lean_version_and_prefix()
     if prefix:
@@ -92,6 +144,142 @@ def _base_env() -> dict[str, str]:
         if lean_bin not in existing:
             env["PATH"] = f"{lean_bin}{os.pathsep}{existing}"
     return env
+
+
+def strip_lean_comments_and_strings_mask(source: str) -> list[bool]:
+    """Return per-character mask where True means `source[i]` is executable code (outside strings/comments)."""
+    n = len(source)
+    mask = [True] * n
+    i = 0
+    block_depth = 0
+    in_line_comment = False
+    in_string = False
+    in_char = False
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            mask[i] = False
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if block_depth > 0:
+            mask[i] = False
+            if ch == "/" and nxt == "-":
+                mask[i + 1] = False
+                block_depth += 1
+                i += 2
+                continue
+            if ch == "-" and nxt == "/":
+                mask[i + 1] = False
+                block_depth -= 1
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_string:
+            mask[i] = False
+            if ch == "\\" and i + 1 < n:
+                mask[i + 1] = False
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if in_char:
+            mask[i] = False
+            if ch == "\\" and i + 1 < n:
+                mask[i + 1] = False
+                i += 2
+                continue
+            if ch == "'":
+                in_char = False
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            mask[i] = False
+            mask[i + 1] = False
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "-":
+            mask[i] = False
+            mask[i + 1] = False
+            block_depth = 1
+            i += 2
+            continue
+        if ch == '"':
+            mask[i] = False
+            in_string = True
+            i += 1
+            continue
+        if ch == "'" and nxt and (
+            (nxt == "\\" and i + 3 < n and source[i + 3] == "'")
+            or (nxt != "'" and i + 2 < n and source[i + 2] == "'")
+        ):
+            mask[i] = False
+            in_char = True
+            i += 1
+            continue
+        i += 1
+    return mask
+
+
+_SKIP_KERNEL_TC_RE = re.compile(r"\b(set_option\s+debug\.skipKernelTC\s+)true\b")
+_EVAL_CMD_RE = re.compile(r"^(\s*)#eval\b")
+
+
+def sanitize_lean_source_for_probe(source: str) -> str:
+    """Neutralize `#eval` blocks and `set_option debug.skipKernelTC true` in inlined probe context.
+
+    Preserves line count so Lean error line-span mapping stays accurate, and ignores
+    occurrences inside Lean string literals or comments.
+    """
+    mask = strip_lean_comments_and_strings_mask(source)
+    lines = source.splitlines(keepends=True)
+    out_lines: list[str] = []
+    offset = 0
+    stripping_eval_indent: int | None = None
+
+    for line in lines:
+        line_len = len(line)
+        line_mask = mask[offset : offset + line_len]
+        offset += line_len
+        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body = line[: -len(eol)] if eol else line
+
+        if stripping_eval_indent is not None:
+            stripped = body.strip()
+            indent = len(body) - len(body.lstrip(" \t"))
+            if not stripped:
+                out_lines.append("-- [lean-faith: #eval stripped]" + eol)
+                continue
+            if indent > stripping_eval_indent:
+                out_lines.append("-- [lean-faith: #eval stripped]" + eol)
+                continue
+            stripping_eval_indent = None
+
+        m_eval = _EVAL_CMD_RE.match(body)
+        if m_eval:
+            col = len(m_eval.group(1))
+            if col < len(line_mask) and line_mask[col]:
+                stripping_eval_indent = col
+                out_lines.append("-- [lean-faith: #eval stripped]" + eol)
+                continue
+
+        # Neutralize `set_option debug.skipKernelTC true` outside strings/comments
+        def _repl_skip(m: re.Match[str], lmask: list[bool] = line_mask) -> str:
+            pos = m.start()
+            if pos < len(lmask) and lmask[pos]:
+                return m.group(1) + "false"
+            return m.group(0)
+
+        sanitized_body = _SKIP_KERNEL_TC_RE.sub(_repl_skip, body)
+        out_lines.append(sanitized_body + eol)
+
+    return "".join(out_lines)
 
 
 def _probe_cache_root() -> Path:
@@ -428,8 +616,9 @@ def compile_temp_olean(
     try:
         src_path = tmp_dir / f"{mod_name}.lean"
         olean_path = tmp_dir / f"{mod_name}.olean"
+        raw_src = file_path.read_text(encoding="utf-8", errors="replace")
         src_path.write_text(
-            file_path.read_text(encoding="utf-8", errors="replace"),
+            sanitize_lean_source_for_probe(raw_src),
             encoding="utf-8",
         )
         res = run_lean_command(

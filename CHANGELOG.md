@@ -2,6 +2,24 @@
 
 All notable changes to `lean-faith` are documented in this file.
 
+## [1.1.4] - 2026-12-27
+
+### CI-Gate Anti-Bypass & Security Hardening (P0–P2)
+- **Audit `private theorem`, `def`/`abbrev`/`opaque` Prop proofs, and `example` (`Extract.lean` + `dynamic_probes.py`)**: Unwrapped `isPrivateName` via `privateToUserName` (while excluding auto-generated structure field projections via `env.isProjectionFn`), included non-instance `Prop`-typed `.defnInfo`/`.opaqueInfo` declarations, and captured `example` commands in-scope as synthetic `example@L<line>` declarations (CRLF-safe via `inputCtx.inputString`).
+- **Lexer-safe inline suppressions & strict CI gate controls (`config.py` + `pipeline.py` + `cli.py` + `action.yml`)**:
+  - Replaced line regex with a character-level Lean 4 lexer (`_split_lean_lines_lexer_aware`) so `-- lean-faith: ignore-file` inside single-/multi-line string literals or `/- ... -/` block comments has zero effect.
+  - Added `--strict`, `--no-inline-ignore`, `--no-repo-config`, and `--allow-empty` across CLI and `action.yml`.
+  - In `lean-faith diff`, PR edits weakening `lean-faith.toml` (`rules.disable`, severity downgrades, `paths.exclude`, `enable_plausible = false`) now emit **`CRITICAL LSG017`** (`H-ConfigWeakenedInPR`) and enforce `base_ref`'s trusted config.
+  - Empty directories and exclude-all `paths.exclude` configs now fail with exit code `2` (never silent `0`) unless `--allow-empty` is explicitly passed.
+- **Secret env scrubbing & `#eval` suppression (`lean_runner.py` + `Extract.lean`)**: Stripped sensitive env vars (`*_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `OPENAI_*`, `DEEPSEEK_*`, `GITHUB_TOKEN`, etc.) from every child `lean`/`lake`/`extract` subprocess, skipped `#eval` execution during extraction, neutralized `#eval` blocks in inlined probe contexts, and documented the Lean elaboration CI trust boundary in `README.md`.
+- **Closed `diff` weakening, hollowed-definition, and deletion bypasses (`equiv.py` + `pipeline.py`)**:
+  - **`LSG207` (`CRITICAL`)**: `check_diff_statement_preservation` compares `BASE` (`_LFBase`) vs `HEAD` (`_LFHead`) using each side's own definitions with separate `rfl` round-trip gates (zero `sorryAx` leakage), plus pointwise premise-strengthening, conclusion-weakening, and relevant-proof checks — catching weakened **true** theorems at default `--fail-on critical`.
+  - **`LSG208` (`CRITICAL`)**: Detects deleted/renamed-away theorems in modified and deleted `.lean` files (`--diff-filter=AMDR`).
+  - **`LSG209` (`CRITICAL`)**: Detects deleted or semantically altered/hollowed `def`/`abbrev`/`structure`/`inductive`/`axiom` declarations (including definition-only files).
+- **Blocked `set_option debug.skipKernelTC true` (`LSG018`, `CRITICAL`, non-suppressible)**: Detects and strips `debug.skipKernelTC` (including `... in ...` and macro-mutated scopes) during extraction, blocking forged `False` → `2 + 2 = 5` proofs.
+- **Vacuity behind custom `def`, `structure`, nested `structure`, `Subtype`, and `Fin 0` (`dynamic_probes.py`)**: Unfolds local `def`s and destructures 1-/2-level `structure` fields, `Subtype`, `Fin`, and `Empty` binders inside Layer 2 vacuity and falsifiability probes.
+- **Bundled `seed_cases` for out-of-repo `lean-faith bench` (`pyproject.toml` + `cli.py`)**: Packaged `benchmarks/seed_cases` into the wheel (`lean_faith/_seed_cases`) with automatic resolution from CWD, editable checkout, or installed wheel.
+
 ## [1.1.3] - 2026-12-27
 
 ### Reliability & Core Audit Guarantees (P0)

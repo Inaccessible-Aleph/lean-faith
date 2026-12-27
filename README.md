@@ -29,7 +29,7 @@ theorem nat_sub_underflow (a b : Nat) : a - b + b = a := sorry
 ```text
 $ uvx lean-faith audit demo.lean
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ lean-faith v1.1.3 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
+│ lean-faith v1.1.4 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
 └─────────────────────────────────────────────────────────────────────────────┘
 ┌───────────────────────┬────────────┬──────────┬─────────────────────────────┐
 │ Declaration           │ Stage      │ Risk     │ Findings / Verdict          │
@@ -99,7 +99,7 @@ Require `LeanFaithLinter` directly via Lake (zero Mathlib dependency):
 [[require]]
 name = "LeanFaithLinter"
 git = "https://github.com/Inaccessible-Aleph/lean-faith"
-rev = "v1.1.3"
+rev = "v1.1.4"
 subDir = "lean"
 ```
 
@@ -213,15 +213,19 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG014` | L1 Registry | `warn` | `I-PanicDefaultValue` | Bang getters (`List.head!`, `List.get!`, `Array.get!`, `Option.get!`) without nonempty/bounds guard |
 | `LSG015` | L1 Static | `high` / `warn` | `S-MisplacedAnswerMacro` / `I-EmptySetInfZeroTrap` | `formal-conjectures` misplaced `answer(...)` macro inside quantifier/implication, or `sInf {...} = 0` on `ℝ` without `Nonempty`/`BddBelow` guard |
 | `LSG016` | L1 Static | `warn` | `S-AutoImplicitVariable` | Declaration relies on `autoImplicit`-introduced variable(s) (verified via `set_option autoImplicit false`; explicit `{α : Type}` and `variable` declarations do not trigger) |
+| `LSG017` | L1 Static | `critical` | `H-ConfigWeakenedInPR` | `lean-faith diff` detected a PR editing/adding `lean-faith.toml` to disable rules, downgrade severities, or add `paths.exclude` (base branch config enforced instead) |
+| `LSG018` | L1 Static | `critical` | `H-KernelTCBypass` | File sets `debug.skipKernelTC true`, which disables Lean kernel proof checking; blocked during extraction and flagged `CRITICAL` (non-suppressible) |
 | `LSG900` | L2 Status | `warning` (SARIF) | `H-IncompleteProbeAudit` | Dynamic kernel probes timed out, hit `maxHeartbeats`, or failed to elaborate — marked `INCOMPLETE` across all reports and exits `3` unless `--allow-incomplete` |
 | `EXT-COMPARATOR` | External | `critical` | `H-IndependentKernelFailure` | External `lake comparator` / `nanoda` Rust independent kernel replay rejection (`--comparator-config`) |
-| `LSG201` | L2 Kernel | `critical` | `I-VacuousTruth` | Kernel proved premises imply `False` (`Not`-safe; skips legitimate `¬ P` / `→ False` theorems) |
+| `LSG201` | L2 Kernel | `critical` | `I-VacuousTruth` | Kernel proved premises imply `False` (`Not`-safe; unfolds local `def`s and destructures `structure`/`Subtype`/`Fin`; covers `private theorem`, `def`/`abbrev` Prop proofs, and `example`) |
 | `LSG202` | L2 Kernel | `critical` | `S-ProvablyFalse` | Kernel proved negation of a `sorry` stub (statement is provably false before proof search!) |
 | `LSG203` | L2 Kernel | `high` | `C-TrivialWithoutHyps` | Kernel proved conclusion directly after stripping all `Prop` hypotheses |
 | `LSG204` | L2 Kernel | `critical` | `S-CounterexampleFound` | `Plausible` QuickCheck found a shrunk concrete counterexample to a `sorry` stub |
 | `LSG205` | L2 Kernel | `warn` | `C-RedundantHypothesis` | Leave-one-out ablation proved conclusion still follows after dropping a hypothesis |
 | `LSG206` | L2 Kernel | `high` | `I-ReachableTruncationTrap` | Kernel proved `Nat.sub` underflow (`a < b`) or `denom = 0` is reachable under the theorem's premises **and** local path conditions (`ite`/`dite`/`∧`) |
-| `LSG207` | L2 Kernel | `critical` / `high` | `S-StatementWeakening` | `lean-faith diff` proved `HEAD` statement is strictly `WEAKER` or `SEPARATED` from `BASE` |
+| `LSG207` | L2 Kernel | `critical` / `high` | `S-StatementWeakening` | `lean-faith diff` proved `HEAD` statement is strictly `WEAKER` (including weakening a true theorem via extra premises or weaker relations) or `SEPARATED` from `BASE` |
+| `LSG208` | L2 Kernel | `critical` | `S-TheoremDeletedInPR` | `lean-faith diff` detected an existing theorem/specification deleted from a modified or removed `.lean` file |
+| `LSG209` | L2 Kernel | `critical` | `S-DefinitionAlteredInPR` | `lean-faith diff` detected a deleted or semantically altered/hollowed `def`/`abbrev`/`structure`/`inductive` whose equivalence to `BASE` could not be proved |
 | `LSG301` | L3 Witness | `critical` | FormalRx SCI | LLM semantic divergence with Lean 4 kernel-verified counterexample witness |
 | `LSG302` | L3 / L3b | `high` / `warn` | FormalRx SCI | Concrete witness-backed or sandbox-converged numerical semantic divergence |
 | `LSG303` | L3 LLM | `info` | FormalRx SCI | Unwitnessed alignment note (auto-downgraded so unwitnessed LLM claims never break CI) |
@@ -269,10 +273,11 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v1.1.3
+- uses: Inaccessible-Aleph/lean-faith@v1.1.4
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating
+    strict: "true"            # Recommended for untrusted PR CI: ignore inline ignores & repo toml
     provider: deepseek        # openai | deepseek | anthropic | gemini | openrouter | ollama | openai-compat
     model: deepseek-chat
     judge-model: deepseek-reasoner
@@ -282,6 +287,8 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
     fail-on: critical
     allow-incomplete: "false" # Default false: exit code 3 if any probe times out or fails to elaborate
 ```
+
+> **CI Security Model (Untrusted External PRs):** Lean 4 elaboration is inherently Turing-complete (custom `elab` macros and `initialize` hooks can execute arbitrary IO). As defense-in-depth, `lean-faith` skips `#eval` during extraction/probing, blocks `debug.skipKernelTC`, and strips API keys/tokens/secrets from every child Lean subprocess environment — **nevertheless, when auditing untrusted external PRs in CI, always run the audit job with `permissions: contents: read`, no write tokens, and no host secrets (`--no-llm --strict`)**.
 
 **CLI Exit Codes**: `0` = clean (or below `--fail-on` and complete), `1` = findings met `--fail-on`, `2` = fatal extraction/CLI error, `3` = `INCOMPLETE` audit (probe timeout / `maxHeartbeats` / elaboration error / partial file failure when `--fail-on != none`, overrideable with `--allow-incomplete` or enforced via `--fail-on-incomplete`).
 

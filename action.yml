@@ -77,6 +77,22 @@ inputs:
     description: "Allow exit 0 when Layer 2 probes are incomplete (default false: exit code 3 when fail-on != none)."
     required: false
     default: "false"
+  strict:
+    description: "CI strict mode: ignore inline suppressions and repo lean-faith.toml, and fail on empty targets."
+    required: false
+    default: "false"
+  no-inline-ignore:
+    description: "Ignore all `-- lean-faith: ignore*` directives in audited .lean files."
+    required: false
+    default: "false"
+  no-repo-config:
+    description: "Ignore auto-discovered repository `lean-faith.toml`."
+    required: false
+    default: "false"
+  allow-empty:
+    description: "Allow exit 0 when an audited directory contains zero `.lean` files."
+    required: false
+    default: "false"
 
 outputs:
   sarif-file:
@@ -146,6 +162,18 @@ runs:
         ARGS+=(--fail-on "${{ inputs.fail-on }}")
         if [ "${{ inputs.allow-incomplete }}" = "true" ]; then
           ARGS+=(--allow-incomplete)
+        fi
+        if [ "${{ inputs.strict }}" = "true" ]; then
+          ARGS+=(--strict)
+        fi
+        if [ "${{ inputs.no-inline-ignore }}" = "true" ]; then
+          ARGS+=(--no-inline-ignore)
+        fi
+        if [ "${{ inputs.no-repo-config }}" = "true" ]; then
+          ARGS+=(--no-repo-config)
+        fi
+        if [ "${{ inputs.allow-empty }}" = "true" ] && [ "$CMD" = "audit" ]; then
+          ARGS+=(--allow-empty)
         fi
         uv tool run --from "${{ github.action_path }}" lean-faith "$CMD" "${ARGS[@]}"
 
