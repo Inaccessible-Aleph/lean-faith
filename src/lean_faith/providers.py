@@ -188,7 +188,7 @@ def resolve_credentials(
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Extract a JSON object robustly from raw text, markdown fences, or `<think>` outputs."""
+    """Extract a JSON object robustly from raw text, markdown fences, `<think>`, or braced math prose."""
     text = _THINK_TAG_RE.sub("", raw_text or "").strip()
     if not text:
         return {}
@@ -208,12 +208,24 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             pass
 
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        parsed = json.loads(text[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
+    decoder = json.JSONDecoder()
+    pos = 0
+    best_obj: dict[str, Any] | None = None
+    while True:
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                best_obj = obj
+                pos = end
+                continue
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
+    if best_obj is not None:
+        return best_obj
     raise ValueError(f"Model response did not contain a valid JSON object: {text[:240]}")
 
 

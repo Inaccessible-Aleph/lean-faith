@@ -443,14 +443,21 @@ def _audit_joint_roots(
     fp = compute_fingerprint(joint_decl, spec_text=spec_text)
 
     findings: list[Finding] = []
+    suppressed_all: set[str] = set()
     for d in matched_decls:
-        findings.extend(
-            evaluate_static_rules(
-                d,
-                custom_junk_rules=project_cfg.custom_junk_rules,
-                defer_nat_sub_to_probes=cfg.run_probes,
-            )
+        d_static = evaluate_static_rules(
+            d,
+            custom_junk_rules=project_cfg.custom_junk_rules,
+            defer_nat_sub_to_probes=cfg.run_probes,
         )
+        d_kept, d_sup = apply_config_and_suppressions(
+            decl_name=d.declName,
+            findings=d_static,
+            project_cfg=project_cfg,
+            file_sup=file_sup,
+        )
+        findings.extend(d_kept)
+        suppressed_all.update(d_sup)
 
     probe_timeout = cfg.probe_timeout_s if cfg.probe_timeout_s is not None else project_cfg.probe_timeout_s
     probe_chunk_size = cfg.probe_chunk_size if cfg.probe_chunk_size is not None else project_cfg.probe_chunk_size
@@ -472,22 +479,49 @@ def _audit_joint_roots(
         )
         agg_inc_probes: list[str] = []
         agg_inc_reasons: list[str] = []
+        agg_redundant: list[str] = []
+        agg_traps: list[str] = []
+        agg_notes: list[str] = []
+        merged_ps = DynamicProbeSummary(ran=True, batched=True, probe_status="complete")
         for d in matched_decls:
             ps, pf = batch_probes[d.declName]
-            findings.extend(pf)
-            if ps.ran:
-                probe_summary = ps
+            pf_kept, pf_sup = apply_config_and_suppressions(
+                decl_name=d.declName,
+                findings=pf,
+                project_cfg=project_cfg,
+                file_sup=file_sup,
+            )
+            findings.extend(pf_kept)
+            suppressed_all.update(pf_sup)
+            merged_ps.used_olean_import = merged_ps.used_olean_import or ps.used_olean_import
+            merged_ps.vacuity_checked = merged_ps.vacuity_checked or ps.vacuity_checked
+            merged_ps.premises_contradictory = merged_ps.premises_contradictory or ps.premises_contradictory
+            merged_ps.falsifiability_checked = merged_ps.falsifiability_checked or ps.falsifiability_checked
+            merged_ps.negation_provable = merged_ps.negation_provable or ps.negation_provable
+            merged_ps.plausible_checked = merged_ps.plausible_checked or ps.plausible_checked
+            if ps.plausible_counterexample and not merged_ps.plausible_counterexample:
+                merged_ps.plausible_counterexample = ps.plausible_counterexample
+            merged_ps.triviality_checked = merged_ps.triviality_checked or ps.triviality_checked
+            merged_ps.conclusion_trivial_without_hyps = (
+                merged_ps.conclusion_trivial_without_hyps or ps.conclusion_trivial_without_hyps
+            )
+            merged_ps.ablation_checked = merged_ps.ablation_checked or ps.ablation_checked
+            merged_ps.reachability_checked = merged_ps.reachability_checked or ps.reachability_checked
+            merged_ps.elapsed_ms += ps.elapsed_ms
+            agg_redundant.extend(ps.redundant_hypotheses)
+            agg_traps.extend(ps.reachable_traps)
+            agg_notes.extend(ps.notes)
             for ip in ps.incomplete_probes:
                 agg_inc_probes.append(f"{d.declName}:{ip}")
             agg_inc_reasons.extend(ps.incomplete_reasons)
+        merged_ps.redundant_hypotheses = list(dict.fromkeys(agg_redundant))
+        merged_ps.reachable_traps = list(dict.fromkeys(agg_traps))
+        merged_ps.notes = list(dict.fromkeys(agg_notes))
         if agg_inc_probes:
-            probe_summary = probe_summary.model_copy(
-                update={
-                    "probe_status": "incomplete",
-                    "incomplete_probes": list(dict.fromkeys(agg_inc_probes)),
-                    "incomplete_reasons": list(dict.fromkeys(agg_inc_reasons)),
-                }
-            )
+            merged_ps.probe_status = "incomplete"
+            merged_ps.incomplete_probes = list(dict.fromkeys(agg_inc_probes))
+            merged_ps.incomplete_reasons = list(dict.fromkeys(agg_inc_reasons))
+        probe_summary = merged_ps
 
     local_block_cache = block_cache if block_cache is not None else {}
     review_cone = _compute_project_review_cone(
@@ -529,12 +563,13 @@ def _audit_joint_roots(
                     complete=(probe_summary.probe_status != "incomplete"),
                 )
 
-    filtered_findings, suppressed_rules = apply_config_and_suppressions(
+    filtered_findings, extra_sup = apply_config_and_suppressions(
         decl_name=matched_decls[0].declName,
         findings=findings,
         project_cfg=project_cfg,
         file_sup=file_sup,
     )
+    suppressed_rules = sorted(suppressed_all | set(extra_sup))
     lifecycle = "pre-proof" if joint_decl.usesSorry else "post-proof"
     return [
         DeclAuditResult(

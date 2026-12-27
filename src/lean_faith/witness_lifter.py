@@ -21,22 +21,22 @@ import tempfile
 from pathlib import Path
 
 from lean_faith.config import ProjectConfig
-from lean_faith.dynamic_probes import run_dynamic_probes_batch
+from lean_faith.dynamic_probes import _extract_module_open_prefix, run_dynamic_probes_batch
 from lean_faith.ir import DeclIR, DivergingWitness, FixRecheckResult, Severity
 from lean_faith.lean_runner import extract_file_ir, find_lake_root, run_lean_snippet
 from lean_faith.static_rules import evaluate_static_rules
 
 _FORBIDDEN_SNIPPET_RE = re.compile(r"\b(sorry|admit|axiom|unsafe|implemented_by|extern|csimp)\b")
 _ASSIGN_RE = re.compile(
-    r"\b([A-Za-z_][A-Za-z0-9_']*)\s*=\s*(-?\d+(?:/\d+)?|true|false|\[\])",
+    r"([^\W\d][\w'\u2070-\u209f\u00b2\u00b3\u00b9]*)\s*=\s*(-?\d+(?:/\d+)?|true|false|\[\])",
     re.IGNORECASE,
 )
 _STRICT_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
 
 def _axioms_are_pure(stdout: str, decl_name: str) -> bool:
-    """Confirm `#print axioms <decl_name>` reports zero `sorryAx` and zero untrusted axioms."""
-    if "sorryAx" in stdout or "Lean.ofReduceBool" in stdout or "Lean.trustCompiler" in stdout:
+    """Confirm `#print axioms <decl_name>` appeared AND reports zero `sorryAx`/untrusted axioms."""
+    if not stdout or "sorryAx" in stdout or "Lean.ofReduceBool" in stdout or "Lean.trustCompiler" in stdout:
         return False
     for line in stdout.splitlines():
         if decl_name in line and "does not depend on any axioms" in line:
@@ -47,26 +47,29 @@ def _axioms_are_pure(stdout: str, decl_name: str) -> bool:
                 return False
             axs = [a.strip() for a in m.group(1).split(",") if a.strip()]
             return all(ax in _STRICT_AXIOMS for ax in axs)
-    return True
+    return False
 
 
-def _extract_witness_assignments(decl: DeclIR, witness_text: str) -> list[str]:
-    """Match concrete discrete/rational values in `witness_text` against `decl`'s leading data binders."""
+def _extract_witness_call_args(decl: DeclIR, witness_text: str) -> list[str]:
+    """Match concrete discrete/rational values in `witness_text` against explicit binders (inserting `?_` for Prop slots)."""
     found = {m.group(1): m.group(2) for m in _ASSIGN_RE.finditer(witness_text or "")}
     if not found:
         return []
-    data_binders = [b for b in decl.binders if not b.isProp and not b.isInstance]
-    if not data_binders:
-        return []
-    vals: list[str] = []
-    for b in data_binders:
+    args: list[str] = []
+    matched_any_val = False
+    for b in decl.binders:
+        if b.binderKind in ("implicit", "strict_implicit", "inst_implicit") or b.isInstance:
+            continue
+        if b.isProp:
+            args.append("?_")
+            continue
         if b.name in found:
             raw_v = found[b.name]
-            # Wrap negative numbers or fractions in parentheses for Lean application
-            vals.append(f"({raw_v})" if ("-" in raw_v or "/" in raw_v) else raw_v)
+            args.append(f"({raw_v})" if ("-" in raw_v or "/" in raw_v) else raw_v)
+            matched_any_val = True
         else:
-            break
-    return vals
+            return []
+    return args if matched_any_val else []
 
 
 def _run_checked_refutation(
@@ -112,34 +115,51 @@ def lift_witness_to_lean_refutation(
     lake_root = find_lake_root(target)
     source_text = target.read_text(encoding="utf-8", errors="replace")
 
-    # 1. Try LLM-supplied optional Lean example directly first
+    open_prefix = _extract_module_open_prefix(decl.declName)
+
+    # 1. Try LLM-supplied optional Lean example directly first (upgrading `example` to a named theorem for axiom purity check)
     if witness.optional_lean_example:
+        raw_ex = witness.optional_lean_example.strip()
+        ex_name: str | None = None
+        if re.match(r"^example\b", raw_ex):
+            ex_name = "_lean_faith_llm_ex"
+            checked_ex = re.sub(r"^example\b", f"theorem {ex_name}", raw_ex, count=1)
+        else:
+            m_thm = re.match(r"^(?:private\s+)?(?:theorem|lemma)\s+([^\s:(\[{]+)", raw_ex)
+            ex_name = m_thm.group(1) if m_thm else None
+            checked_ex = raw_ex
         ok, note = _run_checked_refutation(
-            source_text, witness.optional_lean_example, target.parent, lake_root, timeout_s
+            source_text,
+            f"{open_prefix}{checked_ex}",
+            target.parent,
+            lake_root,
+            timeout_s,
+            refute_name=ex_name,
         )
         if ok:
-            return True, note, witness.optional_lean_example.strip()
+            return True, note, raw_ex
 
-    # 2. Lift discrete/rational assignments (`n = 0`, `a = 0, b = 1`, etc.) into a formal `¬ stmt` theorem
-    prop_expr = decl.prettyType.strip()
+    # 2. Lift discrete/rational assignments (`n = 0`, `α = 6`, `a = 0, b = 1`, etc.) into a formal `¬ stmt` theorem
+    prop_expr = (decl.probeType or decl.prettyType).strip()
     if not prop_expr or len(prop_expr) > 2000:
         return False, "Statement unavailable or too large for automatic refutation lifting.", None
 
     refute_name = "_lean_faith_lifted_refute"
-    vals = _extract_witness_assignments(decl, witness.object_description)
+    call_args = _extract_witness_call_args(decl, witness.object_description)
     candidates: list[str] = []
-    if vals:
-        app_args = " ".join(vals)
+    if call_args:
+        app_args = " ".join(call_args)
         candidates.append(
+            f"{open_prefix}"
             f"theorem {refute_name} : ¬ ({prop_expr}) := by\n"
-            f"  intro h\n"
-            f"  have h_w := h {app_args}\n"
-            f"  first | (omega) | (decide) | (simp_all; done) | (grind)"
+            f"  intro _lf_h\n"
+            f"  refine absurd (_lf_h {app_args}) ?_ <;> first | decide | omega | (simp; done)"
         )
     # 3. Direct tactic refutation fallback (catches counterexamples without explicit assignment syntax)
     candidates.append(
+        f"{open_prefix}"
         f"theorem {refute_name} : ¬ ({prop_expr}) := by\n"
-        f"  intro h\n"
+        f"  intro _lf_h\n"
         f"  first | (omega) | (decide) | (simp_all; done) | (grind)"
     )
 

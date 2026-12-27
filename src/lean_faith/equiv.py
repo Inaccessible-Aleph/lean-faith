@@ -15,7 +15,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from lean_faith.dynamic_probes import find_lean_error_lines, parse_print_axioms_hits
+from lean_faith.dynamic_probes import (
+    _PRIVATE_DECL_RE,
+    find_lean_error_lines,
+    parse_print_axioms_hits,
+)
 from lean_faith.ir import EquivalenceResult
 from lean_faith.lean_runner import (
     find_lake_root,
@@ -44,18 +48,69 @@ _BEQ_TACTIC_CHAIN = (
 )
 
 
+def _find_top_level_token(text: str, tok: str, start: int = 0) -> int:
+    """Return index of top-level `tok` (outside `()`, `[]`, `{}`, `⦃⦄`, strings), or -1."""
+    depth = 0
+    in_str = False
+    i = start
+    n = len(text)
+    t_len = len(tok)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch in "([{⦃":
+            depth += 1
+            i += 1
+            continue
+        if ch in ")]}⦄":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and text[i : i + t_len] == tok:
+            # Avoid matching `:=` when searching for `:`
+            if tok == ":" and i + 1 < n and text[i + 1] == "=":
+                i += 2
+                continue
+            return i
+        i += 1
+    return -1
+
+
 def _strip_leading_decl_wrapper(stmt: str) -> str:
-    """Allow passing either a bare Prop (`∀ n, ...`) or a `theorem foo ... : Prop` snippet."""
+    """Allow passing either a bare Prop (`∀ n, ...`) or a `theorem foo (n : Nat) : Prop := ...`."""
     s = stmt.strip()
     m = re.match(
-        r"^(?:private\s+|protected\s+)?(?:theorem|lemma|example)\s+[A-Za-z0-9_'.]*\s*(.*?)\s*:\s*(.+?)(?::=.*)?$",
+        r"^(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable)\s+)*"
+        r"(?:theorem|lemma|example)\b",
         s,
-        re.DOTALL,
     )
     if not m:
         return s
-    binders = m.group(1).strip()
-    body = m.group(2).strip()
+    rest = s[m.end() :].lstrip()
+    kw = s[: m.end()].split()[-1]
+    # Skip declaration name (including Unicode identifiers) for theorem/lemma
+    if kw in ("theorem", "lemma"):
+        m_name = re.match(r"^[^\s:(\[{⦃]+", rest)
+        if m_name:
+            rest = rest[m_name.end() :].lstrip()
+    colon_idx = _find_top_level_token(rest, ":")
+    if colon_idx == -1:
+        return s
+    binders = rest[:colon_idx].strip()
+    after_colon = rest[colon_idx + 1 :].strip()
+    assign_idx = _find_top_level_token(after_colon, ":=")
+    body = after_colon[:assign_idx].strip() if assign_idx != -1 else after_colon
     if binders:
         return f"∀ {binders}, {body}"
     return body
@@ -80,11 +135,12 @@ def check_statement_equivalence(
         target = context_file.resolve()
         cwd = target.parent
         lake_root = find_lake_root(target)
-        mod = resolve_compiled_module_name(target, lake_root)
+        raw_ctx = target.read_text(encoding="utf-8", errors="replace")
+        mod = None if _PRIVATE_DECL_RE.search(raw_ctx) else resolve_compiled_module_name(target, lake_root)
         if mod is not None:
             context_code = f"import {mod}\n" + context_code
         else:
-            context_code = target.read_text(encoding="utf-8", errors="replace").rstrip() + "\n\n" + context_code
+            context_code = raw_ctx.rstrip() + "\n\n" + context_code
 
     code = (
         f"{context_code}\n"
@@ -197,11 +253,12 @@ def check_shadow_alignment(
         target = context_file.resolve()
         cwd = target.parent
         lake_root = find_lake_root(target)
-        mod = resolve_compiled_module_name(target, lake_root)
+        raw_ctx = target.read_text(encoding="utf-8", errors="replace")
+        mod = None if _PRIVATE_DECL_RE.search(raw_ctx) else resolve_compiled_module_name(target, lake_root)
         if mod is not None:
             context_code = f"import {mod}\n" + context_code
         else:
-            context_code = target.read_text(encoding="utf-8", errors="replace").rstrip() + "\n\n" + context_code
+            context_code = raw_ctx.rstrip() + "\n\n" + context_code
 
     shadow_decls: list[str] = []
     fwd_blocks: list[str] = []

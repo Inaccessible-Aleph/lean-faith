@@ -4,37 +4,178 @@ from __future__ import annotations
 
 import re
 
-from lean_faith.ir import DeclIR, Finding, SCIDimension, Severity
+from lean_faith.ir import DeclIR, DivSignal, Finding, NatSubSignal, SCIDimension, Severity
 from lean_faith.junk_registry import JunkValueRule, evaluate_junk_registry
 
 _COMPILER_TRUST_AXIOMS = frozenset({"Lean.ofReduceBool", "Lean.trustCompiler"})
 
 
-def _has_denom_guard(decl: DeclIR, denom_pretty: str) -> bool:
-    """Heuristic check for an explicit nonzero/positivity guard on `denom_pretty` in premises."""
-    denom = denom_pretty.strip()
+def _norm_expr(s: str) -> str:
+    s = re.sub(r"\s+", " ", s.strip())
+    while s.startswith("(") and s.endswith(")"):
+        # Strip redundant outer parens only if balanced
+        depth = 0
+        balanced = True
+        for i, ch in enumerate(s[:-1]):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i > 0:
+                    balanced = False
+                    break
+        if balanced and depth == 1:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _is_nat_sub_syntactically_guarded(site: NatSubSignal) -> bool:
+    """Sound syntactic per-site guard check used ONLY when `--no-probes` skips Layer 2.
+
+    Relies on capture-avoiding alpha-renamed `lhsPretty`/`rhsPretty`/`pathConds` from Extract.lean,
+    so shadowed inner variables (`a__lf1`) never match outer guards (`b ≤ a`).
+    """
+    lhs = _norm_expr(site.lhsPretty)
+    rhs = _norm_expr(site.rhsPretty)
+    if not lhs or not rhs:
+        return False
+    if rhs == "0" or lhs == rhs:
+        return True
+    # `(k + c) - r` where literal c >= r (e.g. `(k + 1) - 1`)
+    if rhs.isdigit():
+        r_val = int(rhs)
+        m_add = re.match(r"^.+\+\s*(\d+)$", lhs)
+        if m_add and int(m_add.group(1)) >= r_val:
+            return True
+
+    le_edges: set[tuple[str, str]] = set()
+    for raw_pc in site.pathConds:
+        pc = _norm_expr(raw_pc)
+        # Direct `rhs ≤ lhs`, `rhs < lhs`, `lhs ≥ rhs`, `lhs > rhs`
+        for op, swap in (("≤", False), ("<=", False), ("<", False), ("≥", True), (">=", True), (">", True)):
+            pat = rf"^(.+?)\s*{re.escape(op)}\s*(.+)$"
+            m = re.match(pat, pc)
+            if m:
+                a_t = _norm_expr(m.group(1))
+                b_t = _norm_expr(m.group(2))
+                lo, hi = (b_t, a_t) if swap else (a_t, b_t)
+                if lo == rhs and hi == lhs:
+                    return True
+                le_edges.add((lo, hi))
+                # Handle `rhs + k ≤ lhs`
+                if rhs.isdigit() is False and lo.startswith(f"{rhs} + ") and hi == lhs:
+                    return True
+        # Negated strict order from `else` branch: `¬ (lhs < rhs)` or `¬ (rhs > lhs)`
+        m_neg = re.match(r"^¬\s*\((.+)\)$", pc)
+        if m_neg:
+            inner = _norm_expr(m_neg.group(1))
+            if inner in (f"{lhs} < {rhs}", f"{rhs} > {lhs}"):
+                return True
+        # `rhs == 1` guarded by `lhs = _.succ` / `lhs = _ + 1` / `lhs ≠ 0` / `0 < lhs` / `lhs > 0`
+        if rhs == "1":
+            if pc in (f"{lhs} ≠ 0", f"0 ≠ {lhs}", f"0 < {lhs}", f"{lhs} > 0"):
+                return True
+            if re.match(rf"^\(?{re.escape(lhs)}\)?\s*=\s*\(?.*(?:\.succ|\+\s*1)\)?$", pc):
+                return True
+
+    # 1-hop transitivity: rhs ≤ mid and mid ≤ lhs
+    return any(lo == rhs and (mid, lhs) in le_edges for lo, mid in le_edges)
+
+
+_NAT_INT_DOMAINS = frozenset({"Nat", "ℕ", "Int", "ℤ"})
+
+
+def _is_div_syntactically_guarded(div: DivSignal, decl: DeclIR) -> bool:
+    """Path-sensitive syntactic nonzero/positivity guard check for division denominators.
+
+    Uses `div.pathConds` (alpha-renamed in Extract.lean so shadowed variables never capture
+    outer guards); falls back to `decl.binders` only when `div.pathConds` and `div.localBinders`
+    are both empty (synthetic unit-test DeclIRs).
+    """
+    denom = _norm_expr(div.denomPretty)
     if not denom:
         return False
+    if div.isNonzeroLiteral:
+        return True
+    # Unconditionally positive Nat expression like `b + 1`, `n + 2`, `k.succ`
+    dom = div.domainType.strip()
+    if dom in ("Nat", "ℕ"):
+        if re.match(r"^.+\+\s*[1-9]\d*$", denom) or re.match(r"^[1-9]\d*\s*\+\s*.+$", denom):
+            return True
+        if denom.endswith(".succ") or denom.startswith("Nat.succ "):
+            return True
+
     escaped = re.escape(denom)
     guard_patterns = [
-        rf"\b{escaped}\s*(≠|!=|>)\s*0\b",
-        rf"\b0\s*<\s*{escaped}\b",
+        rf"(?:^|\b){escaped}\s*(?:≠|!=|>|<)\s*0(?:\b|$)",
+        rf"(?:^|\b)0\s*(?:<|>|≠|!=)\s*{escaped}(?:\b|$)",
         rf"\b(?:instLTNat\.lt|LT\.lt|Nat\.lt)\s+0\s+{escaped}\b",
         rf"\b(?:GT\.gt)\s+{escaped}\s+0\b",
         rf"\bNe\s+{escaped}\s+0\b",
         rf"\bNe\s+0\s+{escaped}\b",
         rf"\bNot\s*\(\s*Eq\s+{escaped}\s+0\s*\)",
+        rf"¬\s*\(\s*{escaped}\s*=\s*0\s*\)",
+        rf"¬\s*\(\s*0\s*=\s*{escaped}\s*\)",
         rf"\bNeZero\s+{escaped}\b",
         rf"\bIsUnit\s+{escaped}\b",
         rf"\bPos\b.*\b{escaped}\b",
+        rf"^\(?{escaped}\)?\s*=\s*\(?.*(?:\.succ|\+\s*[1-9]\d*)\)?$",
+        rf"^(?:[1-9]\d*)\s*(?:≤|<=|<)\s*{escaped}$",
+        rf"^{escaped}\s*(?:≥|>=|>)\s*(?:[1-9]\d*)$",
     ]
-    for b in decl.binders:
-        if not b.isProp:
-            continue
-        t = b.prettyType
+
+    if div.pathConds or div.localBinders:
+        conds = [_norm_expr(pc) for pc in div.pathConds]
+        # Also include named Prop binders from localBinders
+        for lb in div.localBinders:
+            if lb.isProp:
+                conds.append(_norm_expr(lb.prettyType))
+    else:
+        conds = [_norm_expr(b.prettyType) for b in decl.binders if b.isProp]
+
+    # Check direct guard patterns and 1-hop positivity transitivity (`0 < c` and `c ≤ denom`)
+    pos_vars: set[str] = set()
+    le_edges: list[tuple[str, str]] = []
+    for t in conds:
         if any(re.search(pat, t) for pat in guard_patterns):
             return True
-    return False
+        m_pos1 = re.match(r"^0\s*<\s*(.+)$", t)
+        m_pos2 = re.match(r"^(.+?)\s*>\s*0$", t)
+        m_ge1 = re.match(r"^([1-9]\d*)\s*(?:≤|<=)\s*(.+)$", t)
+        m_ge2 = re.match(r"^(.+?)\s*(?:≥|>=)\s*([1-9]\d*)$", t)
+        if m_pos1:
+            pos_vars.add(_norm_expr(m_pos1.group(1)))
+        elif m_pos2:
+            pos_vars.add(_norm_expr(m_pos2.group(1)))
+        elif m_ge1:
+            pos_vars.add(_norm_expr(m_ge1.group(2)))
+        elif m_ge2:
+            pos_vars.add(_norm_expr(m_ge2.group(1)))
+        for op, swap in (("≤", False), ("<=", False), ("<", False), ("≥", True), (">=", True), (">", True)):
+            m_rel = re.match(rf"^(.+?)\s*{re.escape(op)}\s*(.+)$", t)
+            if m_rel:
+                a_t = _norm_expr(m_rel.group(1))
+                b_t = _norm_expr(m_rel.group(2))
+                lo, hi = (b_t, a_t) if swap else (a_t, b_t)
+                le_edges.append((lo, hi))
+    if denom in pos_vars:
+        return True
+    return any(lo in pos_vars and hi == denom for lo, hi in le_edges)
+
+
+def _has_denom_guard(decl: DeclIR, denom_pretty: str) -> bool:
+    """Backwards-compatible helper checking whether `denom_pretty` is guarded in `decl`."""
+    return _is_div_syntactically_guarded(
+        DivSignal(
+            domainType="",
+            denomPretty=denom_pretty,
+            isNonzeroLiteral=False,
+            exprPretty=denom_pretty,
+        ),
+        decl,
+    )
 
 
 def evaluate_static_rules(
@@ -54,6 +195,8 @@ def evaluate_static_rules(
     if not defer_nat_sub_to_probes or (sig.natSubExprs and not sig.natSubSites):
         if sig.natSubSites:
             for site in sig.natSubSites:
+                if _is_nat_sub_syntactically_guarded(site):
+                    continue
                 findings.append(
                     Finding(
                         rule_id="LSG001",
@@ -89,10 +232,18 @@ def evaluate_static_rules(
                 )
 
     # LSG002: Division without denominator nonzero guard
+    # When Layer 2 probes run (`defer_nat_sub_to_probes=True`), Nat/Int division sites with
+    # local context are verified per-site in Layer 2 via `omega`/`simp_all`; non-Nat/Int domains
+    # (Real, Rat, Complex, generic) and `--no-probes` runs use path-sensitive syntactic checks.
     unguarded_divs = [
         d
         for d in sig.divExprs
-        if not d.isNonzeroLiteral and not _has_denom_guard(decl, d.denomPretty)
+        if not d.isNonzeroLiteral
+        and not (
+            defer_nat_sub_to_probes
+            and d.domainType.strip() in _NAT_INT_DOMAINS
+        )
+        and not _is_div_syntactically_guarded(d, decl)
     ]
     if unguarded_divs:
         examples = [f"`{d.exprPretty}` (domain `{d.domainType}`)" for d in unguarded_divs[:3]]

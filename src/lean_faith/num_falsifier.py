@@ -79,6 +79,8 @@ _FORBIDDEN_CALLS = frozenset(
 )
 _MAX_STDOUT_BYTES = 65536
 _MAX_LITERAL_EXPONENT = 10000
+_MAX_LITERAL_SHIFT = 10000
+_MAX_LITERAL_SEQ_REPEAT = 1_000_000
 _SANDBOX_MEMORY_BYTES = 256 * 1024 * 1024
 _SANDBOX_CPU_SECONDS = 15
 
@@ -273,8 +275,17 @@ def validate_python_sandbox_ast(code: str) -> tuple[bool, str]:
                 return False, f"Disallowed from-import: {node.module}"
         elif isinstance(node, (ast.Global, ast.Nonlocal, ast.Delete)):
             return False, f"Disallowed statement: {type(node).__name__}"
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
-            return False, f"Disallowed builtin call: {node.func.id}"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in _FORBIDDEN_CALLS:
+                return False, f"Disallowed builtin call: {node.func.id}"
+            if node.func.id == "pow" and len(node.args) >= 2:
+                exp_arg = node.args[1]
+                if (
+                    isinstance(exp_arg, ast.Constant)
+                    and isinstance(exp_arg.value, (int, float))
+                    and abs(exp_arg.value) > _MAX_LITERAL_EXPONENT
+                ):
+                    return False, f"Disallowed huge pow() exponent: {exp_arg.value}"
         elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
             return False, f"Disallowed dunder attribute access: {node.attr}"
         elif isinstance(node, ast.Name) and node.id.startswith("__") and node.id.endswith("__"):
@@ -288,6 +299,25 @@ def validate_python_sandbox_ast(code: str) -> tuple[bool, str]:
                 and abs(node.right.value) > _MAX_LITERAL_EXPONENT
             ):
                 return False, f"Disallowed huge exponent literal: {node.right.value}"
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.LShift):
+            if (
+                isinstance(node.right, ast.Constant)
+                and isinstance(node.right.value, int)
+                and abs(node.right.value) > _MAX_LITERAL_SHIFT
+            ):
+                return False, f"Disallowed huge bit-shift literal: {node.right.value}"
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            for seq_side, cnt_side in ((node.left, node.right), (node.right, node.left)):
+                is_seq = isinstance(seq_side, (ast.List, ast.Tuple)) or (
+                    isinstance(seq_side, ast.Constant) and isinstance(seq_side.value, (str, bytes))
+                )
+                if (
+                    is_seq
+                    and isinstance(cnt_side, ast.Constant)
+                    and isinstance(cnt_side.value, int)
+                    and cnt_side.value > _MAX_LITERAL_SEQ_REPEAT
+                ):
+                    return False, f"Disallowed huge sequence repetition literal: {cnt_side.value}"
 
     return True, "ok"
 

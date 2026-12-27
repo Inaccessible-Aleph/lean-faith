@@ -38,8 +38,49 @@ private def hasGuardInPremises (e : Expr) (guardSuffixes : List String) : Bool :
     | _ => false
   go e
 
-private def checkTheoremType (stx : Syntax) (declName : Name) (ty : Expr) : CommandElabM Unit := do
+private def peelConclusion : Expr → Expr
+  | .forallE _ _ body _ => peelConclusion body
+  | e => e
+
+private def isZeroNatExpr (e : Expr) : Bool :=
+  match e.nat? with
+  | some 0 => true
+  | _ =>
+    match e.getAppFn with
+    | .const ``OfNat.ofNat _ =>
+      let args := e.getAppArgs
+      args.size >= 2 && args[1]!.nat? == some 0
+    | .const ``Nat.zero _ => true
+    | _ => false
+
+private def checkTheoremType (stx : Syntax) (declName : Name) (ty : Expr) (val? : Option Expr) : CommandElabM Unit := do
   let consts := collectConstNames ty
+  let concl := peelConclusion ty
+
+  -- LSG008: Trivially true Nat non-negativity or syntactic tautology
+  let cFn := concl.getAppFn
+  let cArgs := concl.getAppArgs
+  let isNatNonneg :=
+    (cFn.isConstOf ``LE.le && cArgs.size >= 4 && cArgs[0]!.isConstOf ``Nat && isZeroNatExpr cArgs[2]!) ||
+    (cFn.isConstOf ``GE.ge && cArgs.size >= 4 && cArgs[0]!.isConstOf ``Nat && isZeroNatExpr cArgs[3]!)
+  if isNatNonneg then
+    Linter.logLintIf linter.leanFaith stx
+      m!"[lean-faith LSG008] `{declName}` concludes a trivially true `Nat` non-negativity inequality (`0 ≤ e`)."
+
+  -- LSG009 / LSG010: Direct `native_decide` (`Lean.ofReduceBool`) or `@[csimp]`/`@[implemented_by]` in proof
+  if let some val := val? then
+    let env ← getEnv
+    let valConsts := collectConstNames val
+    if valConsts.contains ``Lean.ofReduceBool || valConsts.contains ``Lean.trustCompiler then
+      Linter.logLintIf linter.leanFaith stx
+        m!"[lean-faith LSG009] `{declName}` uses `native_decide` / compiler-trust axioms (`Lean.ofReduceBool`)."
+    let csimpMap := (Compiler.CSimp.ext.getState env).map
+    for c in valConsts do
+      if (Compiler.getImplementedBy? env c).isSome || csimpMap.contains c then
+        if env.constants.map₂.contains c then
+          Linter.logLintIf linter.leanFaith stx
+            m!"[lean-faith LSG010] `{declName}` depends on local `@[csimp]`/`@[implemented_by]` override `{c}`."
+          break
 
   -- LSG001: Nat.sub / instSubNat without Nat order guard
   if !(hasAnySuffix consts ["Nat.sub", "instSubNat"]).isEmpty then
@@ -116,7 +157,7 @@ def leanFaithLinter : Linter where
     let some declName ← extractDeclNameFromStx stx | return
     let env ← getEnv
     if let some (.thmInfo thm) := env.find? declName then
-      checkTheoremType stx declName thm.type
+      checkTheoremType stx declName thm.type (some thm.value)
 
 initialize addLinter leanFaithLinter
 

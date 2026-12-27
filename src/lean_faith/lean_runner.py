@@ -278,10 +278,19 @@ def resolve_compiled_module_name(file_path: Path, lake_root: Path | None) -> str
     if not mod_parts:
         return None
     # Check standard Lake 4/5 olean locations: .lake/build/lib/lean/<Mod>.olean or .lake/build/lib/<Mod>.olean
+    # Guard against stale `.olean` files when the user edited the `.lean` file without running `lake build`!
+    try:
+        src_mtime = file_path.resolve().stat().st_mtime
+    except OSError:
+        src_mtime = 0.0
     for sub in ("lib/lean", "lib"):
         olean = lake_root / ".lake" / "build" / sub / Path(*mod_parts).with_suffix(".olean")
         if olean.exists():
-            return ".".join(mod_parts)
+            try:
+                if olean.stat().st_mtime >= src_mtime:
+                    return ".".join(mod_parts)
+            except OSError:
+                continue
     return None
 
 

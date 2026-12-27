@@ -17,9 +17,11 @@ _INLINE_IGNORE_RE = re.compile(
     re.IGNORECASE,
 )
 _DECL_HEADER_RE = re.compile(
-    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|unsafe|partial)\s+)*"
-    r"(?:theorem|lemma|def|abbrev|axiom)\s+(?P<name>[A-Za-z0-9_'.]+)\b"
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|unsafe|partial|local|scoped)\s+)*"
+    r"(?:theorem|lemma|def|abbrev|axiom)\s+(?P<name>[^\s:(\[{⦃]+)"
 )
+_NS_OPEN_RE = re.compile(r"^\s*namespace\s+([^\s]+)")
+_NS_END_RE = re.compile(r"^\s*end(?:\s+([^\s]+))?\s*$")
 _RULE_TOKEN_RE = re.compile(r"\bLSG\d{3}\b", re.IGNORECASE)
 
 
@@ -31,7 +33,7 @@ class ProjectConfig:
     exclude_globs: list[str] = field(default_factory=list)
     enable_plausible: bool = True
     probe_timeout_s: float = 15.0
-    probe_chunk_size: int = 20
+    probe_chunk_size: int = 50
     probe_total_timeout_s: float = 180.0
     custom_junk_rules: list[JunkValueRule] = field(default_factory=list)
     source_path: Path | None = None
@@ -85,7 +87,7 @@ def load_project_config(start_path: Path, explicit_config: Path | None = None) -
     excludes = [str(g).strip() for g in (paths_tbl.get("exclude") or []) if str(g).strip()]
     enable_plausible = bool(probes_tbl.get("enable_plausible", True))
     probe_timeout = float(probes_tbl.get("timeout_seconds", 15.0))
-    probe_chunk_size = max(1, int(probes_tbl.get("chunk_size", 20)))
+    probe_chunk_size = max(1, int(probes_tbl.get("chunk_size", 50)))
     probe_total_timeout = float(probes_tbl.get("total_timeout_seconds", 180.0))
 
     custom_junk: list[JunkValueRule] = []
@@ -120,13 +122,18 @@ class FileSuppressions:
         rid = rule_id.upper()
         if self.file_all or rid in self.file_rules:
             return True
+        if decl_name in self.decl_all or rid in self.decl_rules.get(decl_name, set()):
+            return True
+        # Only fall back to bare short name when `decl_name` itself has no namespace,
+        # OR when an unqualified suppression was recorded at root level (never cross-namespace!)
+        if "." not in decl_name:
+            return False
         short = decl_name.split(".")[-1]
-        for key in (decl_name, short):
-            if key in self.decl_all:
-                return True
-            if rid in self.decl_rules.get(key, set()):
-                return True
-        return False
+        # Allow short match ONLY if no qualified key for the same short name exists
+        has_qualified = any(k.endswith("." + short) for k in self.decl_all) or any(
+            k.endswith("." + short) for k in self.decl_rules
+        )
+        return not has_qualified and (short in self.decl_all or rid in self.decl_rules.get(short, set()))
 
 
 def _parse_directive(line: str) -> tuple[str | None, set[str]]:
@@ -147,16 +154,54 @@ def parse_inline_suppressions(source_text: str) -> FileSuppressions:
     Supported forms:
       - `-- lean-faith: ignore-file LSG001, LSG002 reason="..."`
       - `-- lean-faith: ignore-all reason="..."` (above a theorem or on the same line)
-      - `-- lean-faith: ignore LSG001 reason="..."` (within 3 lines above or on declaration line)
+      - `-- lean-faith: ignore LSG001 reason="..."` (above a theorem, even across multi-line docstrings)
     """
     sup = FileSuppressions()
     lines = source_text.splitlines()
+    ns_stack: list[str] = []
     pending_rules: set[str] = set()
     pending_all = False
     gap_lines = 0
+    block_comment_depth = 0
 
     for line in lines:
         stripped = line.strip()
+
+        # Track nested Lean block comments / docstrings (`/- ... -/`, `/-- ... -/`) without losing pending directives
+        if block_comment_depth > 0:
+            block_comment_depth += stripped.count("/-") - stripped.count("-/")
+            block_comment_depth = max(0, block_comment_depth)
+            continue
+
+        if stripped.startswith("/-"):
+            opens = stripped.count("/-")
+            closes = stripped.count("-/")
+            if opens > closes:
+                block_comment_depth = opens - closes
+            continue
+
+        m_ns = _NS_OPEN_RE.match(line)
+        if m_ns:
+            ns_stack.extend(m_ns.group(1).split("."))
+            pending_rules.clear()
+            pending_all = False
+            gap_lines = 0
+            continue
+
+        m_end = _NS_END_RE.match(line)
+        if m_end:
+            end_name = m_end.group(1) or ""
+            if end_name:
+                parts = end_name.split(".")
+                if ns_stack and ns_stack[-len(parts) :] == parts:
+                    del ns_stack[-len(parts) :]
+            elif ns_stack:
+                ns_stack.pop()
+            pending_rules.clear()
+            pending_all = False
+            gap_lines = 0
+            continue
+
         scope, rule_ids = _parse_directive(line)
         decl_match = _DECL_HEADER_RE.match(line)
 
@@ -168,7 +213,8 @@ def parse_inline_suppressions(source_text: str) -> FileSuppressions:
             continue
 
         if decl_match:
-            dname = decl_match.group("name")
+            raw_dname = decl_match.group("name")
+            full_dname = ".".join([*ns_stack, raw_dname]) if ns_stack else raw_dname
             combined_rules = set(pending_rules)
             combined_all = pending_all
             if scope is not None:
@@ -177,9 +223,9 @@ def parse_inline_suppressions(source_text: str) -> FileSuppressions:
                 else:
                     combined_rules.update(rule_ids)
             if combined_all:
-                sup.decl_all.add(dname)
+                sup.decl_all.add(full_dname)
             elif combined_rules:
-                sup.decl_rules.setdefault(dname, set()).update(combined_rules)
+                sup.decl_rules.setdefault(full_dname, set()).update(combined_rules)
             pending_rules.clear()
             pending_all = False
             gap_lines = 0
@@ -193,8 +239,8 @@ def parse_inline_suppressions(source_text: str) -> FileSuppressions:
             gap_lines = 0
             continue
 
-        # Allow docstrings, attributes, or up to 2 blank/comment lines between directive and theorem
-        if not stripped or stripped.startswith("--") or stripped.startswith("/--") or stripped.startswith("@[") or stripped.endswith("-/"):
+        # Allow attributes or up to 6 blank/comment lines between directive and theorem
+        if not stripped or stripped.startswith("--") or stripped.startswith("@["):
             gap_lines += 1
             if gap_lines > 6:
                 pending_rules.clear()

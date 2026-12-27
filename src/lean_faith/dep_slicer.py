@@ -298,6 +298,13 @@ def _parse_file_blocks(
                 scope_stack.append(("section", sec_name, []))
                 continue
 
+            if stripped == "mutual":
+                _flush()
+                in_ctx_directive = False
+                pending_attrs.clear()
+                scope_stack.append(("mutual", "", []))
+                continue
+
             m_end = _END_RE.match(stripped)
             if m_end:
                 _flush()
@@ -457,14 +464,50 @@ def _strip_theorem_proof_body(code: str) -> str:
 
     Proof bodies are verified by the Lean kernel and do NOT alter the theorem's statement semantics;
     stripping everything after `:=` prevents proof-only helper lemmas/defs from polluting the cone.
+    Skips string literals, line comments (`--`), and nested block comments (`/- ... -/`).
     """
     depth_paren = 0
     depth_brack = 0
     depth_brace = 0
+    block_comment = 0
+    in_str = False
     i = 0
     n = len(code)
     while i < n:
         ch = code[i]
+        if block_comment > 0:
+            if ch == "/" and i + 1 < n and code[i + 1] == "-":
+                block_comment += 1
+                i += 2
+                continue
+            if ch == "-" and i + 1 < n and code[i + 1] == "/":
+                block_comment -= 1
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and code[i + 1] == "-":
+            nl = code.find("\n", i + 2)
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        if ch == "/" and i + 1 < n and code[i + 1] == "-":
+            block_comment = 1
+            i += 2
+            continue
         if ch == "(":
             depth_paren += 1
         elif ch == ")" and depth_paren > 0:
@@ -473,9 +516,9 @@ def _strip_theorem_proof_body(code: str) -> str:
             depth_brack += 1
         elif ch == "]" and depth_brack > 0:
             depth_brack -= 1
-        elif ch == "{":
+        elif ch in ("{", "⦃"):
             depth_brace += 1
-        elif ch == "}" and depth_brace > 0:
+        elif ch in ("}", "⦄") and depth_brace > 0:
             depth_brace -= 1
         elif (
             ch == ":"

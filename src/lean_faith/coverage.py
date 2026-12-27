@@ -83,6 +83,7 @@ class CoverageReport(BaseModel):
     total_items: int = 0
     counts: dict[str, int] = Field(default_factory=dict)
     items: list[CoverageItemResult] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
 
 
 def _normalize_id(s: str) -> str:
@@ -361,6 +362,7 @@ def audit_paper_coverage(
         total_items=len(cov_items),
         counts=counts,
         items=cov_items,
+        errors=list(report.errors),
     )
 
 
@@ -409,6 +411,8 @@ def render_coverage_terminal(report: CoverageReport, console: Console | None = N
             expand=False,
         )
     )
+    for err in report.errors:
+        console.print(f"[bold red]ERROR:[/bold red] {err}")
     if not report.items:
         console.print("[dim]No Blueprint or paper items found (pass `--paper <file.tex|.md>` or ensure `blueprint/` exists).[/dim]")
         return
@@ -439,9 +443,16 @@ def render_coverage_markdown(report: CoverageReport) -> str:
             for k in ("Formalized", "Partial", "Statement only", "Blueprint only", "Missing")
         ),
         "",
+    ]
+    if report.errors:
+        lines.append("> **Audit Errors Encountered:**")
+        for err in report.errors:
+            lines.append(f"> - {err}")
+        lines.append("")
+    lines.extend([
         "| Item | State | Lean Declaration(s) | Rules | Next Action |",
         "| --- | --- | --- | --- | --- |",
-    ]
+    ])
     for it in report.items:
         tcb = " `[TCB_TAINTED]`" if it.tcb_tainted else ""
         decls = ", ".join(f"`{d}`" for d in it.matched_decls) or "—"

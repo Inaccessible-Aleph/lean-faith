@@ -62,8 +62,14 @@ def render_terminal(report: AuditReport, console: Console | None = None) -> None
     for r in report.results:
         sev = r.max_severity
         is_inc = r.probe_status == "incomplete"
+        is_skip = r.probe_status == "skipped"
         if sev is None:
-            risk_str = "[bold magenta]INCOMPLETE[/bold magenta]" if is_inc else "[green]PASS[/green]"
+            if is_inc:
+                risk_str = "[bold magenta]INCOMPLETE[/bold magenta]"
+            elif is_skip:
+                risk_str = "[cyan]STATIC-ONLY[/cyan]"
+            else:
+                risk_str = "[green]PASS[/green]"
         else:
             inc_tag = " [bold magenta](INCOMPLETE)[/bold magenta]" if is_inc else ""
             risk_str = f"[{_SEV_STYLE[sev]}]{sev.value.upper()}[/{_SEV_STYLE[sev]}]{inc_tag}"
@@ -75,6 +81,8 @@ def render_terminal(report: AuditReport, console: Console | None = None) -> None
             notes.append(
                 f"[bold magenta][INCOMPLETE][/bold magenta] Probes unfinished: {inc_list} ({reasons})"
             )
+        elif is_skip:
+            notes.append("[dim]Dynamic kernel probes skipped (--no-probes); L1 static checks only.[/dim]")
         if r.diff_equivalence is not None:
             notes.append(f"[bold blue][DIFF-EQUIV: {r.diff_equivalence.relation}][/bold blue] {r.diff_equivalence.note}")
         for f in r.findings:
@@ -108,14 +116,19 @@ def render_terminal(report: AuditReport, console: Console | None = None) -> None
 
 def render_markdown(report: AuditReport) -> str:
     """Render a concise GitHub PR comment Markdown summary with native `suggestion` blocks."""
+    all_skipped = bool(report.results) and all(r.probe_status == "skipped" for r in report.results)
     if report.max_severity is not None:
         highest_label = (
             f"{report.max_severity.value.upper()} (INCOMPLETE)"
             if report.has_incomplete
             else report.max_severity.value.upper()
         )
+    elif report.has_incomplete:
+        highest_label = "INCOMPLETE"
+    elif all_skipped:
+        highest_label = "STATIC-ONLY"
     else:
-        highest_label = "INCOMPLETE" if report.has_incomplete else "PASS"
+        highest_label = "PASS"
 
     lines = [
         "<!-- lean-faith-report -->",
@@ -151,10 +164,15 @@ def render_markdown(report: AuditReport) -> str:
     ])
     for r in report.results:
         is_inc = r.probe_status == "incomplete"
+        is_skip = r.probe_status == "skipped"
         if r.max_severity is not None:
             risk = f"{r.max_severity.value.upper()} (INCOMPLETE)" if is_inc else r.max_severity.value.upper()
+        elif is_inc:
+            risk = "INCOMPLETE"
+        elif is_skip:
+            risk = "STATIC-ONLY"
         else:
-            risk = "INCOMPLETE" if is_inc else "PASS"
+            risk = "PASS"
         summary_items: list[str] = []
         if is_inc:
             inc_list = ", ".join(r.incomplete_probes) or "unknown"
@@ -164,7 +182,11 @@ def render_markdown(report: AuditReport) -> str:
         for f in r.findings:
             tag = " `[MACHINE_VERIFIED]`" if f.machine_verified else ""
             summary_items.append(f"**{f.rule_id}**{tag}: {f.title}")
-        finding_col = "<br/>".join(summary_items) if summary_items else "Clean"
+        finding_col = (
+            "<br/>".join(summary_items)
+            if summary_items
+            else ("L1 static only (probes skipped)" if is_skip else "Clean")
+        )
         lines.append(f"| `{r.decl_name}` | `{r.lifecycle_stage}` | `{risk}` | {finding_col} |")
 
     for r in report.results:
@@ -310,6 +332,35 @@ def render_sarif(report: AuditReport) -> str:
                 }
             )
 
+    if report.errors:
+        rules_map["LSG901"] = {
+            "id": "LSG901",
+            "name": "AuditElaborationError",
+            "shortDescription": {"text": "Lean file extraction or elaboration failed"},
+            "fullDescription": {
+                "text": (
+                    "One or more target Lean 4 files failed to elaborate or produced fatal "
+                    "audit errors. Unaudited files are reported explicitly and never treated as PASS."
+                )
+            },
+            "properties": {"sci_dimension": "H", "layer": "L0-extract"},
+        }
+        for err in report.errors:
+            results_list.append(
+                {
+                    "ruleId": "LSG901",
+                    "level": "error",
+                    "message": {"text": err},
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {"uri": report.target.replace("\\", "/")},
+                            }
+                        }
+                    ],
+                }
+            )
+
     sarif = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -333,13 +384,18 @@ def render_sarif(report: AuditReport) -> str:
 def render_html(report: AuditReport) -> str:
     """Render a zero-dependency interactive HTML audit dashboard."""
     cards: list[str] = []
-    counts = {"critical": 0, "high": 0, "warn": 0, "info": 0, "incomplete": 0, "pass": 0}
+    counts = {"critical": 0, "high": 0, "warn": 0, "info": 0, "incomplete": 0, "skipped": 0, "pass": 0}
     for r in report.results:
         is_inc = r.probe_status == "incomplete"
+        is_skip = r.probe_status == "skipped"
         if r.max_severity is not None:
             sev_key = r.max_severity.value
+        elif is_inc:
+            sev_key = "incomplete"
+        elif is_skip:
+            sev_key = "skipped"
         else:
-            sev_key = "incomplete" if is_inc else "pass"
+            sev_key = "pass"
         counts[sev_key] += 1
         findings_html = ""
         if is_inc:
@@ -360,7 +416,10 @@ def render_html(report: AuditReport) -> str:
                 f'{html.escape(f.title)}{ev}</div>'
             )
         if not findings_html:
-            findings_html = '<div class="finding sev-pass">Clean — no semantic or vacuity findings.</div>'
+            if is_skip:
+                findings_html = '<div class="finding sev-skipped">L1 static checks clean (Layer 2 kernel probes skipped).</div>'
+            else:
+                findings_html = '<div class="finding sev-pass">Clean — no semantic or vacuity findings.</div>'
 
         extra_blocks = ""
         if r.llm_verdict.ran and r.llm_verdict.blind_translation:
@@ -411,7 +470,8 @@ def render_html(report: AuditReport) -> str:
                 f'<span class="pill cone">Cone {c.review_cone_nodes}/{c.total_project_decls} '
                 f'(-{c.compression_ratio * 100:.0f}%)</span>'
             )
-        meta_pills.append(f'<span class="pill sev-{sev_key}">{sev_key.upper()}</span>')
+        pill_label = "STATIC-ONLY" if sev_key == "skipped" else sev_key.upper()
+        meta_pills.append(f'<span class="pill sev-{sev_key}">{pill_label}</span>')
         if is_inc and sev_key != "incomplete":
             meta_pills.append('<span class="pill sev-incomplete">INCOMPLETE</span>')
 
@@ -447,6 +507,7 @@ header {{ display:flex; justify-content:space-between; align-items:center; flex-
 .pill.sev-high {{ color:var(--high); border-color:var(--high); }}
 .pill.sev-warn {{ color:var(--warn); border-color:var(--warn); }}
 .pill.sev-incomplete {{ color:var(--inc); border-color:var(--inc); }}
+.pill.sev-skipped {{ color:var(--info); border-color:var(--info); }}
 .pill.sev-pass {{ color:var(--pass); border-color:var(--pass); }}
 .pill.bp {{ color:var(--info); border-color:var(--info); }}
 .pill.cone {{ color:var(--kern); border-color:var(--kern); }}
@@ -456,6 +517,7 @@ header {{ display:flex; justify-content:space-between; align-items:center; flex-
 .finding.sev-warn {{ border-left-color:var(--warn); }}
 .finding.sev-info {{ border-left-color:var(--info); }}
 .finding.sev-incomplete {{ border-left-color:var(--inc); color:var(--inc); }}
+.finding.sev-skipped {{ border-left-color:var(--info); color:var(--info); }}
 .finding.sev-pass {{ border-left-color:var(--pass); color:var(--pass); }}
 .badge.kernel {{ background:rgba(188,140,255,.15); color:var(--kern); padding:1px 6px; border-radius:4px; font-size:11px; }}
 .sci {{ color:var(--muted); font-family:ui-monospace,monospace; font-size:12px; }}
@@ -477,6 +539,7 @@ header {{ display:flex; justify-content:space-between; align-items:center; flex-
   <button class="filter-btn" onclick="filterCards('high',this)">High ({counts['high']})</button>
   <button class="filter-btn" onclick="filterCards('warn',this)">Warn ({counts['warn']})</button>
   <button class="filter-btn" onclick="filterCards('incomplete',this)">Incomplete ({counts['incomplete']})</button>
+  <button class="filter-btn" onclick="filterCards('skipped',this)">Static-Only ({counts['skipped']})</button>
   <button class="filter-btn" onclick="filterCards('pass',this)">Pass ({counts['pass']})</button>
 </div>
 {"".join(cards)}
@@ -532,7 +595,11 @@ def render_blueprint_summary(
             "max_severity": (
                 r.max_severity.value
                 if r.max_severity
-                else ("incomplete" if r.probe_status == "incomplete" else "pass")
+                else (
+                    "incomplete"
+                    if r.probe_status == "incomplete"
+                    else ("skipped" if r.probe_status == "skipped" else "pass")
+                )
             ),
             "finding_rules": [f.rule_id for f in r.findings],
             "review_cone_compression": (
@@ -548,10 +615,11 @@ def render_blueprint_summary(
         sevs = [d.max_severity for d in decls if d.max_severity is not None]
         max_sev = max(sevs, key=lambda s: s.rank()) if sevs else None
         any_inc = any(d.probe_status == "incomplete" for d in decls)
+        all_skip = bool(decls) and all(d.probe_status == "skipped" for d in decls)
         if not decls:
             status = "UNAUDITED"
         elif max_sev is None:
-            status = "INCOMPLETE" if any_inc else "PASS"
+            status = "INCOMPLETE" if any_inc else ("STATIC-ONLY" if all_skip else "PASS")
             audited_nodes += 1
         elif max_sev.rank() >= Severity.HIGH.rank():
             status = "FAIL"
@@ -572,7 +640,11 @@ def render_blueprint_summary(
                 "max_severity": (
                     max_sev.value
                     if max_sev
-                    else ("unaudited" if not decls else ("incomplete" if any_inc else "pass"))
+                    else (
+                        "unaudited"
+                        if not decls
+                        else ("incomplete" if any_inc else ("skipped" if all_skip else "pass"))
+                    )
                 ),
                 "finding_count": sum(len(d.findings) for d in decls),
                 "declarations": [_decl_entry(d) for d in decls],

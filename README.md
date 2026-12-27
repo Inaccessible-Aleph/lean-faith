@@ -243,7 +243,7 @@ exclude = ["Archive/**", "Scratch/**"]
 [probes]
 enable_plausible = true
 timeout_seconds = 15
-chunk_size = 20
+chunk_size = 50
 total_timeout_seconds = 180
 
 # Optional: add custom domain-specific Guard-Aware junk-value rules

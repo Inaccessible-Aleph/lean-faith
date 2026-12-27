@@ -41,6 +41,7 @@ class BinderInfoIR(BaseModel):
     isProp: bool
     isInstance: bool
     binderKind: str
+    enumConstructors: list[str] = Field(default_factory=list)
 
 
 class NatSubSignal(BaseModel):
@@ -57,6 +58,9 @@ class DivSignal(BaseModel):
     denomPretty: str
     isNonzeroLiteral: bool
     exprPretty: str
+    pathConds: list[str] = Field(default_factory=list)
+    localBinders: list[BinderInfoIR] = Field(default_factory=list)
+    fromLocalDef: bool = False
 
 
 class LocalDefIR(BaseModel):
@@ -98,6 +102,7 @@ class DeclIR(BaseModel):
     axiomsUsed: list[str] = Field(default_factory=list)
     docstring: str | None = None
     prettyType: str
+    probeType: str = ""
     explicitTypeExcerpt: str = ""
     binders: list[BinderInfoIR] = Field(default_factory=list)
     conclusionPretty: str = ""

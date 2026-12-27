@@ -11,6 +11,7 @@ structure BinderInfoIR where
   isProp : Bool
   isInstance : Bool
   binderKind : String
+  enumConstructors : Array String := #[]
   deriving ToJson, Inhabited
 
 structure NatSubSignal where
@@ -27,6 +28,9 @@ structure DivSignal where
   denomPretty : String
   isNonzeroLiteral : Bool
   exprPretty : String
+  pathConds : Array String := #[]
+  localBinders : Array BinderInfoIR := #[]
+  fromLocalDef : Bool := false
   deriving ToJson
 
 structure LocalDefIR where
@@ -68,6 +72,7 @@ structure DeclIR where
   axiomsUsed : Array String
   docstring : Option String
   prettyType : String
+  probeType : String
   explicitTypeExcerpt : String
   binders : Array BinderInfoIR
   conclusionPretty : String
@@ -164,6 +169,58 @@ private def isNonzeroNumericLiteral (e : Expr) : Bool :=
 private def ppExprStr (e : Expr) : MetaM String := do
   return (← ppExpr e).pretty
 
+private def freshLocalName (name : Name) (used : Std.HashSet String) (idx : Nat) : Name := Id.run do
+  let s := name.toString
+  let needsFresh :=
+    name.isAnonymous || name.hasMacroScopes || s.startsWith "_" || s.contains '✝'
+  if needsFresh then
+    let mut k := idx
+    while used.contains s!"_lf_v{k}" do
+      k := k + 1
+    return Name.mkSimple s!"_lf_v{k}"
+  if used.contains s then
+    let mut k := 1
+    while used.contains s!"{s}__lf{k}" do
+      k := k + 1
+    return Name.mkSimple s!"{s}__lf{k}"
+  return name
+
+private partial def alphaRenameShadowed (e : Expr) (used : Std.HashSet String := {}) (idx : Nat := 0) : Expr :=
+  match e with
+  | .forallE name dom body bi =>
+    let dom' := alphaRenameShadowed dom used idx
+    if bi.isInstImplicit || name.isAnonymous then
+      .forallE name dom' (alphaRenameShadowed body used idx) bi
+    else
+      let useName := freshLocalName name used idx
+      let used' := used.insert useName.toString
+      .forallE useName dom' (alphaRenameShadowed body used' (idx + 1)) bi
+  | .lam name dom body bi =>
+    let dom' := alphaRenameShadowed dom used idx
+    if bi.isInstImplicit || name.isAnonymous then
+      .lam name dom' (alphaRenameShadowed body used idx) bi
+    else
+      let useName := freshLocalName name used idx
+      let used' := used.insert useName.toString
+      .lam useName dom' (alphaRenameShadowed body used' (idx + 1)) bi
+  | .letE name ty val body nonDep =>
+    let ty' := alphaRenameShadowed ty used idx
+    let val' := alphaRenameShadowed val used idx
+    let useName := freshLocalName name used idx
+    let used' := used.insert useName.toString
+    .letE useName ty' val' (alphaRenameShadowed body used' (idx + 1)) nonDep
+  | .app f a => .app (alphaRenameShadowed f used idx) (alphaRenameShadowed a used idx)
+  | .mdata md inner => .mdata md (alphaRenameShadowed inner used idx)
+  | .proj n i inner => .proj n i (alphaRenameShadowed inner used idx)
+  | other => other
+
+private def ppProbeExprStr (e : Expr) (used : Std.HashSet String := {}) : MetaM String := do
+  let renamed := alphaRenameShadowed e used
+  let fmt ← withOptions
+    (fun o => (o.setBool `pp.match false).setBool `pp.coercions.types true)
+    (ppExpr renamed)
+  return fmt.pretty
+
 private def stripWs (s : String) : String :=
   let cs := s.toList.dropWhile Char.isWhitespace
   String.ofList (cs.reverse.dropWhile Char.isWhitespace).reverse
@@ -182,26 +239,65 @@ private def exprContainsFVar (e : Expr) (fvarId : FVarId) : Bool :=
     | .fvar id => id == fvarId
     | _ => false
 
+private def getNullaryEnumCtors (env : Environment) (dom : Expr) : Array String := Id.run do
+  match dom.consumeMData with
+  | .const tyName _ =>
+    if tyName == ``Nat || tyName == ``Int || tyName == ``Bool || tyName == ``Unit || tyName == ``PUnit then
+      return #[]
+    match env.find? tyName with
+    | some (.inductInfo iv) =>
+      if iv.numParams != 0 || iv.numIndices != 0 || iv.ctors.isEmpty || iv.ctors.length > 8 then
+        return #[]
+      let mut ctors : Array String := #[]
+      for c in iv.ctors do
+        match env.find? c with
+        | some ci =>
+          match ci.type.consumeMData with
+          | .const retTy _ =>
+            if retTy != tyName then return #[]
+            ctors := ctors.push c.toString
+          | _ => return #[]
+        | none => return #[]
+      return ctors
+    | _ => return #[]
+  | _ => return #[]
+
 private partial def peelForallsNotSafe
     (e : Expr)
     (acc : Array (FVarId × BinderInfoIR × Expr))
+    (used : Std.HashSet String := {})
     : MetaM (Array (FVarId × BinderInfoIR × Expr) × Expr × String) := do
   match e with
   | .forallE name dom body bi =>
+    let env ← getEnv
     let isP ← Meta.isProp dom
-    let domStr ← ppExprStr dom
+    let domStr ← ppProbeExprStr dom used
+    let enumCtors := if isP || bi.isInstImplicit then #[] else getNullaryEnumCtors env dom
+    let (useName, used') :=
+      if bi.isInstImplicit then
+        (name, used)
+      else if isP then
+        if !name.isAnonymous && used.contains name.toString then
+          let fn := freshLocalName name used acc.size
+          (fn, used.insert fn.toString)
+        else
+          (name, if name.isAnonymous then used else used.insert name.toString)
+      else
+        let fn := freshLocalName name used acc.size
+        (fn, used.insert fn.toString)
     let info : BinderInfoIR := {
-      name := name.toString
+      name := useName.toString
       prettyType := domStr
       isProp := isP
       isInstance := bi.isInstImplicit
       binderKind := binderKindStr bi
+      enumConstructors := enumCtors
     }
-    Meta.withLocalDecl name bi dom fun fvar => do
+    Meta.withLocalDecl useName bi dom fun fvar => do
       let instantiated := body.instantiate1 fvar
-      peelForallsNotSafe instantiated (acc.push (fvar.fvarId!, info, dom))
+      peelForallsNotSafe instantiated (acc.push (fvar.fvarId!, info, dom)) used'
   | _ =>
-    let conclStr ← ppExprStr e
+    let conclStr ← ppProbeExprStr e used
     return (acc, e, conclStr)
 
 private def isFalseLikeConclusion (e : Expr) : Bool :=
@@ -270,6 +366,7 @@ private def detectUnusedProofHyps
 private structure PathContext where
   localBinders : Array BinderInfoIR := #[]
   pathConds : Array String := #[]
+  usedNames : Std.HashSet String := {}
   fromLocalDef : Bool := false
 
 private def pushPathCond (ctx : PathContext) (cond : String) : PathContext :=
@@ -277,12 +374,8 @@ private def pushPathCond (ctx : PathContext) (cond : String) : PathContext :=
   if c.isEmpty || ctx.pathConds.contains c then ctx
   else { ctx with pathConds := ctx.pathConds.push c }
 
-private def cleanScanBinderName (name : Name) (idx : Nat) : Name :=
-  let s := name.toString
-  if name.isAnonymous || name.hasMacroScopes || s.startsWith "_" || s.contains '✝' then
-    Name.mkSimple s!"_lf_v{idx}"
-  else
-    name
+private def cleanScanBinderName (name : Name) (ctx : PathContext) : Name :=
+  freshLocalName name ctx.usedNames ctx.localBinders.size
 
 private structure ScanState where
   natSubExprs : Array String := #[]
@@ -303,11 +396,11 @@ private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : M
   | .const n _ =>
     let s := shortNameOf n
     if n == ``Nat.sub && args.size >= 2 then
-      let p ← ppExprStr e
+      let p ← ppProbeExprStr e ctx.usedNames
       let ctxKey := p ++ " || " ++ String.intercalate " && " ctx.pathConds.toList
       if !st.seenNatSub.contains ctxKey then
-        let lhsStr ← ppExprStr args[0]!
-        let rhsStr ← ppExprStr args[1]!
+        let lhsStr ← ppProbeExprStr args[0]! ctx.usedNames
+        let rhsStr ← ppProbeExprStr args[1]! ctx.usedNames
         let exprs' := if st.natSubExprs.contains p then st.natSubExprs else st.natSubExprs.push p
         st := { st with
           natSubExprs := exprs'
@@ -324,11 +417,11 @@ private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : M
     else if n == ``HSub.hSub && args.size >= 6 then
       let alpha := args[0]!
       if alpha.isConstOf ``Nat then
-        let p ← ppExprStr e
+        let p ← ppProbeExprStr e ctx.usedNames
         let ctxKey := p ++ " || " ++ String.intercalate " && " ctx.pathConds.toList
         if !st.seenNatSub.contains ctxKey then
-          let lhsStr ← ppExprStr args[4]!
-          let rhsStr ← ppExprStr args[5]!
+          let lhsStr ← ppProbeExprStr args[4]! ctx.usedNames
+          let rhsStr ← ppProbeExprStr args[5]! ctx.usedNames
           let exprs' := if st.natSubExprs.contains p then st.natSubExprs else st.natSubExprs.push p
           st := { st with
             natSubExprs := exprs'
@@ -345,34 +438,42 @@ private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : M
     else if n == ``HDiv.hDiv && args.size >= 6 then
       let alpha := args[0]!
       let denom := args[5]!
-      let domStr ← ppExprStr alpha
-      let denomStr ← ppExprStr denom
-      let exprStr ← ppExprStr e
-      if !st.seenDiv.contains exprStr then
+      let domStr ← ppProbeExprStr alpha ctx.usedNames
+      let denomStr ← ppProbeExprStr denom ctx.usedNames
+      let exprStr ← ppProbeExprStr e ctx.usedNames
+      let ctxKey := exprStr ++ " || " ++ String.intercalate " && " ctx.pathConds.toList
+      if !st.seenDiv.contains ctxKey then
         st := { st with
           divExprs := st.divExprs.push {
             domainType := domStr
             denomPretty := denomStr
             isNonzeroLiteral := isNonzeroNumericLiteral denom
             exprPretty := exprStr
+            pathConds := ctx.pathConds
+            localBinders := ctx.localBinders
+            fromLocalDef := ctx.fromLocalDef
           }
-          seenDiv := st.seenDiv.insert exprStr
+          seenDiv := st.seenDiv.insert ctxKey
         }
     else if n == ``Div.div && args.size >= 4 then
       let alpha := args[0]!
       let denom := args[3]!
-      let domStr ← ppExprStr alpha
-      let denomStr ← ppExprStr denom
-      let exprStr ← ppExprStr e
-      if !st.seenDiv.contains exprStr then
+      let domStr ← ppProbeExprStr alpha ctx.usedNames
+      let denomStr ← ppProbeExprStr denom ctx.usedNames
+      let exprStr ← ppProbeExprStr e ctx.usedNames
+      let ctxKey := exprStr ++ " || " ++ String.intercalate " && " ctx.pathConds.toList
+      if !st.seenDiv.contains ctxKey then
         st := { st with
           divExprs := st.divExprs.push {
             domainType := domStr
             denomPretty := denomStr
             isNonzeroLiteral := isNonzeroNumericLiteral denom
             exprPretty := exprStr
+            pathConds := ctx.pathConds
+            localBinders := ctx.localBinders
+            fromLocalDef := ctx.fromLocalDef
           }
-          seenDiv := st.seenDiv.insert exprStr
+          seenDiv := st.seenDiv.insert ctxKey
         }
     else if s == "sSup" || s == "iSup" || s == "sInf" || s == "iInf" || s == "tsum" then
       if !st.seenSup.contains s then
@@ -389,16 +490,22 @@ private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : M
         }
   | _ => pure ()
 
-  -- Path-sensitive recursion for `And`, `ite`, and `dite`
+  -- Path-sensitive recursion for `And`, `Or`, `ite`, `dite`, `Nat.casesOn`, and Lean `match` expressions
   if fn.isConstOf ``And && args.size == 2 then
     st ← scanExpr args[0]! ctx st
-    let pStr ← ppExprStr args[0]!
+    let pStr ← ppProbeExprStr args[0]! ctx.usedNames
     let ctxQ := pushPathCond ctx pStr
+    st ← scanExpr args[1]! ctxQ st
+    return st
+  if fn.isConstOf ``Or && args.size == 2 then
+    st ← scanExpr args[0]! ctx st
+    let pStr ← ppProbeExprStr args[0]! ctx.usedNames
+    let ctxQ := pushPathCond ctx s!"¬ ({pStr})"
     st ← scanExpr args[1]! ctxQ st
     return st
   if (fn.isConstOf ``ite || fn.isConstOf ``dite) && args.size >= 5 then
     st ← scanExpr args[1]! ctx st
-    let cStr ← ppExprStr args[1]!
+    let cStr ← ppProbeExprStr args[1]! ctx.usedNames
     let ctxThen := pushPathCond ctx cStr
     let ctxElse := pushPathCond ctx s!"¬ ({cStr})"
     st ← scanExpr args[3]! ctxThen st
@@ -406,6 +513,131 @@ private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : M
     for i in [5 : args.size] do
       st ← scanExpr args[i]! ctx st
     return st
+  if fn.isConstOf ``Nat.casesOn && args.size >= 4 then
+    let disc := args[1]!
+    st ← scanExpr disc ctx st
+    let discStr ← ppProbeExprStr disc ctx.usedNames
+    let ctxZero := pushPathCond ctx s!"({discStr}) = 0"
+    st ← scanExpr args[2]! ctxZero st
+    match args[3]! with
+    | .lam kName kDom kBody kBi =>
+      let useK := cleanScanBinderName kName ctx
+      let kDomStr ← ppProbeExprStr kDom ctx.usedNames
+      let binfo : BinderInfoIR := {
+        name := useK.toString
+        prettyType := kDomStr
+        isProp := false
+        isInstance := false
+        binderKind := binderKindStr kBi
+      }
+      let ctxSucc := pushPathCond
+        { ctx with
+          localBinders := ctx.localBinders.push binfo
+          usedNames := ctx.usedNames.insert useK.toString }
+        s!"({discStr}) = ({useK.toString} + 1)"
+      st ← Meta.withLocalDecl useK kBi kDom fun fvar =>
+        scanExpr (kBody.instantiate1 fvar) ctxSucc st
+    | other =>
+      st ← scanExpr other (pushPathCond ctx s!"1 ≤ ({discStr})") st
+    for i in [4 : args.size] do
+      st ← scanExpr args[i]! ctx st
+    return st
+  if let .const fnName lvls := fn then
+    if let some mi ← Meta.getMatcherInfo? fnName then
+      if args.size >= mi.getFirstAltPos + mi.numAlts then
+        let fnInfo ← getConstInfo fnName
+        let mut discrs : Array (Expr × String) := #[]
+        for dIdx in [:mi.numDiscrs] do
+          let dExpr := args[mi.getFirstDiscrPos + dIdx]!
+          st ← scanExpr dExpr ctx st
+          let dStr ← ppProbeExprStr dExpr ctx.usedNames
+          discrs := discrs.push (dExpr, dStr)
+        let rec peelAlt
+            (rem : Nat)
+            (altE : Expr)
+            (expTy : Expr)
+            (mFVar : Expr)
+            (c : PathContext)
+            (s : ScanState) : MetaM ScanState := do
+          if rem == 0 then
+            let mut cAlt := c
+            if expTy.getAppFn == mFVar then
+              let pats := expTy.getAppArgs
+              for dIdx in [:min discrs.size pats.size] do
+                let pat := pats[dIdx]!
+                let (dExpr, dStr) := discrs[dIdx]!
+                if pat != dExpr && !exprContainsFVar pat mFVar.fvarId! then
+                  let patStr ← ppProbeExprStr pat cAlt.usedNames
+                  cAlt := pushPathCond cAlt s!"({dStr}) = ({patStr})"
+            return (← scanExpr altE cAlt s)
+          else
+            match altE, expTy with
+            | .lam pName pDom pBody pBi, .forallE _ _ eBody _ =>
+              let s1 ← scanExpr pDom c s
+              let isP ← Meta.isProp pDom
+              let domStr ← ppProbeExprStr pDom c.usedNames
+              if isP && !pBi.isInstImplicit then
+                let c' := pushPathCond c domStr
+                Meta.withLocalDecl pName pBi pDom fun fvar =>
+                  peelAlt (rem - 1) (pBody.instantiate1 fvar) (eBody.instantiate1 fvar) mFVar c' s1
+              else if pDom.isConstOf ``Unit || pDom.isConstOf ``PUnit then
+                Meta.withLocalDecl pName pBi pDom fun fvar =>
+                  peelAlt (rem - 1) (pBody.instantiate1 fvar) (eBody.instantiate1 fvar) mFVar c s1
+              else
+                let useName := if pBi.isInstImplicit then pName else cleanScanBinderName pName c
+                let binfo : BinderInfoIR := {
+                  name := useName.toString
+                  prettyType := domStr
+                  isProp := isP
+                  isInstance := pBi.isInstImplicit
+                  binderKind := binderKindStr pBi
+                }
+                let c' := { c with
+                  localBinders := c.localBinders.push binfo
+                  usedNames := if pBi.isInstImplicit then c.usedNames else c.usedNames.insert useName.toString
+                }
+                Meta.withLocalDecl useName pBi pDom fun fvar =>
+                  peelAlt (rem - 1) (pBody.instantiate1 fvar) (eBody.instantiate1 fvar) mFVar c' s1
+            | _, _ => scanExpr altE c s
+        let mut mTy := fnInfo.instantiateTypeLevelParams lvls
+        let mut okPre := true
+        let mut preArgs : Array Expr := #[]
+        for k in [:mi.getFirstAltPos] do
+          if k < mi.getMotivePos then
+            match mTy with
+            | .forallE _ _ b _ => mTy := b.instantiate1 args[k]!
+            | _ => okPre := false
+          else if k > mi.getMotivePos then
+            preArgs := preArgs.push args[k]!
+        if okPre then
+          match mTy with
+          | .forallE mName mDom mBody mBi =>
+            st ← Meta.withLocalDecl mName mBi mDom fun mFVar => do
+              let mut curTy := mBody.instantiate1 mFVar
+              for pa in preArgs do
+                match curTy with
+                | .forallE _ _ b _ => curTy := b.instantiate1 pa
+                | _ => pure ()
+              let mut stLoc := st
+              for altIdx in [:mi.numAlts] do
+                let altE := args[mi.getFirstAltPos + altIdx]!
+                let numP := mi.altNumParams[altIdx]!
+                match curTy with
+                | .forallE _ altExpTy restTy _ =>
+                  curTy := restTy.instantiate1 altE
+                  stLoc ← peelAlt numP altE altExpTy mFVar ctx stLoc
+                | _ =>
+                  stLoc ← scanExpr altE ctx stLoc
+              return stLoc
+          | _ =>
+            for altIdx in [:mi.numAlts] do
+              st ← scanExpr args[mi.getFirstAltPos + altIdx]! ctx st
+        else
+          for altIdx in [:mi.numAlts] do
+            st ← scanExpr args[mi.getFirstAltPos + altIdx]! ctx st
+        for i in [mi.getFirstAltPos + mi.numAlts : args.size] do
+          st ← scanExpr args[i]! ctx st
+        return st
 
   match e with
   | .app f a =>
@@ -415,13 +647,32 @@ private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : M
   | .lam name dom body bi =>
     st ← scanExpr dom ctx st
     let isP ← Meta.isProp dom
-    let domStr ← ppExprStr dom
+    let domStr ← ppProbeExprStr dom ctx.usedNames
     if isP && !bi.isInstImplicit then
-      let ctx' := pushPathCond ctx domStr
-      Meta.withLocalDecl name bi dom fun fvar =>
-        scanExpr (body.instantiate1 fvar) ctx' st
+      let sName := name.toString
+      let isNamed := !name.isAnonymous && !name.hasMacroScopes && !sName.startsWith "_" && !sName.contains '✝'
+      if isNamed then
+        let useName := cleanScanBinderName name ctx
+        let binfo : BinderInfoIR := {
+          name := useName.toString
+          prettyType := domStr
+          isProp := true
+          isInstance := false
+          binderKind := binderKindStr bi
+        }
+        let ctx' := pushPathCond
+          { ctx with
+            localBinders := ctx.localBinders.push binfo
+            usedNames := ctx.usedNames.insert useName.toString }
+          domStr
+        Meta.withLocalDecl useName bi dom fun fvar =>
+          scanExpr (body.instantiate1 fvar) ctx' st
+      else
+        let ctx' := pushPathCond ctx domStr
+        Meta.withLocalDecl name bi dom fun fvar =>
+          scanExpr (body.instantiate1 fvar) ctx' st
     else
-      let useName := if bi.isInstImplicit then name else cleanScanBinderName name ctx.localBinders.size
+      let useName := if bi.isInstImplicit then name else cleanScanBinderName name ctx
       let binfo : BinderInfoIR := {
         name := useName.toString
         prettyType := domStr
@@ -429,19 +680,41 @@ private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : M
         isInstance := bi.isInstImplicit
         binderKind := binderKindStr bi
       }
-      let ctx' := { ctx with localBinders := ctx.localBinders.push binfo }
+      let ctx' := { ctx with
+        localBinders := ctx.localBinders.push binfo
+        usedNames := if bi.isInstImplicit then ctx.usedNames else ctx.usedNames.insert useName.toString
+      }
       Meta.withLocalDecl useName bi dom fun fvar =>
         scanExpr (body.instantiate1 fvar) ctx' st
   | .forallE name dom body bi =>
     st ← scanExpr dom ctx st
     let isP ← Meta.isProp dom
-    let domStr ← ppExprStr dom
+    let domStr ← ppProbeExprStr dom ctx.usedNames
     if isP && !bi.isInstImplicit then
-      let ctx' := pushPathCond ctx domStr
-      Meta.withLocalDecl name bi dom fun fvar =>
-        scanExpr (body.instantiate1 fvar) ctx' st
+      let sName := name.toString
+      let isNamed := !name.isAnonymous && !name.hasMacroScopes && !sName.startsWith "_" && !sName.contains '✝'
+      if isNamed then
+        let useName := cleanScanBinderName name ctx
+        let binfo : BinderInfoIR := {
+          name := useName.toString
+          prettyType := domStr
+          isProp := true
+          isInstance := false
+          binderKind := binderKindStr bi
+        }
+        let ctx' := pushPathCond
+          { ctx with
+            localBinders := ctx.localBinders.push binfo
+            usedNames := ctx.usedNames.insert useName.toString }
+          domStr
+        Meta.withLocalDecl useName bi dom fun fvar =>
+          scanExpr (body.instantiate1 fvar) ctx' st
+      else
+        let ctx' := pushPathCond ctx domStr
+        Meta.withLocalDecl name bi dom fun fvar =>
+          scanExpr (body.instantiate1 fvar) ctx' st
     else
-      let useName := if bi.isInstImplicit then name else cleanScanBinderName name ctx.localBinders.size
+      let useName := if bi.isInstImplicit then name else cleanScanBinderName name ctx
       let binfo : BinderInfoIR := {
         name := useName.toString
         prettyType := domStr
@@ -449,16 +722,19 @@ private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : M
         isInstance := bi.isInstImplicit
         binderKind := binderKindStr bi
       }
-      let ctx' := { ctx with localBinders := ctx.localBinders.push binfo }
+      let ctx' := { ctx with
+        localBinders := ctx.localBinders.push binfo
+        usedNames := if bi.isInstImplicit then ctx.usedNames else ctx.usedNames.insert useName.toString
+      }
       Meta.withLocalDecl useName bi dom fun fvar =>
         scanExpr (body.instantiate1 fvar) ctx' st
   | .letE name ty val body _ =>
     st ← scanExpr ty ctx st
     st ← scanExpr val ctx st
     let isP ← Meta.isProp ty
-    let tyStr ← ppExprStr ty
-    let valStr ← ppExprStr val
-    let useName := cleanScanBinderName name ctx.localBinders.size
+    let tyStr ← ppProbeExprStr ty ctx.usedNames
+    let valStr ← ppProbeExprStr val ctx.usedNames
+    let useName := cleanScanBinderName name ctx
     let ctx' :=
       if isP then
         pushPathCond ctx tyStr
@@ -470,7 +746,10 @@ private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : M
           isInstance := false
           binderKind := "default"
         }
-        let c1 := { ctx with localBinders := ctx.localBinders.push binfo }
+        let c1 := { ctx with
+          localBinders := ctx.localBinders.push binfo
+          usedNames := ctx.usedNames.insert useName.toString
+        }
         pushPathCond c1 s!"{useName.toString} = ({valStr})"
     Meta.withLocalDecl useName .default ty fun fvar =>
       scanExpr (body.instantiate1 fvar) ctx' st
@@ -544,26 +823,38 @@ private partial def collectLocalDefs
           queue := queue.push (nc, depth + 1)
   return (out, bodies)
 
-private partial def collectAxioms (env : Environment) (root : Name) : Array String := Id.run do
-  let mut visited : Std.HashSet Name := {}
-  let mut stack : Array Name := #[root]
-  let mut axioms : Std.HashSet String := {}
-  while !stack.isEmpty do
-    let curr := stack.back!
-    stack := stack.pop
-    if visited.contains curr then
-      continue
-    visited := visited.insert curr
-    match env.find? curr with
-    | some (.axiomInfo _) => axioms := axioms.insert curr.toString
+private partial def collectAxiomsCached
+    (env : Environment)
+    (cache : Std.HashMap Name (Array String))
+    (root : Name) : Array String × Std.HashMap Name (Array String) :=
+  match cache.get? root with
+  | some cached => (cached, cache)
+  | none =>
+    match env.find? root with
+    | some (.axiomInfo _) =>
+      let res := #[root.toString]
+      (res, cache.insert root res)
     | some cinfo =>
-      for c in cinfo.type.getUsedConstants do
-        if !visited.contains c then stack := stack.push c
-      if let some v := cinfo.value? (allowOpaque := true) then
-        for c in v.getUsedConstants do
-          if !visited.contains c then stack := stack.push c
-    | none => pure ()
-  return axioms.toArray.qsort (· < ·)
+      Id.run do
+        let mut curCache := cache.insert root #[]
+        let mut acc : Std.HashSet String := {}
+        for c in cinfo.type.getUsedConstants do
+          let (sub, c') := collectAxiomsCached env curCache c
+          curCache := c'
+          for ax in sub do
+            acc := acc.insert ax
+        if let some v := cinfo.value? (allowOpaque := true) then
+          for c in v.getUsedConstants do
+            let (sub, c') := collectAxiomsCached env curCache c
+            curCache := c'
+            for ax in sub do
+              acc := acc.insert ax
+        let res := acc.toArray.qsort (· < ·)
+        (res, curCache.insert root res)
+    | none => (#[], cache.insert root #[])
+
+private def collectAxioms (env : Environment) (root : Name) : Array String :=
+  (collectAxiomsCached env {} root).1
 
 private def isZeroNatExpr (e : Expr) : Bool :=
   match e.nat? with
@@ -614,7 +905,8 @@ private structure TcbSignals where
 private partial def collectTcbSignals
     (env : Environment)
     (extraRoots : List Name)
-    (root : Name) : TcbSignals := Id.run do
+    (axCache : Std.HashMap Name (Array String))
+    (root : Name) : TcbSignals × Std.HashMap Name (Array String) := Id.run do
   let csimpMap := (Compiler.CSimp.ext.getState env).map
   let mut visited : Std.HashSet Name := {}
   let mut stack : Array Name := #[root]
@@ -623,6 +915,7 @@ private partial def collectTcbSignals
   let mut externSet : Std.HashSet String := {}
   let mut unsafeSet : Std.HashSet String := {}
   let mut smuggled : Std.HashSet String := {}
+  let mut cache := axCache
   while !stack.isEmpty do
     let curr := stack.back!
     stack := stack.pop
@@ -636,7 +929,8 @@ private partial def collectTcbSignals
     if let some impName := Compiler.getImplementedBy? env curr then
       if currIsLocal || isLocalDecl env extraRoots impName then
         implBy := implBy.insert s!"{curr} -> {impName}"
-        let impAxioms := collectAxioms env impName
+        let (impAxioms, c') := collectAxiomsCached env cache impName
+        cache := c'
         for ax in impAxioms do
           if !strictFoundationalAxioms.contains ax then
             smuggled := smuggled.insert s!"{impName}: {ax}"
@@ -650,7 +944,8 @@ private partial def collectTcbSignals
       if entryIsLocal then
         csimpSet := csimpSet.insert s!"{curr} -> {entry.toDeclName} (via {entry.thmName})"
         for targetDecl in #[entry.thmName, entry.toDeclName] do
-          let subAxioms := collectAxioms env targetDecl
+          let (subAxioms, c') := collectAxiomsCached env cache targetDecl
+          cache := c'
           for ax in subAxioms do
             if !strictFoundationalAxioms.contains ax then
               smuggled := smuggled.insert s!"{targetDecl}: {ax}"
@@ -674,13 +969,13 @@ private partial def collectTcbSignals
             if !visited.contains c then stack := stack.push c
     | none => pure ()
 
-  return {
+  return ({
     implementedByDecls := implBy.toArray.qsort (· < ·)
     csimpDecls := csimpSet.toArray.qsort (· < ·)
     localExternDecls := externSet.toArray.qsort (· < ·)
     unsafeDecls := unsafeSet.toArray.qsort (· < ·)
     csimpSmuggledAxioms := smuggled.toArray.qsort (· < ·)
-  }
+  }, cache)
 
 private def collectUniqueConstants (exprs : Array Expr) : Array String := Id.run do
   let mut seen : Std.HashSet String := {}
@@ -693,21 +988,23 @@ private def collectUniqueConstants (exprs : Array Expr) : Array String := Id.run
 private def inspectDeclaration
     (env : Environment)
     (extraRoots : List Name)
+    (axCache : Std.HashMap Name (Array String))
     (name : Name)
     (cinfo : ConstantInfo)
     (autoImplicitVars : Array String := #[])
-    : MetaM DeclIR := do
+    : MetaM (DeclIR × Std.HashMap Name (Array String)) := do
   let kind := match cinfo with
     | .thmInfo _ => "theorem"
     | .defnInfo _ => "def"
     | .axiomInfo _ => "axiom"
     | _ => "other"
   let proofOpt := cinfo.value? (allowOpaque := true)
-  let axioms := collectAxioms env name
+  let (axioms, axCache1) := collectAxiomsCached env axCache name
   let usesSorry := axioms.contains "sorryAx"
   let untrusted := filterUntrustedAxioms axioms
   let docOpt ← findDocString? env name
   let prettyType ← ppExprStr cinfo.type
+  let probeType ← ppProbeExprStr cinfo.type
   let explicitExcerpt ← ppExplicitExcerpt cinfo.type
   let (bindersFull, concl, conclPretty) ← peelForallsNotSafe cinfo.type #[]
   let conclIsFalse := isFalseLikeConclusion concl
@@ -718,7 +1015,7 @@ private def inspectDeclaration
   let unusedHyps := detectUnusedProofHyps env bindersFull proofOpt usesSorry
   let hasSupBound := checkHasSupBoundHyp bindersFull
   let (localDefs, localBodies) ← collectLocalDefs env extraRoots cinfo.type.getUsedConstants
-  let tcb := collectTcbSignals env extraRoots name
+  let (tcb, axCache2) := collectTcbSignals env extraRoots axCache1 name
   let usedConsts := collectUniqueConstants (#[cinfo.type] ++ localBodies)
   let premiseExprs := bindersFull.filterMap fun (_, binfo, dom) =>
     if binfo.isProp then some dom else none
@@ -728,7 +1025,7 @@ private def inspectDeclaration
   for b in localBodies do
     scanSt ← scanExpr b { fromLocalDef := true } scanSt
   let binderIRs := bindersFull.map fun (_, b, _) => b
-  return {
+  return ({
     schemaVersion := "0.5"
     declName := name.toString
     kind := kind
@@ -736,6 +1033,7 @@ private def inspectDeclaration
     axiomsUsed := axioms
     docstring := docOpt
     prettyType := prettyType
+    probeType := probeType
     explicitTypeExcerpt := explicitExcerpt
     binders := binderIRs
     conclusionPretty := conclPretty
@@ -763,9 +1061,20 @@ private def inspectDeclaration
       csimpSmuggledAxioms := tcb.csimpSmuggledAxioms
       autoImplicitVars := autoImplicitVars
     }
-  }
+  }, axCache2)
 
-private def shouldIncludeDecl (declFilter : Option String) (name : Name) (cinfo : ConstantInfo)
+private def isCompilerAuxThmName (name : Name) : Bool :=
+  let s := shortNameOf name
+  s == "sizeOf_spec" || s == "inj" || s == "injEq" || s == "noConfusion" ||
+  s == "noConfusionType" || s == "eq_def" || s == "brecOn" || s == "below" ||
+  s == "ibelow" || s == "congr_simp" || s == "congr_eq" || s.startsWith "eq_"
+
+private def shouldIncludeDecl
+    (env : Environment)
+    (isFileMode : Bool)
+    (declFilter : Option String)
+    (name : Name)
+    (cinfo : ConstantInfo)
     : Bool :=
   if name.isInternal || name.isInternalDetail then
     false
@@ -775,7 +1084,13 @@ private def shouldIncludeDecl (declFilter : Option String) (name : Name) (cinfo 
       name.toString == target || shortNameOf name == target
     | none =>
       match cinfo with
-      | .thmInfo _ => true
+      | .thmInfo _ =>
+        if isCompilerAuxThmName name then
+          false
+        else if isFileMode then
+          (declRangeExt.find? env name).isSome
+        else
+          true
       | _ => false
 
 private def runExtraction
@@ -792,8 +1107,10 @@ private def runExtraction
   let coreState : Core.State := { env := env }
   let action : MetaM (Array DeclIR) := do
     let mut results : Array DeclIR := #[]
+    let mut axCache : Std.HashMap Name (Array String) := {}
     for (n, ci) in targetDecls do
-      let ir ← inspectDeclaration env extraRoots n ci (autoImpMap.getD n #[])
+      let (ir, nextCache) ← inspectDeclaration env extraRoots axCache n ci (autoImpMap.getD n #[])
+      axCache := nextCache
       results := results.push ir
     return results
   let (res, _) ← (action.run').toIO coreCtx coreState
@@ -854,6 +1171,7 @@ private def extractAutoImplicitIdent (msgText : String) : Option String :=
         none
 
 private def detectAutoImplicitVars
+    (input : String)
     (inputCtx : Parser.InputContext)
     (parserState : Parser.ModuleParserState)
     (baseEnv : Environment)
@@ -863,21 +1181,29 @@ private def detectAutoImplicitVars
     : IO (Std.HashMap Name (Array String)) := do
   if !(targetDecls.any fun (_, ci) => exprHasImplicitBinder ci.type) then
     return {}
+  -- Fast skip when the file explicitly disables autoImplicit globally without re-enabling it
+  if (input.splitOn "set_option autoImplicit false").length > 1 &&
+     (input.splitOn "set_option autoImplicit true").length <= 1 then
+    return {}
   let optsNoAuto := Options.empty.setBool `autoImplicit false
   let s2 ← Elab.IO.processCommands
     inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs optsNoAuto)
-  let mut declRanges : Array (Name × Nat × Nat) := #[]
+  let mut declRanges : Array (Name × Nat × Nat × Nat × Nat) := #[]
   for (n, _) in targetDecls do
     if let some rng := declRangeExt.find? normalEnv n then
-      declRanges := declRanges.push (n, rng.range.pos.line, rng.range.endPos.line)
+      declRanges := declRanges.push
+        (n, rng.range.pos.line, rng.range.pos.column, rng.range.endPos.line, rng.range.endPos.column)
   let mut out : Std.HashMap Name (Array String) := {}
   for m in s2.commandState.messages.toList do
     if m.severity == .error then
       let txt ← m.data.toString
       if let some ident := extractAutoImplicitIdent txt then
-        let errLine := m.pos.line
-        for (n, startL, endL) in declRanges do
-          if startL <= errLine && errLine <= endL then
+        let errL := m.pos.line
+        let errC := m.pos.column
+        for (n, startL, startC, endL, endC) in declRanges do
+          let afterStart := errL > startL || (errL == startL && errC >= startC)
+          let beforeEnd := errL < endL || (errL == endL && errC <= endC)
+          if afterStart && beforeEnd then
             let cur := out.getD n #[]
             if !cur.contains ident then
               out := out.insert n (cur.push ident)
@@ -928,10 +1254,10 @@ private def extractSingleFile
   let env := s1.commandState.env
   let mut targetDecls : Array (Name × ConstantInfo) := #[]
   for (n, ci) in env.constants.map₂.toList do
-    if shouldIncludeDecl declFilter n ci then
+    if shouldIncludeDecl env true declFilter n ci then
       targetDecls := targetDecls.push (n, ci)
   targetDecls := targetDecls.qsort fun a b => a.1.toString < b.1.toString
-  let autoImpMap ← detectAutoImplicitVars inputCtx parserState baseEnv headerMsgs env targetDecls
+  let autoImpMap ← detectAutoImplicitVars input inputCtx parserState baseEnv headerMsgs env targetDecls
   let irs ← runExtraction env extraRoots targetDecls autoImpMap
   return {
     schemaVersion := "0.2"
@@ -1000,7 +1326,7 @@ def main (args : List String) : IO UInt32 := do
         let modData := env.header.moduleData[modIdx.toNat]!
         for n in modData.constNames do
           if let some ci := env.find? n then
-            if shouldIncludeDecl cfg.declFilter n ci then
+            if shouldIncludeDecl env false cfg.declFilter n ci then
               targetDecls := targetDecls.push (n, ci)
         targetDecls := targetDecls.qsort fun a b => a.1.toString < b.1.toString
         let irs ← runExtraction env cfg.extraRoots targetDecls
