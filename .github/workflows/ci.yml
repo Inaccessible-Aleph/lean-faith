@@ -65,3 +65,62 @@ jobs:
 
       - name: Run pytest (unit + Lean 4 integration)
         run: uv run pytest -v
+
+  action-smoke:
+    name: Smoke-test composite action.yml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache elan toolchain
+        uses: actions/cache@v6
+        with:
+          path: ~/.elan
+          key: elan-action-smoke-v4.34.1
+
+      - name: Install elan & Lean 4.34.1
+        shell: bash
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          fi
+          export PATH="$HOME/.elan/bin:$PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          elan toolchain install leanprover/lean4:v4.34.1
+          elan default leanprover/lean4:v4.34.1
+
+      - name: Run composite action on aligned theorem (no-LLM, no PR comment)
+        uses: ./
+        with:
+          target: benchmarks/seed_cases/13_aligned_negation_theorem.lean
+          no-llm: "true"
+          post-pr-comment: "false"
+          fail-on: warn
+          sarif-output: action-smoke-clean.sarif
+          markdown-output: action-smoke-clean.md
+
+      - name: Verify clean action outputs
+        shell: bash
+        run: |
+          test -s action-smoke-clean.sarif
+          test -s action-smoke-clean.md
+          grep -q "PASS" action-smoke-clean.md
+
+      - name: Run composite action on vacuous theorem (expects non-zero exit)
+        id: vac_check
+        continue-on-error: true
+        uses: ./
+        with:
+          target: benchmarks/seed_cases/01_vacuous_contradictory_bounds.lean
+          no-llm: "true"
+          post-pr-comment: "false"
+          fail-on: critical
+          sarif-output: action-smoke-vac.sarif
+          markdown-output: action-smoke-vac.md
+
+      - name: Verify vacuous action failure & LSG201 report
+        shell: bash
+        run: |
+          test "${{ steps.vac_check.outcome }}" = "failure"
+          test -s action-smoke-vac.sarif
+          grep -q "LSG201" action-smoke-vac.sarif

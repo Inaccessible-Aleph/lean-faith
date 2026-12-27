@@ -101,7 +101,8 @@ runs:
           ARGS+=(--base "${{ inputs.diff-base }}")
         else
           CMD="audit"
-          ARGS+=("${{ inputs.target }}")
+          TARGET="${{ inputs.target }}"
+          ARGS+=("${TARGET:-.}")
         fi
         if [ -n "${{ inputs.spec }}" ]; then
           ARGS+=(--spec "${{ inputs.spec }}")
@@ -144,7 +145,7 @@ runs:
         if [ "${{ inputs.allow-incomplete }}" = "true" ]; then
           ARGS+=(--allow-incomplete)
         fi
-        uv run --from "${{ github.action_path }}" lean-faith "$CMD" "${ARGS[@]}"
+        uv tool run --from "${{ github.action_path }}" lean-faith "$CMD" "${ARGS[@]}"
 
     - name: Post or update PR summary comment (with fix suggestions & review cone)
       if: ${{ always() && inputs.post-pr-comment == 'true' && github.event_name == 'pull_request' }}

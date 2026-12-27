@@ -233,7 +233,7 @@ def _audit_extracted_file(
         diff_eq: EquivalenceResult | None = None
         if cfg.check_diff_equiv and base_types and decl.declName in base_types:
             diff_eq = check_statement_equivalence(
-                candidate_prop=decl.prettyType,
+                candidate_prop=decl.probeType or decl.prettyType,
                 reference_prop=base_types[decl.declName],
                 context_file=file_path,
                 timeout_s=probe_timeout,
@@ -770,7 +770,7 @@ def _extract_base_snapshots(
                     inline_spec_text=cfg.inline_spec,
                 )
                 fps[decl.declName] = compute_fingerprint(decl, spec_text=spec_text)
-                tys[decl.declName] = decl.prettyType
+                tys[decl.declName] = decl.probeType or decl.prettyType
             fps_out[orig_p] = fps
             types_out[orig_p] = tys
         return fps_out, types_out

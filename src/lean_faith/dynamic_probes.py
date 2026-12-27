@@ -34,6 +34,7 @@ _PROBE_PREAMBLE = """
 set_option maxHeartbeats 50000
 set_option maxRecDepth 512
 set_option linter.unusedVariables false
+set_option autoImplicit true
 """
 
 _AXIOM_NONE_RE = re.compile(r"'([^']+)'\s+does not depend on any axioms")
@@ -61,7 +62,7 @@ def find_lean_error_lines(output: str) -> dict[int, str]:
 class _ProbeSpec:
     probe_name: str
     decl_name: str
-    kind: str  # "vacuity" | "falsifiability" | "triviality" | "auto_gate" | "ablation" | "reachability" | "nat_sub_guard" | "div_guard"
+    kind: str  # "roundtrip" | "roundtrip_peeled" | "vacuity" | "falsifiability" | "triviality" | "auto_gate" | "ablation" | "reachability" | "nat_sub_guard" | "div_guard"
     code_block: str
     meta_label: str = ""
     meta_extra: str = ""
@@ -245,9 +246,15 @@ def _boundary_values_for_type(
         return ['""', '"a"']
     if t == "Char":
         return ["'a'", "'0'"]
-    m_fin = re.match(r"^Fin\s+(\d+)$", t)
+    if t == "UInt8":
+        return ["(0 : UInt8)", "(1 : UInt8)", "(255 : UInt8)"]
+    if t in ("UInt16", "UInt32", "UInt64", "USize"):
+        return [f"(0 : {t})", f"(1 : {t})"]
+    if t in ("Int8", "Int16", "Int32", "Int64", "ISize"):
+        return [f"(0 : {t})", f"(1 : {t})", f"((-1) : {t})"]
+    m_fin = re.match(r"^Fin\s+(?:\(\s*(\d+)\s*:\s*(?:Nat|ℕ)\s*\)|(\d+))$", t)
     if m_fin:
-        n_fin = int(m_fin.group(1))
+        n_fin = int(m_fin.group(1) or m_fin.group(2))
         if n_fin >= 1:
             pts = [0]
             if n_fin >= 2:
@@ -352,6 +359,65 @@ _PRIVATE_DECL_RE = re.compile(
 
 
 _ARITH_ONLY_RE = re.compile(r"^[A-Za-z0-9_'\s()≤≥<>≠=+*\-%/:ℕℤNatInt∧∨¬]+$")
+_NON_OMEGA_TYPE_RE = re.compile(r"\b(?:UInt8|UInt16|UInt32|UInt64|USize|Int8|Int16|Int32|Int64|ISize|BitVec|Fin|Float|Rat|Real)\b")
+_TYPED_LIT_RE = re.compile(r"\(\s*(-?\d+)\s*:\s*(?:Nat|ℕ|Int|ℤ)\s*\)")
+
+
+def _level_params_suffix(decl: DeclIR) -> str:
+    if not decl.levelParams:
+        return ""
+    return ".{" + ", ".join(decl.levelParams) + "}"
+
+
+def _make_roundtrip_probes(
+    decl: DeclIR,
+    idx: int,
+    has_peeled_probes: bool,
+) -> list[_ProbeSpec]:
+    """Kernel definitional-equality safety net (`rfl`) verifying probes match the original decl.
+
+    Runs in separate theorems so `_lf_vac`/`_lf_neg` never inherit `sorryAx` from `@declName`.
+    If `rfl` fails for ANY reason (numeric type loss, coercion drift, shadowing, match, notation),
+    all derived probe verdicts for `decl` are discarded and marked `INCOMPLETE (roundtrip_type_mismatch)`.
+    """
+    if not decl.declName or decl.declName.startswith("_"):
+        return []
+    open_prefix = _extract_module_open_prefix(decl.declName)
+    lvl_suf = _level_params_suffix(decl)
+    stmt_type = decl.probeType or decl.prettyType
+    specs: list[_ProbeSpec] = []
+
+    rt_name = f"_lf_rt_{idx}_{_sanitize_ident(decl.declName)}"
+    rt_block = (
+        f"{open_prefix}"
+        f"theorem {rt_name} : (_lf_typeof @{decl.declName}{lvl_suf}) = ({stmt_type}) := rfl\n"
+        f"#print axioms {rt_name}\n"
+    )
+    specs.append(
+        _ProbeSpec(probe_name=rt_name, decl_name=decl.declName, kind="roundtrip", code_block=rt_block)
+    )
+
+    if has_peeled_probes and decl.conclusionPretty:
+        if decl.binders:
+            b_str = " ".join(_format_binder(b.name, b.prettyType, b.binderKind) for b in decl.binders)
+            peeled_ty = f"∀ {b_str}, {decl.conclusionPretty}"
+        else:
+            peeled_ty = decl.conclusionPretty
+        rtp_name = f"_lf_rtp_{idx}_{_sanitize_ident(decl.declName)}"
+        rtp_block = (
+            f"{open_prefix}"
+            f"theorem {rtp_name} : (_lf_typeof @{decl.declName}{lvl_suf}) = ({peeled_ty}) := rfl\n"
+            f"#print axioms {rtp_name}\n"
+        )
+        specs.append(
+            _ProbeSpec(
+                probe_name=rtp_name,
+                decl_name=decl.declName,
+                kind="roundtrip_peeled",
+                code_block=rtp_block,
+            )
+        )
+    return specs
 
 
 def _make_vacuity_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
@@ -363,12 +429,21 @@ def _make_vacuity_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
     binders_str = " ".join(_format_binder(b.name, b.prettyType, b.binderKind) for b in decl.binders)
     probe_name = f"_lf_vac_{idx}_{_sanitize_ident(decl.declName)}"
     open_prefix = _extract_module_open_prefix(decl.declName)
-    arith_only = all(_ARITH_ONLY_RE.match(b.prettyType) for b in prop_binders)
-    tactic = (
-        "first | contradiction | (exfalso; omega) | (exfalso; simp_all; done) | sorry"
-        if arith_only
-        else "first | contradiction | (exfalso; omega) | (exfalso; simp_all; done) | grind | sorry"
+    has_open_val = any(not b.isProp and not b.isInstance for b in decl.binders)
+    arith_only = all(
+        _ARITH_ONLY_RE.match(b.prettyType) and not _NON_OMEGA_TYPE_RE.search(b.prettyType)
+        for b in prop_binders
     )
+    if not has_open_val:
+        named_props = [b.name for b in prop_binders if _is_valid_lean_ident(b.name)]
+        dec_branch = f"(exfalso; revert {' '.join(named_props)}; decide)" if named_props else "(exfalso; decide)"
+        tactic = (
+            f"first | contradiction | (exfalso; omega) | {dec_branch} | (exfalso; simp_all; done) | grind | sorry"
+        )
+    elif arith_only:
+        tactic = "first | contradiction | (exfalso; omega) | (exfalso; simp_all; done) | sorry"
+    else:
+        tactic = "first | contradiction | (exfalso; omega) | (exfalso; simp_all; done) | grind | sorry"
     block = (
         f"{open_prefix}"
         f"theorem {probe_name} {binders_str} : False := by\n"
@@ -414,7 +489,7 @@ def _synthesize_bound_witnesses(
 
     for raw_prop in prop_texts:
         for chunk in raw_prop.split("∧"):
-            p = re.sub(r"\s+", " ", chunk.strip())
+            p = _TYPED_LIT_RE.sub(r"\1", re.sub(r"\s+", " ", chunk.strip()))
             while p.startswith("(") and p.endswith(")"):
                 p = p[1:-1].strip()
             # Bool equality `b = true` / `b = false`
@@ -670,9 +745,9 @@ def _make_falsifiability_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
             )
 
     if len(val_choices) == 0:
-        branches.extend(["omega", "decide", "(simp_all; done)", "grind", "sorry"])
+        branches.extend(["omega", "(revert _lf_h; decide)", "(simp_all; done)", "grind", "sorry"])
     else:
-        branches.extend(["omega", "decide", "(simp_all; done)", "sorry"])
+        branches.extend(["omega", "(revert _lf_h; decide)", "(simp_all; done)", "sorry"])
     first_chain = "\n    | ".join(branches)
     block = (
         f"{open_prefix}"
@@ -821,7 +896,7 @@ def _make_nat_sub_guard_probes(decl: DeclIR, idx: int) -> list[_ProbeSpec]:
         # Skip syntactically unconditional `x - 0` and `x - x` without spawning a Lean probe
         lhs_s = site.lhsPretty.strip()
         rhs_s = site.rhsPretty.strip()
-        if rhs_s == "0" or lhs_s == rhs_s:
+        if rhs_s in ("0", "(0 : Nat)", "(0 : ℕ)") or lhs_s == rhs_s:
             continue
         site_binders = site.localBinders if site.localBinders else fallback_binders
         binder_strs = [
@@ -899,7 +974,8 @@ def _make_div_guard_probes(decl: DeclIR, idx: int) -> list[_ProbeSpec]:
         pc_strs = [f"(_lf_dpc_{k} : {pc})" for k, pc in enumerate(extra_conds)]
         all_binders = " ".join(binder_strs + pc_strs)
         pname = f"_lf_div_{idx}_{d_idx}_{_sanitize_ident(decl.declName)}"
-        goal = f"({div.denomPretty}) ≠ 0"
+        zero_ty = "Int" if div.domainType.strip() in ("Int", "ℤ") else "Nat"
+        goal = f"({div.denomPretty}) ≠ (0 : {zero_ty})"
         fin_pre = _fin_is_lt_prefix(site_binders)
         has_matcher = ".match_" in goal or any(".match_" in pc for pc in extra_conds)
         guard_tac = (
@@ -1073,7 +1149,8 @@ def _make_reachability_probes(decl: DeclIR, idx: int) -> list[_ProbeSpec]:
         else:
             div_binders = list(decl.binders)
             div_conds = list(dict.fromkeys([*prop_hyps, *div.pathConds]))
-        trap = f"({div.denomPretty}) = 0"
+        zero_ty = "Int" if div.domainType.strip() in ("Int", "ℤ") else "Nat"
+        trap = f"({div.denomPretty}) = (0 : {zero_ty})"
         pname = f"_lf_rdiv_{idx}_{d_idx}_{_sanitize_ident(decl.declName)}"
         sp = _build_exists_probe(
             pname,
@@ -1182,6 +1259,7 @@ def _assemble_probe_chunk(
         f"{context_code}\n"
         f"{_PROBE_PREAMBLE}\n"
         "namespace _LeanFaithBatchProbes\n\n"
+        "private abbrev _lf_typeof.{_lf_u} {α : Sort _lf_u} (_ : α) : Sort _lf_u := α\n\n"
     )
     header_end_line = header.count("\n")
     cur_line = header_end_line + 1
@@ -1302,6 +1380,20 @@ def run_dynamic_probes_batch(
             if div_guards:
                 decl_specs.extend(div_guards)
 
+            # Layer B General Safety Net: prepend kernel `rfl` round-trip definitional-equality checks
+            # BEFORE any whole-statement probes so type/coercion/shadowing drift is caught immediately!
+            has_stmt_probes = any(
+                sp.kind in ("vacuity", "falsifiability", "triviality", "ablation", "auto_gate")
+                for sp in decl_specs
+            )
+            has_peeled_probes = any(
+                sp.kind in ("vacuity", "triviality", "ablation", "auto_gate")
+                for sp in decl_specs
+            )
+            if has_stmt_probes:
+                rt_specs = _make_roundtrip_probes(decl, idx, has_peeled_probes=has_peeled_probes)
+                decl_specs = [*rt_specs, *decl_specs]
+
             specs_by_decl[decl.declName] = decl_specs
 
         completed_outcomes: dict[str, bool] = {}
@@ -1393,7 +1485,12 @@ def run_dynamic_probes_batch(
 
                     if span_errs:
                         err_text = " ".join(span_errs).lower()
-                        reason = "max_heartbeats" if "heartbeat" in err_text else "elaboration_error"
+                        if sp.kind in ("roundtrip", "roundtrip_peeled"):
+                            reason = "roundtrip_type_mismatch"
+                        elif "heartbeat" in err_text:
+                            reason = "max_heartbeats"
+                        else:
+                            reason = "elaboration_error"
                         local_inc.append((sp.decl_name, _probe_display_label(sp), reason))
                     elif header_errs:
                         local_inc.append((sp.decl_name, _probe_display_label(sp), "context_elaboration_error"))
@@ -1530,11 +1627,27 @@ def run_dynamic_probes_batch(
                 else:
                     by_decl_simple[spec.decl_name][spec.kind] = proved
 
+        roundtrip_failed_decls: set[str] = {
+            d.declName for d in decls if not d.probeTypeVerified
+        }
+        for d_name, reasons in incomplete_reasons_by_decl.items():
+            if "roundtrip_type_mismatch" in reasons:
+                roundtrip_failed_decls.add(d_name)
+        for d_name in roundtrip_failed_decls:
+            if "roundtrip_type_mismatch" not in incomplete_reasons_by_decl[d_name]:
+                incomplete_reasons_by_decl[d_name].append("roundtrip_type_mismatch")
+            if not any("roundtrip" in p for p in incomplete_probes_by_decl[d_name]):
+                incomplete_probes_by_decl[d_name].append("roundtrip")
+
         for decl in decls:
             dname = decl.declName
             s = summaries[dname]
             f_list = findings_map[dname]
-            outcomes = by_decl_simple[dname]
+            # Total Safety Net: if the kernel `rfl` round-trip check failed (or Extract.lean could
+            # not verify round-trip `isDefEq`), NEVER emit whole-statement `[KERNEL]` findings from
+            # potentially drifted re-elaborations — leave the declaration marked `INCOMPLETE`!
+            outcomes = {} if dname in roundtrip_failed_decls else by_decl_simple[dname]
+            decl_ablation = [] if dname in roundtrip_failed_decls else by_decl_ablation[dname]
 
             if outcomes.get("vacuity"):
                 s.premises_contradictory = True
@@ -1593,8 +1706,8 @@ def run_dynamic_probes_batch(
                         machine_verified=True,
                     )
                 )
-            elif by_decl_ablation[dname]:
-                s.redundant_hypotheses = by_decl_ablation[dname]
+            elif decl_ablation:
+                s.redundant_hypotheses = decl_ablation
                 f_list.append(
                     Finding(
                         rule_id="LSG205",
@@ -1608,7 +1721,7 @@ def run_dynamic_probes_batch(
                             "conclusion automatically provable by Lean 4. Check for decoy, overly "
                             "strong, or misstated constraints."
                         ),
-                        evidence="; ".join(by_decl_ablation[dname]),
+                        evidence="; ".join(decl_ablation),
                         machine_verified=True,
                     )
                 )

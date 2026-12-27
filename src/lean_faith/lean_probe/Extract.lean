@@ -73,6 +73,8 @@ structure DeclIR where
   docstring : Option String
   prettyType : String
   probeType : String
+  probeTypeVerified : Bool := true
+  levelParams : Array String := #[]
   explicitTypeExcerpt : String
   binders : Array BinderInfoIR
   conclusionPretty : String
@@ -214,12 +216,55 @@ private partial def alphaRenameShadowed (e : Expr) (used : Std.HashSet String :=
   | .proj n i inner => .proj n i (alphaRenameShadowed inner used idx)
   | other => other
 
+private def probePpOpts (o : Options) : Options :=
+  ((((o.setBool `pp.match false).setBool `pp.coercions.types true).setBool `pp.numericTypes true).setBool
+    `pp.letVarTypes true).setBool `pp.funBinderTypes true
+
+private def explicitProbePpOpts (o : Options) : Options :=
+  (((o.setBool `pp.match false).setBool `pp.explicit true).setBool `pp.numericTypes true).setBool
+    `pp.coercions.types true
+
 private def ppProbeExprStr (e : Expr) (used : Std.HashSet String := {}) : MetaM String := do
   let renamed := alphaRenameShadowed e used
-  let fmt ← withOptions
-    (fun o => (o.setBool `pp.match false).setBool `pp.coercions.types true)
-    (ppExpr renamed)
+  let fmt ← withOptions probePpOpts (ppExpr renamed)
   return fmt.pretty
+
+private def roundTripIsDefEq (e : Expr) (s : String) (levelParams : List Name := []) : MetaM Bool := do
+  let env ← getEnv
+  match Parser.runParserCategory env `term s "<lean-faith-rt>" with
+  | .error _ => return false
+  | .ok stx =>
+    let opts := (← getOptions).setBool `autoImplicit false
+    withOptions (fun _ => opts) do
+      try
+        let elabM : Elab.Term.TermElabM Bool :=
+          Elab.Term.withLevelNames levelParams do
+            let e' ← Elab.Term.elabTerm stx none
+            Elab.Term.synthesizeSyntheticMVarsNoPostponing
+            let e' ← instantiateMVars e'
+            if e'.hasSorry || e'.hasMVar then
+              return false
+            Meta.isDefEq e e'
+        let (ok, _) ← elabM.run {} {}
+        return ok
+      catch _ =>
+        return false
+
+private def ppVerifiedProbeExprStr
+    (e : Expr)
+    (used : Std.HashSet String := {})
+    (levelParams : List Name := []) : MetaM (String × Bool) := do
+  let renamed := alphaRenameShadowed e used
+  let s1 := (← withOptions probePpOpts (ppExpr renamed)).pretty
+  if ← roundTripIsDefEq e s1 levelParams then
+    return (s1, true)
+  let s2 := (← withOptions explicitProbePpOpts (ppExpr renamed)).pretty
+  if ← roundTripIsDefEq e s2 levelParams then
+    return (s2, true)
+  let s3 := (← withOptions (fun o => (o.setBool `pp.all true).setBool `pp.match false) (ppExpr renamed)).pretty
+  if ← roundTripIsDefEq e s3 levelParams then
+    return (s3, true)
+  return (s1, false)
 
 private def stripWs (s : String) : String :=
   let cs := s.toList.dropWhile Char.isWhitespace
@@ -266,12 +311,13 @@ private partial def peelForallsNotSafe
     (e : Expr)
     (acc : Array (FVarId × BinderInfoIR × Expr))
     (used : Std.HashSet String := {})
+    (levelParams : List Name := [])
     : MetaM (Array (FVarId × BinderInfoIR × Expr) × Expr × String) := do
   match e with
   | .forallE name dom body bi =>
     let env ← getEnv
     let isP ← Meta.isProp dom
-    let domStr ← ppProbeExprStr dom used
+    let (domStr, _) ← ppVerifiedProbeExprStr dom used levelParams
     let enumCtors := if isP || bi.isInstImplicit then #[] else getNullaryEnumCtors env dom
     let (useName, used') :=
       if bi.isInstImplicit then
@@ -295,9 +341,9 @@ private partial def peelForallsNotSafe
     }
     Meta.withLocalDecl useName bi dom fun fvar => do
       let instantiated := body.instantiate1 fvar
-      peelForallsNotSafe instantiated (acc.push (fvar.fvarId!, info, dom)) used'
+      peelForallsNotSafe instantiated (acc.push (fvar.fvarId!, info, dom)) used' levelParams
   | _ =>
-    let conclStr ← ppProbeExprStr e used
+    let (conclStr, _) ← ppVerifiedProbeExprStr e used levelParams
     return (acc, e, conclStr)
 
 private def isFalseLikeConclusion (e : Expr) : Bool :=
@@ -1004,9 +1050,10 @@ private def inspectDeclaration
   let untrusted := filterUntrustedAxioms axioms
   let docOpt ← findDocString? env name
   let prettyType ← ppExprStr cinfo.type
-  let probeType ← ppProbeExprStr cinfo.type
+  let (probeType, probeTypeVerified) ← ppVerifiedProbeExprStr cinfo.type {} cinfo.levelParams
+  let levelParams := cinfo.levelParams.toArray.map (·.toString)
   let explicitExcerpt ← ppExplicitExcerpt cinfo.type
-  let (bindersFull, concl, conclPretty) ← peelForallsNotSafe cinfo.type #[]
+  let (bindersFull, concl, conclPretty) ← peelForallsNotSafe cinfo.type #[] {} cinfo.levelParams
   let conclIsFalse := isFalseLikeConclusion concl
   let conclIsNot := isNotConclusion concl
   let conclIsNatNonneg := isNatNonnegConclusion concl
@@ -1034,6 +1081,8 @@ private def inspectDeclaration
     docstring := docOpt
     prettyType := prettyType
     probeType := probeType
+    probeTypeVerified := probeTypeVerified
+    levelParams := levelParams
     explicitTypeExcerpt := explicitExcerpt
     binders := binderIRs
     conclusionPretty := conclPretty

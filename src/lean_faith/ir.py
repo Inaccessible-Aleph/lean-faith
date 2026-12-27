@@ -103,6 +103,8 @@ class DeclIR(BaseModel):
     docstring: str | None = None
     prettyType: str
     probeType: str = ""
+    probeTypeVerified: bool = True
+    levelParams: list[str] = Field(default_factory=list)
     explicitTypeExcerpt: str = ""
     binders: list[BinderInfoIR] = Field(default_factory=list)
     conclusionPretty: str = ""

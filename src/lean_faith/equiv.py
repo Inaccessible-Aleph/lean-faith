@@ -159,7 +159,7 @@ def check_statement_equivalence(
         "theorem _sep : ¬ (_Cand ↔ _Ref) := by\n"
         "  unfold _Cand _Ref\n"
         "  intro hiff\n"
-        "  first | grind | (simp_all; done) | omega | decide | sorry\n"
+        "  first | grind | (revert hiff; decide) | (simp_all; done) | omega | sorry\n"
         "#print axioms _sep\n\n"
         "end _LeanFaithEquiv\n"
     )
@@ -290,7 +290,7 @@ def check_shadow_alignment(
         "theorem _sep : ¬ (_Cand ↔ _RefConj) := by\n"
         f"  unfold {unfold_all}\n"
         "  intro hiff\n"
-        "  first | grind | (simp_all; done) | omega | decide | sorry\n"
+        "  first | grind | (revert hiff; decide) | (simp_all; done) | omega | sorry\n"
         "#print axioms _sep\n\n"
         "end _LeanFaithSAPass\n"
     )

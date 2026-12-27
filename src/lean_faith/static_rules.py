@@ -10,8 +10,12 @@ from lean_faith.junk_registry import JunkValueRule, evaluate_junk_registry
 _COMPILER_TRUST_AXIOMS = frozenset({"Lean.ofReduceBool", "Lean.trustCompiler"})
 
 
+_TYPED_NAT_INT_LIT_RE = re.compile(r"\(\s*(-?\d+)\s*:\s*(?:Nat|ℕ|Int|ℤ)\s*\)")
+
+
 def _norm_expr(s: str) -> str:
     s = re.sub(r"\s+", " ", s.strip())
+    s = _TYPED_NAT_INT_LIT_RE.sub(r"\1", s)
     while s.startswith("(") and s.endswith(")"):
         # Strip redundant outer parens only if balanced
         depth = 0

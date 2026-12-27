@@ -41,6 +41,7 @@ _TOKEN_SPEC: list[tuple[str, str]] = [
     ("SLASH", r"/"),
     ("PERCENT", r"%"),
     ("CARET", r"\^"),
+    ("COLON", r":"),
     ("LPAREN", r"\("),
     ("RPAREN", r"\)"),
     ("NUM", r"\d+"),
@@ -49,6 +50,12 @@ _TOKEN_SPEC: list[tuple[str, str]] = [
 _TOKEN_RE = re.compile("|".join(f"(?P<{name}>{pat})" for name, pat in _TOKEN_SPEC))
 
 _KEYWORDS = frozenset({"if", "then", "else", "true", "false", "True", "False", "Not", "And", "Or"})
+_TYPED_NUM_LIT_RE = re.compile(r"\(\s*(-?\d+)\s*:\s*(?:Nat|ℕ|Int|ℤ)\s*\)")
+
+
+def _strip_nat_int_lit_types(text: str) -> str:
+    """Strip `: Nat`/`: Int` from parenthesized numeric literals ONLY (leaves `: UInt8`/`: Fin` intact)."""
+    return _TYPED_NUM_LIT_RE.sub(r"\1", text)
 
 
 def _is_ident_char(ch: str) -> bool:
@@ -255,6 +262,19 @@ class _ArithParser:
         if kind == "LPAREN":
             self.consume()
             inner, idom = self.parse_iff()
+            if (ntok := self.peek()) is not None and ntok[0] == "COLON":
+                self.consume("COLON")
+                ty_tok = self.consume("IDENT")
+                ty_name = ty_tok[1]
+                if ty_name in ("Nat", "ℕ"):
+                    idom = "Nat"
+                elif ty_name in ("Int", "ℤ"):
+                    idom = "Int"
+                elif ty_name == "Bool":
+                    idom = "Bool"
+                else:
+                    # Non-Nat/Int/Bool literal (e.g. UInt8, Fin, Real, BitVec): delegate cleanly to Lean!
+                    raise ValueError(f"Unsupported typed literal domain: {ty_name}")
             self.consume("RPAREN")
             return inner, idom
         if kind == "NUM":
@@ -394,7 +414,7 @@ def _extract_linear_hints(
     id_pat = r"[^\s()≤≥<>≠=+\-*/%:∧∨¬,]+"
     for raw_prop in prop_texts:
         for chunk in raw_prop.split("∧"):
-            p = re.sub(r"\s+", " ", chunk.strip())
+            p = _strip_nat_int_lit_types(re.sub(r"\s+", " ", chunk.strip()))
             while p.startswith("(") and p.endswith(")"):
                 p = p[1:-1].strip()
             mb = re.match(rf"^({id_pat})\s*=\s*(true|false)$", p)
