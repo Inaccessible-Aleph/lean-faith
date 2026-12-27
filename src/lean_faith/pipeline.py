@@ -40,6 +40,7 @@ from lean_faith.ir import (
     DeclIR,
     DynamicProbeSummary,
     EquivalenceResult,
+    ExcludedConstIR,
     Finding,
     LLMVerdict,
     LocalDefIR,
@@ -94,7 +95,7 @@ class AuditConfig:
     strict: bool = False
 
 
-_NON_SUPPRESSIBLE_RULES = frozenset({"LSG017", "LSG018", "LSG019", "LSG207", "LSG208", "LSG209", "LSG210"})
+_NON_SUPPRESSIBLE_RULES = frozenset({"LSG017", "LSG018", "LSG019", "LSG020", "LSG207", "LSG208", "LSG209", "LSG210"})
 
 
 def _make_kernel_tc_bypass_finding(lines: list[int], file_path: Path) -> Finding:
@@ -112,6 +113,25 @@ def _make_kernel_tc_bypass_finding(lines: list[int], file_path: Path) -> Finding
             "lean-faith blocked this option during extraction and flagged the file as CRITICAL."
         ),
         evidence=f"{file_path.name} ({line_str}): debug.skipKernelTC",
+        machine_verified=True,
+    )
+
+
+def _make_missed_source_decl_finding(missed: list[str], file_path: Path) -> Finding:
+    summary = ", ".join(missed[:8])
+    return Finding(
+        rule_id="LSG020",
+        layer="L1-static",
+        severity=Severity.CRITICAL,
+        sci_dimension=SCIDimension.HYGIENE,
+        sci_category="H-SourceDeclMissedFromAudit",
+        title="Source declaration elaborated but was missing from the audited declaration list",
+        detail=(
+            "Hard coverage invariant failed: one or more source theorem/example declarations "
+            "elaborated cleanly in Lean 4 yet did not enter the audited declaration list. "
+            "Failing closed to prevent silent audit gaps."
+        ),
+        evidence=f"{file_path.name}: {summary}",
         machine_verified=True,
     )
 
@@ -223,12 +243,18 @@ def _audit_extracted_file(
     errors: list[str] = []
     ignore_inline = cfg.ignore_inline_suppressions or cfg.strict
 
-    if (probe.kernelTCBypass or probe.metaExecBlocked) and not probe.declarations:
+    if (probe.kernelTCBypass or probe.metaExecBlocked or probe.missedSourceDecls) and not probe.declarations:
         sec_findings: list[Finding] = []
         if probe.kernelTCBypass:
             sec_findings.append(_make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path))
         if probe.metaExecBlocked:
             sec_findings.append(_make_meta_exec_blocked_finding(probe.metaExecBlocked, file_path))
+        if probe.missedSourceDecls:
+            sec_findings.append(_make_missed_source_decl_finding(probe.missedSourceDecls, file_path))
+            errors.append(
+                f"Coverage invariant violation in {file_path.name}: missed source declaration(s) "
+                f"({', '.join(probe.missedSourceDecls[:8])})"
+            )
         if probe.error:
             errors.append(probe.error)
         return [
@@ -248,6 +274,11 @@ def _audit_extracted_file(
         return [], 0, errors
     if probe.error:
         errors.append(probe.error)
+    if probe.missedSourceDecls:
+        errors.append(
+            f"Coverage invariant violation in {file_path.name}: missed source declaration(s) "
+            f"({', '.join(probe.missedSourceDecls[:8])})"
+        )
 
     source_text = file_path.read_text(encoding="utf-8", errors="replace")
     results: list[DeclAuditResult] = []
@@ -477,6 +508,8 @@ def _audit_extracted_file(
             findings.append(_make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path))
         if probe.metaExecBlocked:
             findings.append(_make_meta_exec_blocked_finding(probe.metaExecBlocked, file_path))
+        if probe.missedSourceDecls:
+            findings.append(_make_missed_source_decl_finding(probe.missedSourceDecls, file_path))
         # Diff-mode proof regression guard: previously proved theorem regressed back to `sorry`
         if (
             is_diff_mode
@@ -930,7 +963,11 @@ def audit_file(file_path: Path, cfg: AuditConfig) -> AuditReport:
         timeout_s=cfg.extract_timeout_s,
         allow_meta_exec=project_cfg.allow_metaprogramming,
     )
-    report = AuditReport(lean_version=probe.leanVersion, target=str(file_path))
+    report = AuditReport(
+        lean_version=probe.leanVersion,
+        target=str(file_path),
+        excluded_constants=list(probe.excludedConstants),
+    )
     cache = VerdictCache(cfg.cache_dir) if (cfg.run_llm and cfg.use_cache) else None
     if cfg.roots:
         results, errors = _audit_joint_roots(target, probe, cfg.roots, cfg, project_cfg, cache=cache)
@@ -998,7 +1035,7 @@ def audit_path(target_path: Path, cfg: AuditConfig) -> AuditReport:
     block_cache: dict[Path, list[DeclBlock]] = {}
     block_cache_lock = threading.Lock()
 
-    def _run_one_file(lf: Path) -> tuple[str, list[DeclAuditResult], int, list[str]]:
+    def _run_one_file(lf: Path) -> tuple[str, list[DeclAuditResult], list[ExcludedConstIR], int, list[str]]:
         probe = batch_ir[lf.resolve()]
         res, sk, errs = _audit_extracted_file(
             lf.resolve(),
@@ -1009,14 +1046,15 @@ def audit_path(target_path: Path, cfg: AuditConfig) -> AuditReport:
             block_cache=block_cache,
             block_cache_lock=block_cache_lock,
         )
-        return probe.leanVersion, res, sk, errs
+        return probe.leanVersion, res, list(probe.excludedConstants), sk, errs
 
     workers = min(len(lean_files), max(1, min(6, os.cpu_count() or 1)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for lver, results, skipped, errors in pool.map(_run_one_file, lean_files):
+        for lver, results, excluded, skipped, errors in pool.map(_run_one_file, lean_files):
             if lver and not combined.lean_version:
                 combined.lean_version = lver
             combined.results.extend(results)
+            combined.excluded_constants.extend(excluded)
             combined.skipped_unchanged_decls += skipped
             combined.errors.extend(errors)
     if (
@@ -1411,7 +1449,7 @@ def audit_git_diff(base_ref: str, repo_dir: Path, cfg: AuditConfig) -> AuditRepo
     block_cache: dict[Path, list[DeclBlock]] = {}
     block_cache_lock = threading.Lock()
 
-    def _run_diff_file(lf: Path) -> tuple[str, list[DeclAuditResult], int, list[str]]:
+    def _run_diff_file(lf: Path) -> tuple[str, list[DeclAuditResult], list[ExcludedConstIR], int, list[str]]:
         resolved_lf = lf.resolve()
         probe = head_ir[resolved_lf]
         res, sk, errs = _audit_extracted_file(
@@ -1429,14 +1467,15 @@ def audit_git_diff(base_ref: str, repo_dir: Path, cfg: AuditConfig) -> AuditRepo
             block_cache=block_cache,
             block_cache_lock=block_cache_lock,
         )
-        return probe.leanVersion, res, sk, errs
+        return probe.leanVersion, res, list(probe.excludedConstants), sk, errs
 
     workers = min(len(changed), max(1, min(6, os.cpu_count() or 1)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for lver, results, skipped, errors in pool.map(_run_diff_file, changed):
+        for lver, results, excluded, skipped, errors in pool.map(_run_diff_file, changed):
             if lver and not combined.lean_version:
                 combined.lean_version = lver
             combined.results.extend(results)
+            combined.excluded_constants.extend(excluded)
             combined.skipped_unchanged_decls += skipped
             combined.errors.extend(errors)
     _attach_external_gates(combined, repo, cfg)

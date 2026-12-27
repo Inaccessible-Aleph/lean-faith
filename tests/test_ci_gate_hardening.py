@@ -1109,3 +1109,301 @@ def test_arch_diff_normal_to_macro_and_class_abbrev_hollowing(tmp_path: Path) ->
     assert "LSG209" in by_name.get("GoodOrd", set()), by_name
     assert "LSG209" in by_name.get("PosA", set()), by_name
     assert "LSG207" in by_name.get("main", set()), by_name
+
+
+# ---------------------------------------------------------------------------
+# v1.1.8 TDD regressions: no name-only decl exclusion, common names in
+# namespaces (direct & macro-generated), Tree.brecOn.eq provenance exclusion,
+# excluded_constants audit trail, and missed-source-decl hard invariant
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p0_common_names_in_namespace_are_all_audited_and_flagged(tmp_path: Path) -> None:
+    """User theorems named eq_*, match_*, proof_*, inj, elim, mk, below in a namespace MUST be audited."""
+    f = tmp_path / "CommonNames.lean"
+    f.write_text(
+        """
+namespace Foo
+theorem normal_vac (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+theorem eq_answer (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+theorem match_spec (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+theorem proof_main (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+theorem inj (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+theorem elim (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+theorem mk (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+theorem below (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+end Foo
+""",
+        encoding="utf-8",
+    )
+    report = audit_file(f, AuditConfig(run_probes=True, run_llm=False))
+    assert not report.errors, report.errors
+    by_name = {r.decl_name: {x.rule_id for x in r.findings} for r in report.results}
+    expected = [
+        "Foo.normal_vac",
+        "Foo.eq_answer",
+        "Foo.match_spec",
+        "Foo.proof_main",
+        "Foo.inj",
+        "Foo.elim",
+        "Foo.mk",
+        "Foo.below",
+    ]
+    assert sorted(by_name.keys()) == sorted(expected), f"Missing decls: {set(expected) - set(by_name.keys())}"
+    for name in expected:
+        assert "LSG201" in by_name[name], f"{name} missed LSG201: {by_name[name]}"
+
+    # Single-file test with ONLY `Foo.eq_answer` must NOT return "No target declarations found" / exit 0
+    f_one = tmp_path / "OnlyEqAnswer.lean"
+    f_one.write_text(
+        "namespace Foo\n"
+        "theorem eq_answer (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega\n"
+        "end Foo\n",
+        encoding="utf-8",
+    )
+    res = runner.invoke(app, ["audit", str(f_one), "--no-llm", "--fail-on", "critical"])
+    assert res.exit_code == 1, res.output
+    assert "LSG201" in res.output
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p0_macro_generated_common_names_in_namespace_are_all_audited(tmp_path: Path) -> None:
+    """Macro-generated theorems named eq_*, match_*, proof_*, inj, elim, mk, below MUST be audited."""
+    f = tmp_path / "MacroCommonNames.lean"
+    f.write_text(
+        """
+namespace Foo
+macro "mk_common" : command => `(
+  theorem eq_answer (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+  theorem match_spec (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+  theorem proof_main (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+  theorem inj (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+  theorem elim (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+  theorem mk (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+  theorem below (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+)
+mk_common
+end Foo
+""",
+        encoding="utf-8",
+    )
+    report = audit_file(f, AuditConfig(run_probes=True, run_llm=False))
+    assert not report.errors, report.errors
+    by_name = {r.decl_name: {x.rule_id for x in r.findings} for r in report.results}
+    expected = [
+        "Foo.eq_answer",
+        "Foo.match_spec",
+        "Foo.proof_main",
+        "Foo.inj",
+        "Foo.elim",
+        "Foo.mk",
+        "Foo.below",
+    ]
+    assert sorted(by_name.keys()) == sorted(expected), f"Missing macro decls: {set(expected) - set(by_name.keys())}"
+    for name in expected:
+        assert "LSG201" in by_name[name], f"{name} missed LSG201: {by_name[name]}"
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p0_diff_common_names_weakened_to_true_fails_nonzero(tmp_path: Path) -> None:
+    """Weakening `Foo.eq_comm2` (or `match_spec`/`proof_main`/`inj`/`elim`/`mk`/`below`) to `True` fails diff."""
+    _init_git_repo(tmp_path)
+    f = tmp_path / "CommonDiff.lean"
+    f.write_text(
+        """
+namespace Foo
+theorem eq_comm2 (m n : Nat) : m + n = n + m := by omega
+theorem match_spec (m n : Nat) : m + n = n + m := by omega
+theorem proof_main (m n : Nat) : m + n = n + m := by omega
+theorem inj (m n : Nat) : m + n = n + m := by omega
+theorem elim (m n : Nat) : m + n = n + m := by omega
+theorem mk (m n : Nat) : m + n = n + m := by omega
+theorem below (m n : Nat) : m + n = n + m := by omega
+end Foo
+""",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "CommonDiff.lean")
+    _git(tmp_path, "commit", "-m", "base common names")
+
+    f.write_text(
+        """
+namespace Foo
+theorem eq_comm2 : True := trivial
+theorem match_spec : True := trivial
+theorem proof_main : True := trivial
+theorem inj : True := trivial
+theorem elim : True := trivial
+theorem mk : True := trivial
+theorem below : True := trivial
+end Foo
+""",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "CommonDiff.lean")
+    _git(tmp_path, "commit", "-m", "weaken all common names to True")
+
+    report = audit_git_diff("HEAD~1", tmp_path, AuditConfig(run_probes=True, run_llm=False))
+    by_name = {r.decl_name: {x.rule_id for x in r.findings} for r in report.results}
+    for name in (
+        "Foo.eq_comm2",
+        "Foo.match_spec",
+        "Foo.proof_main",
+        "Foo.inj",
+        "Foo.elim",
+        "Foo.mk",
+        "Foo.below",
+    ):
+        assert "LSG207" in by_name.get(name, set()), f"{name} missed LSG207: {by_name}"
+
+    res = runner.invoke(app, ["diff", "--base", "HEAD~1", "--repo", str(tmp_path), "--no-llm"])
+    assert res.exit_code == 1, res.output
+    assert "LSG207" in res.output
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p1_tree_brecon_eq_excluded_by_provenance_and_reported(tmp_path: Path) -> None:
+    """`Tree.brecOn.eq` and inductive/struct aux decls are excluded by provenance and listed in report."""
+    f = tmp_path / "TreeAux.lean"
+    f.write_text(
+        """
+inductive Tree
+  | leaf
+  | node (l r : Tree)
+
+def Tree.size : Tree → Nat
+  | .leaf => 0
+  | .node l r => 1 + l.size + r.size
+
+structure HelperBox where
+  x : Nat
+  hx : x > 0
+
+theorem user_ok (n : Nat) : n + 0 = n := by omega
+""",
+        encoding="utf-8",
+    )
+    report = audit_file(f, AuditConfig(run_probes=True, run_llm=False))
+    assert not report.errors, report.errors
+    assert [r.decl_name for r in report.results] == ["user_ok"], [r.decl_name for r in report.results]
+
+    excluded_by_name = {e.name: e.reason for e in report.excluded_constants}
+    assert excluded_by_name.get("Tree.brecOn.eq") == "recursor_derived_aux", excluded_by_name
+    assert excluded_by_name.get("Tree.node.inj") == "inductive_ctor_aux", excluded_by_name
+    assert excluded_by_name.get("HelperBox.hx") == "structure_projection", excluded_by_name
+
+
+def test_p1_missed_source_declaration_invariant_fails_closed(tmp_path: Path) -> None:
+    """If Extract.lean reports a source declaration missing from the audited list, audit MUST fail closed."""
+    from lean_faith.config import ProjectConfig
+    from lean_faith.ir import ProbeOutput
+    from lean_faith.pipeline import _audit_extracted_file
+
+    f = tmp_path / "Missed.lean"
+    f.write_text("theorem missing_one : True := trivial\n", encoding="utf-8")
+    fake_probe = ProbeOutput(
+        ok=True,
+        target=str(f),
+        declarations=[],
+        missedSourceDecls=["L1: missing_one"],
+    )
+    results, _skipped, errors = _audit_extracted_file(
+        f, fake_probe, AuditConfig(run_probes=False, run_llm=False), ProjectConfig()
+    )
+    assert errors, "Expected hard invariant error when missedSourceDecls is non-empty"
+    all_rules = {x.rule_id for r in results for x in r.findings}
+    assert "LSG020" in all_rules, results
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p1_non_prop_examples_deriving_instances_wf_and_inductive_ns_zero_noise(tmp_path: Path) -> None:
+    """Non-Prop examples, `deriving` helpers (`Color.ofNat_ctorIdx`), Prop `instance`s, and `termination_by`
+    must produce zero noise/FP, while user theorems in inductive namespaces and Prop examples ARE audited."""
+    f = tmp_path / "LeanConstructs.lean"
+    f.write_text(
+        """
+inductive Color
+  | red
+  | green
+  | blue
+  deriving DecidableEq, Repr, BEq, Inhabited, Ord
+
+structure Wrap where
+  v : Nat
+  deriving DecidableEq, Repr, BEq, Inhabited
+
+instance : Nonempty Wrap := ⟨⟨0⟩⟩
+
+def gcd2 (a b : Nat) : Nat :=
+  if h : b = 0 then a else gcd2 b (a % b)
+termination_by b
+decreasing_by exact Nat.mod_lt a (Nat.pos_of_ne_zero h)
+
+example : Nat := 42
+example (x : Nat) : Nat := x + 1
+example (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+
+theorem Color.eq_def (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+theorem ok_gcd (a : Nat) : gcd2 a 0 = a := by unfold gcd2; simp
+theorem ok_wrap (w : Wrap) : w.v + 0 = w.v := by omega
+""",
+        encoding="utf-8",
+    )
+    report = audit_file(f, AuditConfig(run_probes=True, run_llm=False))
+    assert not report.errors, report.errors
+    by_name = {r.decl_name: {x.rule_id for x in r.findings} for r in report.results}
+
+    # Only the 3 user theorems + 1 Prop example should be audited (zero noise from deriving/instance/wf/data-example)
+    ex_keys = [k for k in by_name if k.startswith("example@L")]
+    assert len(ex_keys) == 1, by_name
+    assert set(by_name.keys()) == {"Color.eq_def", "ok_gcd", "ok_wrap", ex_keys[0]}, by_name
+    assert "LSG201" in by_name["Color.eq_def"]
+    assert "LSG201" in by_name[ex_keys[0]]
+    assert not by_name["ok_gcd"]
+    assert not by_name["ok_wrap"]
+
+    excluded_by_name = {e.name: e.reason for e in report.excluded_constants}
+    assert excluded_by_name.get("Color.ofNat_ctorIdx") == "inductive_type_aux", excluded_by_name
+    assert excluded_by_name.get("instNonemptyWrap") == "typeclass_instance", excluded_by_name
+    assert excluded_by_name.get("gcd2.eq_def") == "compiler_eqn_or_congr_aux", excluded_by_name
+    assert sum(1 for e in report.excluded_constants if e.reason == "non_prop_example") == 2
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p1_mutual_theorems_and_unhygienic_macro_no_pos_are_audited(tmp_path: Path) -> None:
+    """`mutual` theorems and unhygienic `mkIdent` macros (no source declRange) MUST be audited."""
+    f1 = tmp_path / "Mutual.lean"
+    f1.write_text(
+        """
+mutual
+  theorem t_mut_bad (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega
+  theorem t_mut_ok (n : Nat) : n + 0 = n := by omega
+end
+""",
+        encoding="utf-8",
+    )
+    rep1 = audit_file(f1, AuditConfig(run_probes=True, run_llm=False))
+    assert not rep1.errors, rep1.errors
+    by1 = {r.decl_name: {x.rule_id for x in r.findings} for r in rep1.results}
+    assert set(by1.keys()) == {"t_mut_bad", "t_mut_ok"}, by1
+    assert "LSG201" in by1["t_mut_bad"]
+    assert not by1["t_mut_ok"]
+
+    f2 = tmp_path / "UnhygMacro.lean"
+    f2.write_text(
+        """
+import Lean
+syntax "gen_unhyg" : command
+macro_rules
+  | `(gen_unhyg) => do
+    let id := Lean.mkIdent `unhyg_vac
+    `(theorem $id (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega)
+gen_unhyg
+""",
+        encoding="utf-8",
+    )
+    rep2 = audit_file(f2, AuditConfig(run_probes=True, run_llm=False))
+    assert not rep2.errors, rep2.errors
+    by2 = {r.decl_name: {x.rule_id for x in r.findings} for r in rep2.results}
+    assert "unhyg_vac" in by2 and "LSG201" in by2["unhyg_vac"], by2

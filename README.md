@@ -29,7 +29,7 @@ theorem nat_sub_underflow (a b : Nat) : a - b + b = a := sorry
 ```text
 $ uvx lean-faith audit demo.lean
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ lean-faith v1.1.7 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
+│ lean-faith v1.1.8 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
 └─────────────────────────────────────────────────────────────────────────────┘
 ┌───────────────────────┬────────────┬──────────┬─────────────────────────────┐
 │ Declaration           │ Stage      │ Risk     │ Findings / Verdict          │
@@ -99,7 +99,7 @@ Require `LeanFaithLinter` directly via Lake (zero Mathlib dependency):
 [[require]]
 name = "LeanFaithLinter"
 git = "https://github.com/Inaccessible-Aleph/lean-faith"
-rev = "v1.1.7"
+rev = "v1.1.8"
 subDir = "lean"
 ```
 
@@ -216,6 +216,7 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG017` | L1 Static | `critical` | `H-ConfigWeakenedInPR` | `lean-faith diff` detected a PR weakening/deleting `lean-faith.toml` or adding inline `-- lean-faith: ignore*` directives relative to `base_ref` (base branch config & suppressions enforced instead; non-suppressible) |
 | `LSG018` | L1 Static | `critical` | `H-KernelTCBypass` | File sets `debug.skipKernelTC true` (directly or via macro), disabling Lean kernel proof checking; blocked during extraction and flagged `CRITICAL` (non-suppressible) |
 | `LSG019` | L1 Static | `critical` | `H-UntrustedMetaExec` | File contains elaboration-time meta-IO commands (`run_cmd`, `run_meta`, `run_elab`, `run_tac`, `initialize`, `elab`, `elab_rules`, `@[command_elab/term_elab/tactic]`, or macros expanding to them); blocked before execution and flagged `CRITICAL` unless trusted BASE config opts in via `[security] allow_metaprogramming = true` (non-suppressible) |
+| `LSG020` | L1 Static | `critical` | `H-SourceDeclMissedFromAudit` | Hard coverage invariant violation: a source `theorem`/`example` elaborated cleanly in Lean 4 yet failed to enter the audited declaration list (non-suppressible; fails closed) |
 | `LSG900` | L2 Status | `warning` (SARIF) | `H-IncompleteProbeAudit` | Dynamic kernel probes timed out, hit `maxHeartbeats`, or failed to elaborate — marked `INCOMPLETE` across all reports and exits `3` unless `--allow-incomplete` |
 | `EXT-COMPARATOR` | External | `critical` | `H-IndependentKernelFailure` | External `lake comparator` / `nanoda` Rust independent kernel replay rejection (`--comparator-config`) |
 | `LSG201` | L2 Kernel | `critical` | `I-VacuousTruth` | Kernel proved premises imply `False` (`Not`-safe; unfolds local `def`s and destructures `structure`/`Subtype`/`Fin`; covers `private theorem`, `def`/`abbrev` Prop proofs, and `example`) |
@@ -278,7 +279,7 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v1.1.7
+- uses: Inaccessible-Aleph/lean-faith@v1.1.8
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating

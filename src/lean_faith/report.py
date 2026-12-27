@@ -112,6 +112,20 @@ def render_terminal(report: AuditReport, console: Console | None = None) -> None
         table.add_row(r.decl_name, r.lifecycle_stage, risk_str, "\n".join(notes))
 
     console.print(table)
+    if report.excluded_constants:
+        by_reason: dict[str, list[str]] = {}
+        for ex in report.excluded_constants:
+            by_reason.setdefault(ex.reason, []).append(ex.name)
+        parts = [
+            f"{reason}={len(names)}"
+            for reason, names in sorted(by_reason.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        ]
+        sample = ", ".join(f"{e.name} ({e.reason})" for e in report.excluded_constants[:6])
+        more = f", +{len(report.excluded_constants) - 6} more" if len(report.excluded_constants) > 6 else ""
+        console.print(
+            f"[dim]Excluded non-target constants ({len(report.excluded_constants)}): "
+            f"{', '.join(parts)} — e.g. {sample}{more}[/dim]"
+        )
 
 
 def render_markdown(report: AuditReport) -> str:
@@ -135,6 +149,7 @@ def render_markdown(report: AuditReport) -> str:
         f"## `lean-faith` Semantic Specification Audit (`{report.target}`)",
         "",
         f"- **Declarations audited**: {len(report.results)}",
+        f"- **Excluded constants (metadata/provenance)**: `{len(report.excluded_constants)}`",
         f"- **Skipped unchanged (proof-only edits)**: `{report.skipped_unchanged_decls}`",
         f"- **Incomplete declarations**: `{report.incomplete_count}`",
         f"- **Highest risk**: `{highest_label}`",
@@ -246,6 +261,20 @@ def render_markdown(report: AuditReport) -> str:
             lines.append(f"- **Suppressed Rules**: `{', '.join(r.suppressed_rules)}`")
         lines.append("")
         lines.append("</details>")
+
+    if report.excluded_constants:
+        lines.extend([
+            "",
+            f"<details><summary>Excluded non-target constants ({len(report.excluded_constants)})</summary>",
+            "",
+            "| Constant | Kind | Reason | Has Source Range |",
+            "| --- | --- | --- | --- |",
+        ])
+        for ex in report.excluded_constants[:100]:
+            lines.append(f"| `{ex.name}` | `{ex.kind}` | `{ex.reason}` | `{ex.hasDeclRange}` |")
+        if len(report.excluded_constants) > 100:
+            lines.append(f"| _... +{len(report.excluded_constants) - 100} more_ | | | |")
+        lines.extend(["", "</details>"])
 
     return "\n".join(lines)
 

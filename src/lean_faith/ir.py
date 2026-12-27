@@ -119,6 +119,13 @@ class DeclIR(BaseModel):
     astSignals: AstSignals = Field(default_factory=AstSignals)
 
 
+class ExcludedConstIR(BaseModel):
+    name: str
+    kind: str
+    reason: str
+    hasDeclRange: bool = False
+
+
 class ProbeOutput(BaseModel):
     schemaVersion: str = "0.1"
     leanVersion: str = ""
@@ -128,6 +135,8 @@ class ProbeOutput(BaseModel):
     error: str | None = None
     declarations: list[DeclIR] = Field(default_factory=list)
     definitions: list[LocalDefIR] = Field(default_factory=list)
+    excludedConstants: list[ExcludedConstIR] = Field(default_factory=list)
+    missedSourceDecls: list[str] = Field(default_factory=list)
     kernelTCBypass: bool = False
     kernelTCBypassLines: list[int] = Field(default_factory=list)
     evalSkippedCount: int = 0
@@ -275,10 +284,11 @@ class DeclAuditResult(BaseModel):
 
 class AuditReport(BaseModel):
     tool: str = "lean-faith"
-    version: str = "1.1.7"
+    version: str = "1.1.8"
     lean_version: str = ""
     target: str
     results: list[DeclAuditResult] = Field(default_factory=list)
+    excluded_constants: list[ExcludedConstIR] = Field(default_factory=list)
     skipped_unchanged_decls: int = 0
     external_gate_notes: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
