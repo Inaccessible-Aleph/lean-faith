@@ -2,10 +2,10 @@
 
 All notable changes to `lean-faith` are documented in this file.
 
-## [Unreleased]
+## [1.1.3] - 2026-12-27
 
 ### Reliability & Core Audit Guarantees (P0)
-- **Fixed GitHub Action invocation (`action.yml`)**: Replaced invalid `uv run --from "${{ github.action_path }}"` (exit code 2 on `uv 0.13.x`) with `uv tool run --from "${{ github.action_path }}"`, defaulted empty `target` to `.`, and added an end-to-end `action-smoke` composite-action CI job (`uses: ./`, `no-llm: "true"`, `post-pr-comment: "false"`) in `.github/workflows/ci.yml`.
+- **Fixed GitHub Action invocation (`action.yml`)**: Replaced invalid `uv run --from "${{ github.action_path }}"` (exit code 2 on `uv 0.13.x`) with `uv tool run --from "${{ github.action_path }}"`, defaulted empty `target` to `.`, set `enable-cache: false` on `astral-sh/setup-uv` to eliminate spurious cache-glob warnings in pure-Lean repos, and added an end-to-end `action-smoke` composite-action CI job (`uses: ./`, `no-llm: "true"`, `post-pr-comment: "false"`) in `.github/workflows/ci.yml`.
 - **Two-Layer Kernel Round-Trip Safety Net & Full Type Preservation (`Extract.lean` + `dynamic_probes.py` + `pipeline.py` + `equiv.py`)**:
   - Enabled `pp.numericTypes true`, `pp.coercions.types true`, `pp.letVarTypes true`, `pp.funBinderTypes true`, and `pp.match false` in `probePpOpts` — fixing all three P0 type-loss bugs where `(2 : Int) - 3 < 0` / `UInt8` / `Fin` defaulted to `Nat` (false `CRITICAL LSG201`, missed `LSG202` on `(2 : Int) - 3 = 0`, and false `EQUIVALENT` on `diff` from `(2 : Int) - 3 ≠ 0` to `(2 : Nat) - 3 ≠ 0`).
   - **Layer A (Extraction-time `isDefEq` round-trip + auto-explicit fallback)**: `Extract.lean` re-parses and re-elaborates `probeType` and peeled binders in-process with `autoImplicit := false`, checking `Meta.isDefEq` against the true kernel `Expr` and automatically falling back to `pp.explicit true` / `pp.all true` whenever pretty syntax drops any type (e.g., `([] : List Int) = []`, `(none : Option UInt8) = none`).
