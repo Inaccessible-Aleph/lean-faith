@@ -71,7 +71,7 @@ private def checkTheoremType (stx : Syntax) (declName : Name) (ty : Expr) (val? 
   if let some val := val? then
     let env ← getEnv
     let valConsts := collectConstNames val
-    if valConsts.contains ``Lean.ofReduceBool || valConsts.contains ``Lean.trustCompiler then
+    if valConsts.contains `Lean.ofReduceBool || valConsts.contains `Lean.trustCompiler then
       Linter.logLintIf linter.leanFaith stx
         m!"[lean-faith LSG009] `{declName}` uses `native_decide` / compiler-trust axioms (`Lean.ofReduceBool`)."
     let csimpMap := (Compiler.CSimp.ext.getState env).map
