@@ -29,7 +29,7 @@ theorem nat_sub_underflow (a b : Nat) : a - b + b = a := sorry
 ```text
 $ uvx lean-faith audit demo.lean
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ lean-faith v1.1.4 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
+│ lean-faith v1.1.5 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
 └─────────────────────────────────────────────────────────────────────────────┘
 ┌───────────────────────┬────────────┬──────────┬─────────────────────────────┐
 │ Declaration           │ Stage      │ Risk     │ Findings / Verdict          │
@@ -99,7 +99,7 @@ Require `LeanFaithLinter` directly via Lake (zero Mathlib dependency):
 [[require]]
 name = "LeanFaithLinter"
 git = "https://github.com/Inaccessible-Aleph/lean-faith"
-rev = "v1.1.4"
+rev = "v1.1.5"
 subDir = "lean"
 ```
 
@@ -273,7 +273,7 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v1.1.4
+- uses: Inaccessible-Aleph/lean-faith@v1.1.5
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating

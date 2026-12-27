@@ -53,7 +53,7 @@ def seed_reports() -> dict[str, AuditReport]:
             errors=errors,
         )
 
-    workers = min(len(manifest), max(2, min(6, os.cpu_count() or 4)))
+    workers = min(len(manifest), max(1, min(6, os.cpu_count() or 1)))
     reports: dict[str, AuditReport] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for cid, rep in pool.map(_run_case, manifest):

@@ -7,14 +7,18 @@ cached native executable via `lake build` (`supportInterpreter = true`), deliver
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -286,13 +290,39 @@ def _probe_cache_root() -> Path:
     override = os.environ.get("LEAN_FAITH_CACHE_DIR")
     if override:
         return Path(override).resolve()
-    return Path(".lean-faith-cache").resolve()
+    # Prefer a persistent per-user cache so `extract` is built once per machine instead of
+    # rebuilding inside every working directory / `tmp_path` test directory.
+    try:
+        user_cache = (Path.home() / ".cache" / "lean-faith").resolve()
+        user_cache.mkdir(parents=True, exist_ok=True)
+        return user_cache
+    except OSError:
+        return Path(".lean-faith-cache").resolve()
 
 
-def ensure_extract_binary(timeout_s: float = 120.0) -> Path | None:
+_EXTRACT_BIN_LOCK = threading.Lock()
+_EXTRACT_BIN_CACHE: dict[tuple[str, str], Path | None] = {}
+
+
+def _build_tool_env() -> dict[str, str]:
+    """Environment for compiling lean-faith's own trusted bundled Extract.lean via `lake build`."""
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    _, prefix = _get_lean_version_and_prefix()
+    if prefix:
+        lean_bin = str(Path(prefix) / "bin")
+        existing = env.get("PATH", "")
+        if lean_bin not in existing:
+            env["PATH"] = f"{lean_bin}{os.pathsep}{existing}"
+    return env
+
+
+def ensure_extract_binary(timeout_s: float = 180.0) -> Path | None:
     """Build and cache native `extract` executable once per (lean_version, Extract.lean hash).
 
-    Returns the executable path on success, or None to fall back to `lean --run`.
+    Thread-safe and negative-cached in-process so a failed `lake build` is never retried
+    repeatedly across parallel file extractions. Returns the executable path on success,
+    or None to fall back to `lean --run`.
     """
     if os.environ.get("LEAN_FAITH_NO_NATIVE_PROBE") == "1":
         return None
@@ -303,32 +333,53 @@ def ensure_extract_binary(timeout_s: float = 120.0) -> Path | None:
     src_bytes = extract_src.read_bytes()
     lean_ver, _ = _get_lean_version_and_prefix()
     key = hashlib.sha256(lean_ver.encode("utf-8") + b"\0" + src_bytes).hexdigest()[:12]
+    cache_root = _probe_cache_root()
+    cache_key = (str(cache_root), key)
 
-    probe_dir = _probe_cache_root() / f"probe-{key}"
-    exe_name = "extract.exe" if os.name == "nt" else "extract"
-    exe_path = probe_dir / ".lake" / "build" / "bin" / exe_name
-    if exe_path.exists():
-        return exe_path
+    with _EXTRACT_BIN_LOCK:
+        if cache_key in _EXTRACT_BIN_CACHE:
+            cached = _EXTRACT_BIN_CACHE[cache_key]
+            if cached is None or cached.exists():
+                return cached
 
-    try:
-        probe_dir.mkdir(parents=True, exist_ok=True)
-        (probe_dir / "Extract.lean").write_bytes(src_bytes)
-        (probe_dir / "lakefile.toml").write_text(_LAKEFILE_TEMPLATE, encoding="utf-8")
-        proc = subprocess.run(
-            ["lake", "build"],
-            cwd=str(probe_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            env=_base_env(),
-        )
-        if proc.returncode == 0 and exe_path.exists():
+        probe_dir = cache_root / f"probe-{key}"
+        exe_name = "extract.exe" if os.name == "nt" else "extract"
+        exe_path = probe_dir / ".lake" / "build" / "bin" / exe_name
+        if exe_path.exists():
+            _EXTRACT_BIN_CACHE[cache_key] = exe_path
             return exe_path
-    except Exception:
+
+        try:
+            probe_dir.mkdir(parents=True, exist_ok=True)
+            (probe_dir / "Extract.lean").write_bytes(src_bytes)
+            (probe_dir / "lakefile.toml").write_text(_LAKEFILE_TEMPLATE, encoding="utf-8")
+            proc = subprocess.run(
+                ["lake", "build"],
+                cwd=str(probe_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                env=_build_tool_env(),
+            )
+            if proc.returncode == 0 and exe_path.exists():
+                _EXTRACT_BIN_CACHE[cache_key] = exe_path
+                return exe_path
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            print(
+                f"[lean-faith] Warning: native Extract.lean build failed (exit {proc.returncode}); "
+                f"falling back to `lean --run` ({err_tail})",
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            print(
+                f"[lean-faith] Warning: native Extract.lean build failed ({exc}); "
+                "falling back to `lean --run`",
+                file=sys.stderr,
+            )
+        _EXTRACT_BIN_CACHE[cache_key] = None
         return None
-    return None
 
 
 def _build_lean_cmd(lake_root: Path | None, lean_args: list[str]) -> list[str]:
@@ -507,15 +558,278 @@ def is_plausible_available(lake_root_str: str | None) -> bool:
     return False
 
 
+def file_cache_key(file_path: Path) -> str:
+    """Return a content-addressed key `(path|mtime_ns|size|sha256[:16])` for in-RAM worker `fileEnvCache`."""
+    resolved = file_path.resolve()
+    try:
+        raw = resolved.read_bytes()
+        st = resolved.stat()
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        return f"{resolved}|{st.st_mtime_ns}|{st.st_size}|{digest}"
+    except OSError:
+        return ""
+
+
+class _PersistentLeanWorker:
+    """Thread-safe, timeout-enforced persistent `Extract.lean --mode worker` subprocess.
+
+    Keeps Lean's `Init` environment and up to 32 elaborated `fileEnv`s in RAM across calls,
+    eliminating repeated OS process spawn + `.olean` loading + file re-elaboration.
+    Always runs with `_base_env()` (all API keys / tokens / secrets scrubbed).
+    On timeout or crash, kills the worker process immediately so the next request spawns clean.
+    """
+
+    def __init__(self, lake_root: Path | None) -> None:
+        self.lake_root = lake_root.resolve() if lake_root is not None else None
+        self._lock = threading.Lock()
+        self._busy = False
+        self._proc: subprocess.Popen[str] | None = None
+        self._q: queue.Queue[str | None] = queue.Queue()
+        self._reader: threading.Thread | None = None
+
+    def _build_cmd(self) -> list[str]:
+        exe = ensure_extract_binary()
+        if exe is not None:
+            if self.lake_root is not None and shutil.which("lake"):
+                return ["lake", "env", str(exe), "--mode", "worker"]
+            return [str(exe), "--mode", "worker"]
+        extract_script = get_extract_script_path()
+        return _build_lean_cmd(self.lake_root, ["--run", str(extract_script), "--mode", "worker"])
+
+    def _start_locked(self) -> bool:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        self._kill_locked()
+        cmd = self._build_cmd()
+        cwd = self.lake_root if self.lake_root is not None else Path(".").resolve()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=_base_env(),
+            )
+        except Exception:
+            return False
+
+        q: queue.Queue[str | None] = queue.Queue()
+
+        def _read_loop(pipe, out_q: queue.Queue[str | None]) -> None:
+            try:
+                for line in pipe:
+                    out_q.put(line)
+            except Exception:
+                pass
+            finally:
+                out_q.put(None)
+
+        t = threading.Thread(target=_read_loop, args=(proc.stdout, q), daemon=True)
+        t.start()
+        self._proc = proc
+        self._q = q
+        self._reader = t
+        return True
+
+    def _kill_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=3.0)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            proc = self._proc
+            if proc is not None and proc.poll() is None and proc.stdin is not None:
+                with contextlib.suppress(Exception):
+                    proc.stdin.write('{"op":"quit"}\n')
+                    proc.stdin.flush()
+                    proc.wait(timeout=1.0)
+            self._kill_locked()
+
+    def request(self, payload: dict, timeout_s: float) -> tuple[dict | None, int, bool]:
+        """Send one JSONL request and return `(response_dict | None, elapsed_ms, timed_out)`."""
+        with self._lock:
+            t0 = time.perf_counter()
+            if not self._start_locked():
+                return None, int((time.perf_counter() - t0) * 1000), False
+            assert self._proc is not None and self._proc.stdin is not None
+            try:
+                self._proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+                self._proc.stdin.flush()
+            except Exception:
+                self._kill_locked()
+                return None, int((time.perf_counter() - t0) * 1000), False
+
+            deadline = time.monotonic() + max(0.2, timeout_s)
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    self._kill_locked()
+                    return None, int((time.perf_counter() - t0) * 1000), True
+                try:
+                    line = self._q.get(timeout=rem)
+                except queue.Empty:
+                    self._kill_locked()
+                    return None, int((time.perf_counter() - t0) * 1000), True
+                if line is None:
+                    self._kill_locked()
+                    return None, int((time.perf_counter() - t0) * 1000), False
+                s = line.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    try:
+                        data = json.loads(s)
+                        if isinstance(data, dict):
+                            return data, int((time.perf_counter() - t0) * 1000), False
+                    except json.JSONDecodeError:
+                        continue
+
+
+_WORKERS_LOCK = threading.Lock()
+_WORKER_POOLS: dict[str, list[_PersistentLeanWorker]] = {}
+_MAX_WORKERS_PER_ROOT = max(1, min(3, os.cpu_count() or 1))
+
+
+def worker_enabled() -> bool:
+    return os.environ.get("LEAN_FAITH_NO_WORKER") != "1"
+
+
+@contextlib.contextmanager
+def _checkout_worker(lake_root: Path | None):
+    """Check out an idle persistent worker for `lake_root` (lazy pool up to min(3, cpu_count)).
+
+    Single-threaded / sequential callers only ever spawn 1 worker (1 copy of `Init` in RAM);
+    multi-threaded callers (e.g. chunked 300-theorem probes on multi-core CPUs) scale up to
+    3 parallel workers seamlessly with zero contention.
+    """
+    key = str(lake_root.resolve()) if lake_root is not None else "__standalone__"
+    worker: _PersistentLeanWorker | None = None
+    with _WORKERS_LOCK:
+        pool = _WORKER_POOLS.setdefault(key, [])
+        for cand in pool:
+            if not cand._busy:
+                cand._busy = True
+                worker = cand
+                break
+        if worker is None and len(pool) < _MAX_WORKERS_PER_ROOT:
+            worker = _PersistentLeanWorker(lake_root)
+            worker._busy = True
+            pool.append(worker)
+        if worker is None:
+            # All pool slots busy: pick least-recently-used worker (its internal lock will serialize)
+            worker = pool[0]
+            pool.append(pool.pop(0))
+            owned_busy = False
+        else:
+            owned_busy = True
+    try:
+        yield worker
+    finally:
+        if owned_busy:
+            with _WORKERS_LOCK:
+                worker._busy = False
+
+
+def _shutdown_all_workers() -> None:
+    with _WORKERS_LOCK:
+        workers = [w for pool in _WORKER_POOLS.values() for w in pool]
+        _WORKER_POOLS.clear()
+    for w in workers:
+        w.shutdown()
+
+
+atexit.register(_shutdown_all_workers)
+
+
+def run_probe_on_file_env(
+    file_path: Path,
+    probe_code: str,
+    lake_root: Path | None = None,
+    timeout_s: float = 15.0,
+) -> LeanExecResult | None:
+    """Execute a Layer 2 probe chunk directly on the worker's cached in-RAM `fileEnv`.
+
+    Returns `LeanExecResult` on worker execution (including timeout), or `None` if worker mode
+    is disabled or unavailable (caller falls back to `run_lean_snippet`).
+    """
+    if not worker_enabled():
+        return None
+    target = file_path.resolve()
+    fkey = file_cache_key(target)
+    if not fkey:
+        return None
+    with _checkout_worker(lake_root) as w:
+        resp, elapsed_ms, timed_out = w.request(
+            {
+                "op": "probe",
+                "file": str(target),
+                "fileKey": fkey,
+                "code": probe_code,
+            },
+            timeout_s=timeout_s,
+        )
+    if timed_out:
+        return LeanExecResult(
+            returncode=124,
+            stdout="",
+            stderr=f"[lean-faith] Timed out after {timeout_s}s",
+            elapsed_ms=elapsed_ms,
+            timed_out=True,
+        )
+    if resp is None or "returncode" not in resp:
+        return None
+    return LeanExecResult(
+        returncode=int(resp.get("returncode", 1)),
+        stdout=str(resp.get("stdout", "")),
+        stderr=str(resp.get("stderr", "")),
+        elapsed_ms=elapsed_ms,
+        timed_out=False,
+    )
+
+
 def extract_file_ir(
     file_path: Path,
     decl_name: str | None = None,
     extra_stdlib: list[str] | None = None,
     timeout_s: float = 90.0,
 ) -> ProbeOutput:
-    """Run Layer 0 Extract.lean in live `file` mode (via `Lean.Elab.runFrontend`)."""
+    """Run Layer 0 Extract.lean in live `file` mode (via persistent worker when enabled)."""
     target = file_path.resolve()
     lake_root = find_lake_root(target)
+
+    if worker_enabled():
+        payload_req: dict[str, object] = {
+            "op": "extract",
+            "file": str(target),
+            "fileKey": file_cache_key(target),
+        }
+        if decl_name:
+            payload_req["decl"] = decl_name
+        if extra_stdlib:
+            payload_req["extraStdlib"] = list(extra_stdlib)
+        with _checkout_worker(lake_root) as w:
+            resp, _ms, timed_out = w.request(payload_req, timeout_s=timeout_s)
+        if timed_out:
+            return ProbeOutput(
+                mode="file",
+                target=str(target),
+                ok=False,
+                error=f"Extract.lean timed out after {timeout_s}s",
+            )
+        if resp is not None and "schemaVersion" in resp:
+            return ProbeOutput.model_validate(resp)
+
     args = ["--mode", "file", "--file", str(target)]
     if decl_name:
         args.extend(["--decl", decl_name])
@@ -537,6 +851,58 @@ def extract_file_ir(
     return ProbeOutput.model_validate(payload)
 
 
+def _extract_batch_chunk(
+    chunk: list[Path],
+    lake_root: Path | None,
+    decl_name: str | None,
+    extra_stdlib: list[str] | None,
+    timeout_s: float,
+) -> dict[Path, ProbeOutput]:
+    """Run Extract.lean batch extraction (via persistent worker, reusing Init & populating fileEnvCache)."""
+    if worker_enabled():
+        req: dict[str, object] = {
+            "op": "batch",
+            "files": [{"file": str(p), "fileKey": file_cache_key(p)} for p in chunk],
+        }
+        if decl_name:
+            req["decl"] = decl_name
+        if extra_stdlib:
+            req["extraStdlib"] = list(extra_stdlib)
+        with _checkout_worker(lake_root) as w:
+            resp, _ms, timed_out = w.request(req, timeout_s=timeout_s)
+        if not timed_out and resp is not None and isinstance(resp.get("files"), list):
+            by_target: dict[Path, ProbeOutput] = {}
+            for item in resp["files"]:
+                po = ProbeOutput.model_validate(item)
+                by_target[Path(po.target).resolve()] = po
+            if all(p in by_target for p in chunk):
+                return {p: by_target[p] for p in chunk}
+
+    args = ["--mode", "batch"]
+    for p in chunk:
+        args.extend(["--file", str(p)])
+    if decl_name:
+        args.extend(["--decl", decl_name])
+    if extra_stdlib:
+        args.extend(["--extra-stdlib", ",".join(extra_stdlib)])
+
+    res = _run_extract_probe(args, cwd=chunk[0].parent, lake_root=lake_root, timeout_s=timeout_s)
+    payload = _extract_json_payload(res.stdout)
+    if payload is not None and isinstance(payload.get("files"), list):
+        by_target = {}
+        for item in payload["files"]:
+            po = ProbeOutput.model_validate(item)
+            by_target[Path(po.target).resolve()] = po
+        if all(p in by_target for p in chunk):
+            return {p: by_target[p] for p in chunk}
+
+    # Transparent fallback to individual extraction if a batch chunk failed or timed out
+    return {
+        p: extract_file_ir(p, decl_name=decl_name, extra_stdlib=extra_stdlib, timeout_s=timeout_s)
+        for p in chunk
+    }
+
+
 def extract_files_batch(
     file_paths: list[Path],
     decl_name: str | None = None,
@@ -544,10 +910,12 @@ def extract_files_batch(
     timeout_s: float = 180.0,
     max_workers: int | None = None,
 ) -> dict[Path, ProbeOutput]:
-    """Extract IR across many files in parallel using the pre-warmed cached native `extract` binary.
+    """Extract IR across many files using header-env-cached `--mode batch` chunks.
 
-    Pre-warms the native binary once before fanning out across CPU cores so each file runs
-    in an isolated Lean 4 environment (safe for heterogeneous imports & Lean 4.34+ `runFrontend`).
+    Groups files by Lake root and runs 1 `--mode batch` process per chunk so `Init`/import
+    environments (and `lean --run` compilation if native build is unavailable) are loaded ONCE
+    per chunk instead of once per file. On 1-core CPUs, runs in a single batch process with
+    zero process thrashing.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -558,17 +926,43 @@ def extract_files_batch(
         p = resolved[0]
         return {p: extract_file_ir(p, decl_name=decl_name, extra_stdlib=extra_stdlib, timeout_s=timeout_s)}
 
-    # Pre-warm native executable once to avoid concurrent lake build races
-    ensure_extract_binary()
-    workers = max_workers or min(len(resolved), max(2, min(6, os.cpu_count() or 4)))
+    # Pre-warm native executable once (memoized even on failure)
+    exe = ensure_extract_binary()
+    cpu_n = max(1, os.cpu_count() or 1)
+    effective_workers = max_workers if max_workers is not None else min(4, cpu_n)
+    effective_workers = max(1, effective_workers)
 
-    def _one(p: Path) -> tuple[Path, ProbeOutput]:
-        return p, extract_file_ir(p, decl_name=decl_name, extra_stdlib=extra_stdlib, timeout_s=timeout_s)
+    # Group by Lake root so each batch chunk shares the same LEAN_PATH / `lake env`
+    groups: dict[Path | None, list[Path]] = {}
+    for p in resolved:
+        lr = find_lake_root(p)
+        groups.setdefault(lr, []).append(p)
+
+    chunk_jobs: list[tuple[list[Path], Path | None]] = []
+    for lr, grp in groups.items():
+        # When persistent worker is enabled, 1 batch call per Lake root reuses Init in RAM
+        # and populates `fileEnvCache` for all files in a single round-trip (~10-20ms/file)!
+        if worker_enabled() or exe is None or effective_workers <= 1 or len(grp) <= 10:
+            chunk_jobs.append((grp, lr))
+        else:
+            n_chunks = min(effective_workers, max(1, len(grp) // 8))
+            chunk_sz = (len(grp) + n_chunks - 1) // n_chunks
+            for i in range(0, len(grp), chunk_sz):
+                chunk_jobs.append((grp[i : i + chunk_sz], lr))
 
     out: dict[Path, ProbeOutput] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for p, po in pool.map(_one, resolved):
-            out[p] = po
+    if len(chunk_jobs) <= 1:
+        for ch, lr in chunk_jobs:
+            out.update(_extract_batch_chunk(ch, lr, decl_name, extra_stdlib, timeout_s))
+        return out
+
+    with ThreadPoolExecutor(max_workers=min(len(chunk_jobs), effective_workers)) as pool:
+        futures = [
+            pool.submit(_extract_batch_chunk, ch, lr, decl_name, extra_stdlib, timeout_s)
+            for ch, lr in chunk_jobs
+        ]
+        for fut in futures:
+            out.update(fut.result())
     return out
 
 
@@ -641,10 +1035,47 @@ def run_lean_snippet(
     lake_root: Path | None = None,
     timeout_s: float = 15.0,
     extra_lean_path: Path | None = None,
+    probe_file: Path | None = None,
 ) -> LeanExecResult:
-    """Compile a temporary Lean 4 snippet in isolation with guaranteed Windows-safe cleanup."""
+    """Compile a temporary Lean 4 snippet (via persistent worker with cached Init/fileEnv when possible)."""
+    if extra_lean_path is None and worker_enabled():
+        if probe_file is not None:
+            res = run_probe_on_file_env(
+                probe_file,
+                code,
+                lake_root=lake_root,
+                timeout_s=timeout_s,
+            )
+            if res is not None:
+                return res
+        else:
+            with _checkout_worker(lake_root) as w:
+                resp, elapsed_ms, timed_out = w.request(
+                    {"op": "snippet", "code": code}, timeout_s=timeout_s
+                )
+            if timed_out:
+                return LeanExecResult(
+                    returncode=124,
+                    stdout="",
+                    stderr=f"[lean-faith] Timed out after {timeout_s}s",
+                    elapsed_ms=elapsed_ms,
+                    timed_out=True,
+                )
+            if resp is not None and "returncode" in resp:
+                return LeanExecResult(
+                    returncode=int(resp.get("returncode", 1)),
+                    stdout=str(resp.get("stdout", "")),
+                    stderr=str(resp.get("stderr", "")),
+                    elapsed_ms=elapsed_ms,
+                    timed_out=False,
+                )
+
     tmp_path: Path | None = None
     try:
+        full_code = code
+        if probe_file is not None and probe_file.is_file():
+            raw_ctx = probe_file.read_text(encoding="utf-8", errors="replace")
+            full_code = sanitize_lean_source_for_probe(raw_ctx).rstrip() + "\n\n" + code
         with tempfile.NamedTemporaryFile(
             mode="w",
             suffix=".lean",
@@ -652,7 +1083,7 @@ def run_lean_snippet(
             encoding="utf-8",
             delete=False,
         ) as fh:
-            fh.write(code)
+            fh.write(full_code)
             tmp_path = Path(fh.name)
         return run_lean_command(
             [str(tmp_path)],

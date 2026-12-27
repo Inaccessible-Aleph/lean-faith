@@ -260,12 +260,25 @@ private def roundTripIsDefEq (e : Expr) (s : String) (levelParams : List Name :=
       catch _ =>
         return false
 
+private def isSimpleConstType (e : Expr) : Bool :=
+  match e.consumeMData with
+  | .sort _ => true
+  | .const n [] =>
+    n == ``Nat || n == ``Int || n == ``Bool || n == ``String ||
+    n == ``Char || n == ``Unit || n == ``PUnit || n == ``UInt8 ||
+    n == ``UInt16 || n == ``UInt32 || n == ``UInt64 || n == ``USize ||
+    n == ``Int8 || n == ``Int16 || n == ``Int32 || n == ``Int64 || n == ``ISize ||
+    n == ``True || n == ``False || n == ``Empty || n == ``PEmpty
+  | _ => false
+
 private def ppVerifiedProbeExprStr
     (e : Expr)
     (used : Std.HashSet String := {})
     (levelParams : List Name := []) : MetaM (String × Bool) := do
   let renamed := alphaRenameShadowed e used
   let s1 := (← withOptions probePpOpts (ppExpr renamed)).pretty
+  if isSimpleConstType e then
+    return (s1, true)
   if ← roundTripIsDefEq e s1 levelParams then
     return (s1, true)
   let s2 := (← withOptions explicitProbePpOpts (ppExpr renamed)).pretty
@@ -1274,27 +1287,43 @@ private def collectFileDefinitionsM
     }
   return defs
 
-private def runExtraction
+private def selectTargetDecls
     (env : Environment)
-    (extraRoots : List Name)
     (isFileMode : Bool)
     (declFilter : Option String)
     (candidates : Array (Name × ConstantInfo))
-    (autoImpMap : Std.HashMap Name (Array String) := {})
     (exampleNames : Std.HashSet Name := {})
-    : IO (Array DeclIR × Array (Name × ConstantInfo) × Array LocalDefIR) := do
+    : IO (Array (Name × ConstantInfo)) := do
   let coreCtx : Core.Context := {
     fileName := "<lean-faith-probe>"
     fileMap := default
     maxHeartbeats := 0
   }
   let coreState : Core.State := { env := env }
-  let action : MetaM (Array DeclIR × Array (Name × ConstantInfo) × Array LocalDefIR) := do
+  let action : MetaM (Array (Name × ConstantInfo)) := do
     let mut selected : Array (Name × ConstantInfo) := #[]
     for (n, ci) in candidates do
       if ← shouldIncludeDeclM env isFileMode declFilter exampleNames n ci then
         selected := selected.push (n, ci)
-    selected := selected.qsort fun a b => displayNameForDecl a.1 < displayNameForDecl b.1
+    return selected.qsort fun a b => displayNameForDecl a.1 < displayNameForDecl b.1
+  let (res, _) ← (action.run').toIO coreCtx coreState
+  return res
+
+private def runExtraction
+    (env : Environment)
+    (extraRoots : List Name)
+    (isFileMode : Bool)
+    (selected : Array (Name × ConstantInfo))
+    (autoImpMap : Std.HashMap Name (Array String) := {})
+    (exampleNames : Std.HashSet Name := {})
+    : IO (Array DeclIR × Array LocalDefIR) := do
+  let coreCtx : Core.Context := {
+    fileName := "<lean-faith-probe>"
+    fileMap := default
+    maxHeartbeats := 0
+  }
+  let coreState : Core.State := { env := env }
+  let action : MetaM (Array DeclIR × Array LocalDefIR) := do
     let mut results : Array DeclIR := #[]
     let mut axCache : Std.HashMap Name (Array String) := {}
     for (n, ci) in selected do
@@ -1302,7 +1331,7 @@ private def runExtraction
       axCache := nextCache
       results := results.push ir
     let fileDefs ← if isFileMode then collectFileDefinitionsM env exampleNames else pure #[]
-    return (results, selected, fileDefs)
+    return (results, fileDefs)
   let (res, _) ← (action.run').toIO coreCtx coreState
   return res
 
@@ -1316,7 +1345,7 @@ private def parseArgs (args : List String) : Except String CliArgs := do
   let rec loop (xs : List String) (st : CliArgs) : Except String CliArgs :=
     match xs with
     | [] =>
-      if st.targets.isEmpty then
+      if st.mode != "worker" && st.targets.isEmpty then
         throw "Missing required --file or --module argument"
       else
         return st
@@ -1431,7 +1460,7 @@ private structure AuditedElabResult where
   evalSkippedCount : Nat := 0
 
 private def processCommandsAudited
-    (input : String)
+    (_input : String)
     (inputCtx : Parser.InputContext)
     (parserState : Parser.ModuleParserState)
     (initState : Elab.Command.State)
@@ -1595,13 +1624,37 @@ private def detectAutoImplicitVars
               out := out.insert n (cur.push ident)
   return out
 
-private def extractSingleFile
+private def headerCacheKey (header : Syntax) : String :=
+  stripWs header.prettyPrint.pretty
+
+private def headerIsStdlibCacheable (header : Syntax) : Bool :=
+  let key := headerCacheKey header
+  if key.isEmpty then
+    true
+  else
+    let lines := key.splitOn "\n"
+    lines.all fun rawLine =>
+      let ln := stripWs rawLine
+      if ln.isEmpty || ln.startsWith "--" then true
+      else
+        let toks := (ln.splitOn " ").filter (fun s => !s.isEmpty)
+        match toks.findIdx? (· == "import") with
+        | some idx =>
+          match toks[idx + 1]? with
+          | some modStr => isStdModule [] modStr.toName
+          | none => false
+        | none => false
+
+private def extractSingleFileWithCache
     (target : String)
     (declFilter : Option String)
-    (extraRoots : List Name) : IO ProbeOutput := do
+    (extraRoots : List Name)
+    (envCache : Std.HashMap String Environment)
+    (reEnableInit : IO Unit := pure ())
+    : IO (ProbeOutput × Option Environment × Std.HashMap String Environment) := do
   let path : System.FilePath := ⟨target⟩
   if !(← path.pathExists) then
-    return {
+    return ({
       schemaVersion := "0.2"
       leanVersion := Lean.versionString
       mode := "file"
@@ -1609,13 +1662,12 @@ private def extractSingleFile
       ok := false
       error := some s!"File not found: {target}"
       declarations := #[]
-    }
+    }, none, envCache)
   let input ← IO.FS.readFile path
   let inputCtx := Parser.mkInputContext input target
   let (header, parserState, headerMsgs) ← Parser.parseHeader inputCtx
-  let (baseEnv, headerMsgs) ← Elab.processHeader header Options.empty headerMsgs inputCtx
   if headerMsgs.hasErrors then
-    return {
+    return ({
       schemaVersion := "0.2"
       leanVersion := Lean.versionString
       mode := "file"
@@ -1623,7 +1675,32 @@ private def extractSingleFile
       ok := false
       error := some "Lean elaboration failed with errors"
       declarations := #[]
-    }
+    }, none, envCache)
+  let hKey := headerCacheKey header
+  let canCache := headerIsStdlibCacheable header
+  let (baseEnv, headerMsgs, nextEnvCache) ←
+    match (if canCache then envCache.get? hKey else none) with
+    | some cachedEnv =>
+      pure (cachedEnv, headerMsgs, envCache)
+    | none =>
+      reEnableInit
+      let (loadedEnv, hMsgs) ← Elab.processHeader header Options.empty headerMsgs inputCtx
+      let cache' :=
+        if canCache && !hMsgs.hasErrors && envCache.size < 8 then
+          envCache.insert hKey loadedEnv
+        else
+          envCache
+      pure (loadedEnv, hMsgs, cache')
+  if headerMsgs.hasErrors then
+    return ({
+      schemaVersion := "0.2"
+      leanVersion := Lean.versionString
+      mode := "file"
+      target := target
+      ok := false
+      error := some "Lean elaboration failed with errors"
+      declarations := #[]
+    }, none, nextEnvCache)
   let baseEnv := baseEnv.setMainModule `LeanFaithTarget
   let s1 ← processCommandsAudited
     input inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty) (captureExamples := true)
@@ -1631,7 +1708,7 @@ private def extractSingleFile
     let mut errMsg := "Lean elaboration failed with errors"
     if s1.kernelTCBypass then
       errMsg := "Kernel TC bypass (`debug.skipKernelTC`) detected and blocked; elaboration failed under kernel type checking"
-    return {
+    return ({
       schemaVersion := "0.2"
       leanVersion := Lean.versionString
       mode := "file"
@@ -1642,13 +1719,13 @@ private def extractSingleFile
       kernelTCBypass := s1.kernelTCBypass
       kernelTCBypassLines := s1.kernelTCBypassLines
       evalSkippedCount := s1.evalSkippedCount
-    }
+    }, none, nextEnvCache)
   let env := s1.commandState.env
   let candidates := env.constants.map₂.toList.toArray
-  let (_, selected, _) ← runExtraction env extraRoots true declFilter candidates {} s1.exampleNames
+  let selected ← selectTargetDecls env true declFilter candidates s1.exampleNames
   let autoImpMap ← detectAutoImplicitVars input inputCtx parserState baseEnv headerMsgs env selected
-  let (irs, _, fileDefs) ← runExtraction env extraRoots true declFilter selected autoImpMap s1.exampleNames
-  return {
+  let (irs, fileDefs) ← runExtraction env extraRoots true selected autoImpMap s1.exampleNames
+  return ({
     schemaVersion := "0.2"
     leanVersion := Lean.versionString
     mode := "file"
@@ -1660,14 +1737,229 @@ private def extractSingleFile
     kernelTCBypass := s1.kernelTCBypass
     kernelTCBypassLines := s1.kernelTCBypassLines
     evalSkippedCount := s1.evalSkippedCount
+  }, some env, nextEnvCache)
+
+private def extractSingleFile
+    (target : String)
+    (declFilter : Option String)
+    (extraRoots : List Name) : IO ProbeOutput := do
+  let (out, _, _) ← extractSingleFileWithCache target declFilter extraRoots {}
+  return out
+
+private structure SnippetExecOut where
+  ok : Bool
+  returncode : Int
+  stdout : String
+  stderr : String
+  cacheHit : Bool := false
+  deriving ToJson
+
+private def formatMessageLog (msgs : MessageLog) : IO (Bool × String × String) := do
+  let mut outLines : Array String := #[]
+  let mut errLines : Array String := #[]
+  let mut hasErr := false
+  for m in msgs.toList do
+    let txt ← m.data.toString
+    match m.severity with
+    | .error =>
+      hasErr := true
+      errLines := errLines.push s!"{m.fileName}:{m.pos.line}:{m.pos.column}: error: {txt}"
+    | .warning =>
+      outLines := outLines.push s!"{m.fileName}:{m.pos.line}:{m.pos.column}: warning: {txt}"
+    | .information =>
+      outLines := outLines.push txt
+  return (hasErr, String.intercalate "\n" outLines.toList, String.intercalate "\n" errLines.toList)
+
+private def runProbeOnEnv
+    (fileEnv : Environment)
+    (code : String)
+    (fileName : String := "<lean-faith-probe>")
+    (cacheHit : Bool := true) : IO SnippetExecOut := do
+  let inputCtx := Parser.mkInputContext code fileName
+  let initState := Elab.Command.mkState fileEnv {} Options.empty
+  let res ← processCommandsAudited code inputCtx {} initState (captureExamples := false)
+  let (hasErr, outStr, errStr) ← formatMessageLog res.commandState.messages
+  return {
+    ok := !hasErr
+    returncode := if hasErr then 1 else 0
+    stdout := outStr
+    stderr := errStr
+    cacheHit := cacheHit
   }
+
+private def runSnippetWithEnvCache
+    (code : String)
+    (envCache : Std.HashMap String Environment)
+    (fileName : String := "<lean-faith-snippet>")
+    (reEnableInit : IO Unit := pure ())
+    : IO (SnippetExecOut × Std.HashMap String Environment) := do
+  let inputCtx := Parser.mkInputContext code fileName
+  let (header, parserState, headerMsgs) ← Parser.parseHeader inputCtx
+  if headerMsgs.hasErrors then
+    let (_, outStr, errStr) ← formatMessageLog headerMsgs
+    return ({ ok := false, returncode := 1, stdout := outStr, stderr := errStr, cacheHit := false }, envCache)
+  let hKey := headerCacheKey header
+  let canCache := headerIsStdlibCacheable header
+  let (baseEnv, headerMsgs, nextEnvCache, hit) ←
+    match (if canCache then envCache.get? hKey else none) with
+    | some cachedEnv =>
+      pure (cachedEnv, headerMsgs, envCache, true)
+    | none =>
+      reEnableInit
+      let (loadedEnv, hMsgs) ← Elab.processHeader header Options.empty headerMsgs inputCtx
+      let cache' :=
+        if canCache && !hMsgs.hasErrors && envCache.size < 8 then
+          envCache.insert hKey loadedEnv
+        else
+          envCache
+      pure (loadedEnv, hMsgs, cache', false)
+  if headerMsgs.hasErrors then
+    let (_, outStr, errStr) ← formatMessageLog headerMsgs
+    return ({ ok := false, returncode := 1, stdout := outStr, stderr := errStr, cacheHit := hit }, nextEnvCache)
+  let baseEnv := baseEnv.setMainModule `LeanFaithTarget
+  let res ← processCommandsAudited
+    code inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty) (captureExamples := false)
+  let (hasErr, outStr, errStr) ← formatMessageLog res.commandState.messages
+  return ({
+    ok := !hasErr
+    returncode := if hasErr then 1 else 0
+    stdout := outStr
+    stderr := errStr
+    cacheHit := hit
+  }, nextEnvCache)
+
+private def lookupFileEnv (cache : Array (String × Environment)) (key : String) : Option Environment :=
+  if key.isEmpty then none
+  else
+    match cache.find? (fun p => p.1 == key) with
+    | some (_, env) => some env
+    | none => none
+
+private def insertFileEnv (cache : Array (String × Environment)) (key : String) (env : Environment)
+    : Array (String × Environment) :=
+  if key.isEmpty then cache
+  else
+    let filtered := cache.filter (fun p => p.1 != key)
+    let trimmed := if filtered.size >= 32 then filtered.extract 1 filtered.size else filtered
+    trimmed.push (key, env)
+
+private def parseOptStrField (j : Json) (k : String) : Option String :=
+  match j.getObjVal? k with
+  | .ok (.str s) => if s.isEmpty then none else some s
+  | _ => none
+
+private def parseExtraRootsField (j : Json) : List Name :=
+  match j.getObjVal? "extraStdlib" with
+  | .ok (.arr xs) =>
+    xs.toList.filterMap fun v =>
+      match v with
+      | .str s => let t := stripWs s; if t.isEmpty then none else some t.toName
+      | _ => none
+  | _ => []
+
+private def runWorkerLoop (reEnableInit : IO Unit := pure ()) : IO UInt32 := do
+  let stdin ← IO.getStdin
+  let stdout ← IO.getStdout
+  let mut envCache : Std.HashMap String Environment := {}
+  let mut fileEnvCache : Array (String × Environment) := #[]
+  while true do
+    let line ← stdin.getLine
+    if line.isEmpty then
+      break
+    let trimmed := stripWs line
+    if trimmed.isEmpty then
+      continue
+    let respJson : Json ←
+      try
+        match Json.parse trimmed with
+        | .error err =>
+          pure (Json.mkObj [("ok", toJson false), ("error", toJson s!"Invalid JSON: {err}")])
+        | .ok req =>
+          let op := (parseOptStrField req "op").getD ""
+          if op == "quit" then
+            stdout.putStrLn (Json.mkObj [("ok", toJson true)]).compress
+            stdout.flush
+            return 0
+          else if op == "ping" then
+            pure (Json.mkObj [("ok", toJson true), ("leanVersion", toJson Lean.versionString)])
+          else if op == "extract" then
+            let target := (parseOptStrField req "file").getD ""
+            let fileKey := (parseOptStrField req "fileKey").getD ""
+            let declFilter := parseOptStrField req "decl"
+            let extraRoots := parseExtraRootsField req
+            let (out, envOpt, nextEnvCache) ← extractSingleFileWithCache target declFilter extraRoots envCache reEnableInit
+            envCache := nextEnvCache
+            if let some fenv := envOpt then
+              fileEnvCache := insertFileEnv fileEnvCache fileKey fenv
+            pure (toJson out)
+          else if op == "batch" then
+            let declFilter := parseOptStrField req "decl"
+            let extraRoots := parseExtraRootsField req
+            let mut results : Array ProbeOutput := #[]
+            match req.getObjVal? "files" with
+            | .ok (.arr items) =>
+              for item in items do
+                let target := (parseOptStrField item "file").getD ""
+                let fileKey := (parseOptStrField item "fileKey").getD ""
+                let (out, envOpt, nextEnvCache) ← extractSingleFileWithCache target declFilter extraRoots envCache reEnableInit
+                envCache := nextEnvCache
+                if let some fenv := envOpt then
+                  fileEnvCache := insertFileEnv fileEnvCache fileKey fenv
+                results := results.push out
+            | _ => pure ()
+            let batchOut : BatchProbeOutput := {
+              schemaVersion := "0.2"
+              leanVersion := Lean.versionString
+              mode := "batch"
+              files := results
+            }
+            pure (toJson batchOut)
+          else if op == "probe" then
+            let target := (parseOptStrField req "file").getD ""
+            let fileKey := (parseOptStrField req "fileKey").getD ""
+            let code := (parseOptStrField req "code").getD ""
+            match lookupFileEnv fileEnvCache fileKey with
+            | some fenv =>
+              let res ← runProbeOnEnv fenv code "<lean-faith-probe>" true
+              pure (toJson res)
+            | none =>
+              let (out, envOpt, nextEnvCache) ← extractSingleFileWithCache target none [] envCache reEnableInit
+              envCache := nextEnvCache
+              match envOpt with
+              | some fenv =>
+                fileEnvCache := insertFileEnv fileEnvCache fileKey fenv
+                let res ← runProbeOnEnv fenv code "<lean-faith-probe>" false
+                pure (toJson res)
+              | none =>
+                let errMsg := out.error.getD "Failed to elaborate target file for probe"
+                let res : SnippetExecOut := {
+                  ok := false
+                  returncode := 1
+                  stdout := ""
+                  stderr := s!"<lean-faith-probe>:1:0: error: {errMsg}"
+                  cacheHit := false
+                }
+                pure (toJson res)
+          else if op == "snippet" then
+            let code := (parseOptStrField req "code").getD ""
+            let (res, nextEnvCache) ← runSnippetWithEnvCache code envCache "<lean-faith-snippet>" reEnableInit
+            envCache := nextEnvCache
+            pure (toJson res)
+          else
+            pure (Json.mkObj [("ok", toJson false), ("error", toJson s!"Unknown op: {op}")])
+      catch e =>
+        pure (Json.mkObj [("ok", toJson false), ("error", toJson (toString e))])
+    stdout.putStrLn respJson.compress
+    stdout.flush
+  return 0
 
 end LeanFaithProbe
 
 open LeanFaithProbe in
 def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
-  unsafe enableInitializersExecution
+  let reEnableInit : IO Unit := unsafe enableInitializersExecution
+  reEnableInit
   match parseArgs args with
   | .error msg =>
     emitJson {
@@ -1682,10 +1974,14 @@ def main (args : List String) : IO UInt32 := do
     return 1
   | .ok cfg =>
     try
-      if cfg.mode == "batch" then
+      if cfg.mode == "worker" then
+        return (← runWorkerLoop reEnableInit)
+      else if cfg.mode == "batch" then
         let mut results : Array ProbeOutput := #[]
+        let mut envCache : Std.HashMap String Environment := {}
         for target in cfg.targets do
-          let res ← extractSingleFile target cfg.declFilter cfg.extraRoots
+          let (res, _, nextCache) ← extractSingleFileWithCache target cfg.declFilter cfg.extraRoots envCache reEnableInit
+          envCache := nextCache
           results := results.push res
         emitBatchJson {
           schemaVersion := "0.2"
@@ -1720,7 +2016,8 @@ def main (args : List String) : IO UInt32 := do
         for n in modData.constNames do
           if let some ci := env.find? n then
             candidates := candidates.push (n, ci)
-        let (irs, _, _) ← runExtraction env cfg.extraRoots false cfg.declFilter candidates {} {}
+        let selected ← selectTargetDecls env false cfg.declFilter candidates {}
+        let (irs, _) ← runExtraction env cfg.extraRoots false selected {} {}
         emitJson {
           schemaVersion := "0.2"
           leanVersion := Lean.versionString

@@ -29,6 +29,7 @@ from lean_faith.lean_runner import (
     resolve_compiled_module_name,
     run_lean_snippet,
     sanitize_lean_source_for_probe,
+    worker_enabled,
 )
 
 _PROBE_PREAMBLE = """
@@ -588,7 +589,9 @@ def _make_vacuity_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
         parts = ["contradiction", "(exfalso; omega)", dec_branch, "(exfalso; simp_all; done)"]
         if local_branch:
             parts.append(local_branch)
-        parts.extend(["grind", "sorry"])
+        else:
+            parts.append("grind")
+        parts.append("sorry")
         tactic = "first | " + " | ".join(parts)
     elif arith_only:
         tactic = "first | contradiction | (exfalso; omega) | (exfalso; simp_all; done) | sorry"
@@ -596,7 +599,9 @@ def _make_vacuity_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
         parts = ["contradiction", "(exfalso; omega)", "(exfalso; simp_all; done)"]
         if local_branch:
             parts.append(local_branch)
-        parts.extend(["grind", "sorry"])
+        else:
+            parts.append("grind")
+        parts.append("sorry")
         tactic = "first | " + " | ".join(parts)
     block = (
         f"{open_prefix}"
@@ -1477,9 +1482,14 @@ def run_dynamic_probes_batch(
     used_olean = compiled_mod is not None
     effective_chunk_size = max(1, chunk_size)
 
+    use_worker_env = worker_enabled() and not used_olean
     temp_olean_dir: Path | None = None
     if used_olean and compiled_mod is not None:
         context_code = f"import {compiled_mod}\n"
+    elif use_worker_env:
+        # Persistent worker already has `target`'s elaborated `Environment` in RAM (`fileEnvCache`);
+        # no need to re-inline `source_text` or compile a temp `.olean`!
+        context_code = ""
     elif not has_private_decls and len(decls) > effective_chunk_size:
         compiled = compile_temp_olean(
             target,
@@ -1641,6 +1651,8 @@ def run_dynamic_probes_batch(
                 }
                 if temp_olean_dir is not None:
                     run_kwargs["extra_lean_path"] = temp_olean_dir
+                elif use_worker_env:
+                    run_kwargs["probe_file"] = target
                 res = run_lean_snippet(batch_code, **run_kwargs)  # type: ignore[arg-type]
                 local_ms += res.elapsed_ms
 
@@ -1974,7 +1986,7 @@ def run_dynamic_probes_batch(
                     continue
                 s.plausible_checked = True
                 ce, ce_ms, p_inc = _run_plausible_probe(
-                    context_code=context_code,
+                    context_code=sanitized_source.rstrip() + "\n\n" if use_worker_env else context_code,
                     decl=decl,
                     cwd=target.parent,
                     lake_root=lake_root,

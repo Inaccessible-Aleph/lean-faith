@@ -868,7 +868,7 @@ def audit_path(target_path: Path, cfg: AuditConfig) -> AuditReport:
         )
         return probe.leanVersion, res, sk, errs
 
-    workers = min(len(lean_files), max(2, min(6, os.cpu_count() or 4)))
+    workers = min(len(lean_files), max(1, min(6, os.cpu_count() or 1)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for lver, results, skipped, errors in pool.map(_run_one_file, lean_files):
             if lver and not combined.lean_version:

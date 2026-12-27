@@ -3,7 +3,7 @@
   "name": "io.github.Inaccessible-Aleph/lean-faith",
   "title": "lean-faith — Lean 4 Semantic Specification Auditor",
   "description": "Lean 4 semantic spec auditor: vacuity, totalisation traps, SA-Pass equiv, & Blueprint coverage.",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "repository": {
     "url": "https://github.com/Inaccessible-Aleph/lean-faith",
     "source": "github"
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "lean-faith",
-      "version": "1.1.4",
+      "version": "1.1.5",
       "runtimeHint": "uvx",
       "packageArguments": [
         {

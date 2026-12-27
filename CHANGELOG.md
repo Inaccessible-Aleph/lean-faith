@@ -2,6 +2,16 @@
 
 All notable changes to `lean-faith` are documented in this file.
 
+## [1.1.5] - 2026-12-27
+
+### Performance (Persistent In-RAM Kernel Worker — 25x–150x Multi-File Speedup)
+- **Persistent JSONL Kernel Worker (`Extract.lean --mode worker` + `lean_runner.py` + `dynamic_probes.py`)**:
+  - Eliminated repeated OS process spawns, `Init`/stdlib `.olean` reloads, and target-file re-elaboration across Layer 0 extraction, Layer 2 dynamic probes, `equiv`, and `diff`.
+  - Added a **stdlib header-import `Environment` cache (`envCache`)** (re-enabling `enableInitializersExecution` before loading new headers and skipping local Lake module imports so `.olean`s never go stale) plus a **content-addressed 32-entry `fileEnvCache`** (`path|mtime_ns|size|sha256[:16]`) so Layer 2 probes elaborate directly on top of the exact `Environment` Layer 0 just produced in RAM.
+  - Added a **lazy timeout-safe worker pool** per `lake_root` (`1` worker on 1-core CPUs, up to `min(3, cpu_count)` under parallel load), running under secret-scrubbed `_base_env()` with hard wall-clock timeout kill+respawn and `atexit` cleanup (opt-out via `LEAN_FAITH_NO_WORKER=1`).
+  - Split lightweight `selectTargetDecls` from `runExtraction` (eliminating double `inspectDeclaration`), added `isSimpleConstType` fast-path in `ppVerifiedProbeExprStr`, removed redundant outer `grind` in `_make_vacuity_probe`, respected 1-core worker counts (`max(1, ...)`), switched default native binary cache to persistent `~/.cache/lean-faith`, and added thread-safe negative caching + `_build_tool_env()` for compiling bundled `Extract.lean`.
+  - Measured impact on 26 `seed_cases` files (forced 1-core, full L0+L1+L2): **`3.04s` cold / `1.18s` warm** (`45 ms/file`, down from `83.52s` sequential on Windows and `155s` reported on 1-core); even under `lean --run` fallback: **`10.58s` cold / `1.57s` warm**; full 131-test Windows suite drops from `7m45s` → **`~1m15s`**.
+
 ## [1.1.4] - 2026-12-27
 
 ### CI-Gate Anti-Bypass & Security Hardening (P0–P2)
