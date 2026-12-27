@@ -36,6 +36,7 @@ class ProjectConfig:
     probe_chunk_size: int = 50
     probe_total_timeout_s: float = 180.0
     custom_junk_rules: list[JunkValueRule] = field(default_factory=list)
+    allow_metaprogramming: bool = False
     source_path: Path | None = None
 
     def is_path_excluded(self, file_path: Path, base_dir: Path | None = None) -> bool:
@@ -70,6 +71,7 @@ def parse_project_config_text(toml_text: str, source_path: Path | None = None) -
     rules_tbl = raw.get("rules", {}) or {}
     paths_tbl = raw.get("paths", {}) or {}
     probes_tbl = raw.get("probes", {}) or {}
+    security_tbl = raw.get("security", {}) or {}
 
     disabled = {str(r).upper() for r in (rules_tbl.get("disable") or [])}
     sev_overrides: dict[str, Severity] = {}
@@ -93,6 +95,8 @@ def parse_project_config_text(toml_text: str, source_path: Path | None = None) -
             if parsed is not None:
                 custom_junk.append(parsed)
 
+    allow_meta = bool(security_tbl.get("allow_metaprogramming", False))
+
     return ProjectConfig(
         disabled_rules=disabled,
         severity_overrides=sev_overrides,
@@ -103,6 +107,7 @@ def parse_project_config_text(toml_text: str, source_path: Path | None = None) -
         probe_chunk_size=probe_chunk_size,
         probe_total_timeout_s=probe_total_timeout,
         custom_junk_rules=custom_junk,
+        allow_metaprogramming=allow_meta,
         source_path=source_path,
     )
 
@@ -137,6 +142,9 @@ def detect_config_weakening(base_cfg: ProjectConfig, head_cfg: ProjectConfig) ->
 
     if base_cfg.enable_plausible and not head_cfg.enable_plausible:
         reasons.append("disabled probes.enable_plausible")
+
+    if not base_cfg.allow_metaprogramming and head_cfg.allow_metaprogramming:
+        reasons.append("enabled security.allow_metaprogramming")
 
     return reasons
 

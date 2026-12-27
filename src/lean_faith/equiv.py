@@ -456,11 +456,27 @@ def generate_verified_shadows(
 _IMPORT_LINE_RE = re.compile(r"^\s*(?:public\s+|private\s+)?import\s+.+$")
 _CONCL_STRONG_REL_RE = re.compile(r"(?:=|↔)")
 _CONCL_WEAK_REL_RE = re.compile(r"(?:≤|≥|<|>|<=|>=|→|\bTrue\b)")
+_UNSCOPED_SYNTAX_CMD_RE = re.compile(
+    r"^(\s*)(macro_rules|macro|syntax|notation|infixl|infixr|infix|prefix|postfix|elab_rules|elab)\b"
+)
 
 
-def _split_imports_and_body(source: str) -> tuple[list[str], str]:
+def _scope_syntax_cmds_local(body: str) -> str:
+    """Prefix bare top-level macro/syntax/elab commands with `local ` inside isolated diff namespaces
+    so BASE (`_LFBase`) and HEAD (`_LFHead`) registrations never collide in one Lean snippet."""
+    out: list[str] = []
+    for line in body.splitlines():
+        m = _UNSCOPED_SYNTAX_CMD_RE.match(line)
+        if m:
+            out.append(f"{m.group(1)}local {line[len(m.group(1)):]}")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _split_imports_and_body(source: str, allow_meta_exec: bool = False) -> tuple[list[str], str]:
     """Hoist leading `import` statements so a file's body can be safely wrapped in a namespace."""
-    sanitized = sanitize_lean_source_for_probe(source)
+    sanitized = sanitize_lean_source_for_probe(source, allow_meta_exec=allow_meta_exec)
     imports: list[str] = []
     body_lines: list[str] = []
     in_header = True
@@ -472,7 +488,7 @@ def _split_imports_and_body(source: str) -> tuple[list[str], str]:
             continue
         in_header = False
         body_lines.append(line)
-    return imports, "\n".join(body_lines)
+    return imports, _scope_syntax_cmds_local("\n".join(body_lines))
 
 
 def _merge_imports(imp_a: list[str], imp_b: list[str]) -> str:
@@ -509,6 +525,7 @@ def check_diff_statement_preservation(
     head_source: str,
     file_path: Path,
     timeout_s: float = 20.0,
+    allow_meta_exec: bool = False,
 ) -> EquivalenceResult:
     """Diff-aware semantic preservation check comparing BASE vs HEAD with their OWN local definitions.
 
@@ -538,8 +555,8 @@ def check_diff_statement_preservation(
             timeout_s=timeout_s,
         )
 
-    imp_b, body_b = _split_imports_and_body(base_source)
-    imp_h, body_h = _split_imports_and_body(head_source)
+    imp_b, body_b = _split_imports_and_body(base_source, allow_meta_exec=allow_meta_exec)
+    imp_h, body_h = _split_imports_and_body(head_source, allow_meta_exec=allow_meta_exec)
     merged_imp = _merge_imports(imp_b, imp_h)
 
     lvl_suf = ".{" + ", ".join(base_decl.levelParams) + "}" if base_decl.levelParams else ""
@@ -711,6 +728,13 @@ def check_diff_statement_preservation(
         base_decl.probeType or base_decl.prettyType, base_local_names, "_LFBase"
     )
 
+    rt_checks = ""
+    if not base_decl.isMacroGenerated and not head_decl.isMacroGenerated:
+        rt_checks = (
+            f"theorem _rt_head : (_lf_typeof @_LFHead.{dname}{lvl_suf}) = _Cand := rfl\n"
+            f"theorem _rt_base : (_lf_typeof @_LFBase.{dname}{lvl_suf}) = _Ref := rfl\n\n"
+        )
+
     code = (
         f"{merged_imp}"
         "namespace _LFBase\n"
@@ -726,8 +750,7 @@ def check_diff_statement_preservation(
         f"private abbrev _Ref  : Prop := ({ref_stmt_ns})\n\n"
         # Kernel round-trip checks ensure _Cand/_Ref are definitionally equal to the true
         # kernel types of _LFHead.d and _LFBase.d WITHOUT leaking `sorryAx` into _fwd/_bwd/_sep!
-        f"theorem _rt_head : (_lf_typeof @_LFHead.{dname}{lvl_suf}) = _Cand := rfl\n"
-        f"theorem _rt_base : (_lf_typeof @_LFBase.{dname}{lvl_suf}) = _Ref := rfl\n\n"
+        f"{rt_checks}"
         "theorem _defeq : _Cand = _Ref := by\n"
         "  first | rfl | sorry\n"
         "#print axioms _defeq\n\n"
@@ -772,7 +795,13 @@ def check_diff_statement_preservation(
         + "\nend _LeanFaithDiffEquiv\n"
     )
 
-    res = run_lean_snippet(code, cwd=cwd, lake_root=lake_root, timeout_s=timeout_s)
+    res = run_lean_snippet(
+        code,
+        cwd=cwd,
+        lake_root=lake_root,
+        timeout_s=timeout_s,
+        allow_meta_exec=allow_meta_exec,
+    )
     combined = f"{res.stdout}\n{res.stderr}"
     hits = parse_print_axioms_hits(combined)
     err_lines = find_lean_error_lines(combined)
@@ -781,16 +810,8 @@ def check_diff_statement_preservation(
     missing = [k for k in required if f"_LeanFaithDiffEquiv.{k}" not in hits and k not in hits]
 
     if res.timed_out or err_lines or missing:
-        # Fallback to single-context `check_statement_equivalence` ONLY if base & head local defs did not change
-        base_def_sigs = {(d.name, d.kind, d.prettyType, d.prettyBody) for d in base_decl.localDefs}
-        head_def_sigs = {(d.name, d.kind, d.prettyType, d.prettyBody) for d in head_decl.localDefs}
-        if base_def_sigs == head_def_sigs:
-            return check_statement_equivalence(
-                candidate_prop=head_decl.probeType or head_decl.prettyType,
-                reference_prop=base_decl.probeType or base_decl.prettyType,
-                context_file=target,
-                timeout_s=timeout_s,
-            )
+        # Never fall back to unguarded `check_statement_equivalence` (which suffers from True↔True collapse)!
+        # Fail closed as ERROR so diff never returns exit code 0 when BASE vs HEAD comparison failed.
         err_line = next((ln.strip() for ln in combined.splitlines() if "error" in ln.lower()), "")
         return EquivalenceResult(
             relation="ERROR",
@@ -991,6 +1012,7 @@ def check_diff_def_preservation(
     head_source: str,
     file_path: Path,
     timeout_s: float = 20.0,
+    allow_meta_exec: bool = False,
 ) -> list[tuple[str, str, str]]:
     """Detect deleted or semantically altered `def`/`abbrev`/`structure`/`inductive`/`axiom` in a PR.
 
@@ -1012,7 +1034,7 @@ def check_diff_def_preservation(
             )
             continue
         if bd.kind != hd.kind or bd.prettyType != hd.prettyType or bd.prettyBody != hd.prettyBody:
-            if bd.kind == "structure" or bd.kind == "inductive" or bd.kind == "axiom" or bd.kind != hd.kind:
+            if bd.kind in ("structure", "inductive", "axiom", "prop_axiom") or bd.kind != hd.kind:
                 issues.append(
                     (
                         "ALTERED",
@@ -1029,8 +1051,8 @@ def check_diff_def_preservation(
     target = file_path.resolve()
     cwd = target.parent
     lake_root = find_lake_root(target)
-    imp_b, body_b = _split_imports_and_body(base_source)
-    imp_h, body_h = _split_imports_and_body(head_source)
+    imp_b, body_b = _split_imports_and_body(base_source, allow_meta_exec=allow_meta_exec)
+    imp_h, body_h = _split_imports_and_body(head_source, allow_meta_exec=allow_meta_exec)
     merged_imp = _merge_imports(imp_b, imp_h)
 
     probe_blocks: list[str] = []
@@ -1057,7 +1079,13 @@ def check_diff_def_preservation(
         + "\n".join(probe_blocks)
         + "\nend _LeanFaithDiffDefs\n"
     )
-    res = run_lean_snippet(code, cwd=cwd, lake_root=lake_root, timeout_s=timeout_s)
+    res = run_lean_snippet(
+        code,
+        cwd=cwd,
+        lake_root=lake_root,
+        timeout_s=timeout_s,
+        allow_meta_exec=allow_meta_exec,
+    )
     combined = f"{res.stdout}\n{res.stderr}"
     hits = parse_print_axioms_hits(combined)
     err_lines = find_lean_error_lines(combined)

@@ -17,6 +17,7 @@ import queue
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -234,23 +235,27 @@ def strip_lean_comments_and_strings_mask(source: str) -> list[bool]:
 
 
 _SKIP_KERNEL_TC_RE = re.compile(r"\b(set_option\s+debug\.skipKernelTC\s+)true\b")
+_EVAL_ONLY_CMD_RE = re.compile(r"^(\s*)(?:#eval!|#eval)\b")
 _BLOCKED_META_CMD_RE = re.compile(
     r"^(\s*)(?:(?:local|scoped|private|protected)\s+)*"
-    r"(?:#eval|run_cmd|run_meta|initialize|builtin_initialize|elab_rules|elab)\b"
+    r"(?:#eval!|#eval|run_cmd|run_meta|run_elab|initialize|builtin_initialize|elab_rules|elab)\b"
 )
 _RUN_TAC_RE = re.compile(r"\brun_tac\b")
 
 
-def sanitize_lean_source_for_probe(source: str) -> str:
-    """Neutralize `#eval`, `run_cmd`, `run_meta`, `run_tac`, `initialize`, `elab`, and
-    `set_option debug.skipKernelTC true` in inlined probe context.
+def sanitize_lean_source_for_probe(source: str, allow_meta_exec: bool = False) -> str:
+    """Neutralize `#eval`, `#eval!`, `run_cmd`, `run_meta`, `run_elab`, `run_tac`, `initialize`,
+    `elab`, and `set_option debug.skipKernelTC true` in inlined probe context.
 
+    When `allow_meta_exec=True` (trusted BASE config opt-in), preserves `elab`/`initialize`
+    definitions while still stripping `#eval`/`#eval!` and blocking `debug.skipKernelTC true`.
     Preserves line count so Lean error line-span mapping stays accurate, and ignores
     occurrences inside Lean string literals or comments.
     """
     if source.startswith("\ufeff"):
         source = source[1:]
     mask = strip_lean_comments_and_strings_mask(source)
+    cmd_re = _EVAL_ONLY_CMD_RE if allow_meta_exec else _BLOCKED_META_CMD_RE
     lines = source.splitlines(keepends=True)
     out_lines: list[str] = []
     offset = 0
@@ -274,7 +279,7 @@ def sanitize_lean_source_for_probe(source: str) -> str:
                 continue
             stripping_meta_indent = None
 
-        m_meta = _BLOCKED_META_CMD_RE.match(body)
+        m_meta = cmd_re.match(body)
         if m_meta:
             col = len(m_meta.group(1))
             if col < len(line_mask) and line_mask[col]:
@@ -291,10 +296,11 @@ def sanitize_lean_source_for_probe(source: str) -> str:
 
         sanitized_body = _SKIP_KERNEL_TC_RE.sub(_repl_skip, body)
 
-        # Neutralize inline `run_tac` outside strings/comments
-        m_rt = _RUN_TAC_RE.search(sanitized_body)
-        if m_rt and m_rt.start() < len(line_mask) and line_mask[m_rt.start()]:
-            sanitized_body = sanitized_body[: m_rt.start()] + "sorry -- [lean-faith: run_tac stripped]"
+        # Neutralize inline `run_tac` outside strings/comments (unless trusted BASE opt-in)
+        if not allow_meta_exec:
+            m_rt = _RUN_TAC_RE.search(sanitized_body)
+            if m_rt and m_rt.start() < len(line_mask) and line_mask[m_rt.start()]:
+                sanitized_body = sanitized_body[: m_rt.start()] + "sorry -- [lean-faith: run_tac stripped]"
 
         out_lines.append(sanitized_body + eol)
 
@@ -630,6 +636,110 @@ def _parse_authenticated_frame(
     return "ok", data
 
 
+def _wrap_worker_sandbox_cmd(cmd: list[str], cwd: Path) -> list[str]:
+    """Optionally wrap worker command in OS-level bubblewrap (`bwrap`) isolation on Linux.
+
+    Enabled when `LEAN_FAITH_SANDBOX=bwrap` and `bwrap` is available on PATH: mounts root
+    read-only, isolates `/tmp` as private tmpfs, unshares network (`--unshare-net`), and
+    binds `--die-with-parent`.
+    """
+    mode = os.environ.get("LEAN_FAITH_SANDBOX", "").strip().lower()
+    if mode != "bwrap" or sys.platform != "linux":
+        return cmd
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return cmd
+    return [
+        bwrap,
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--unshare-net",
+        "--die-with-parent",
+        "--chdir",
+        str(cwd),
+        "--",
+        *cmd,
+    ]
+
+
+def _attach_win32_kill_on_close_job(pid: int) -> int | None:
+    """Attach a Win32 Job Object (`KILL_ON_JOB_CLOSE`) to a child process on Windows."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        class _BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IOCounters(ctypes.Structure):
+            _fields_ = [(f"f{i}", ctypes.c_uint64) for i in range(6)]
+
+        class _ExtLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimit),
+                ("IoInfo", _IOCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        info = _ExtLimit()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        if not ok:
+            kernel32.CloseHandle(job)
+            return None
+
+        proc_handle = kernel32.OpenProcess(0x1F0FFF, False, pid)
+        if not proc_handle:
+            kernel32.CloseHandle(job)
+            return None
+        try:
+            assigned = kernel32.AssignProcessToJobObject(job, proc_handle)
+        finally:
+            kernel32.CloseHandle(proc_handle)
+        if not assigned:
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _close_win32_handle(handle: int | None) -> None:
+    if handle is None or sys.platform != "win32":
+        return
+    with contextlib.suppress(Exception):
+        import ctypes
+
+        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(handle)
+
+
 class _PersistentLeanWorker:
     """Thread-safe, timeout-enforced persistent `Extract.lean --mode worker` subprocess.
 
@@ -651,6 +761,7 @@ class _PersistentLeanWorker:
         self._q: queue.Queue[str | None] = queue.Queue()
         self._reader: threading.Thread | None = None
         self._session_token: str = ""
+        self._win_job: int | None = None
 
     def _build_cmd(self) -> list[str]:
         exe = ensure_extract_binary()
@@ -715,21 +826,26 @@ class _PersistentLeanWorker:
         self._kill_locked()
         cmd = self._build_cmd()
         cwd = self.lake_root if self.lake_root is not None else Path(".").resolve()
+        cmd = _wrap_worker_sandbox_cmd(cmd, cwd)
+        popen_kwargs: dict[str, object] = {
+            "cwd": str(cwd),
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+            "env": _base_env(),
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(cwd),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=_base_env(),
-            )
+            proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
         except Exception:
             return False
+        if sys.platform == "win32":
+            self._win_job = _attach_win32_kill_on_close_job(proc.pid)
 
         q: queue.Queue[str | None] = queue.Queue()
 
@@ -763,14 +879,20 @@ class _PersistentLeanWorker:
         proc = self._proc
         self._proc = None
         self._session_token = ""
+        win_job = self._win_job
+        self._win_job = None
         if proc is not None:
             with contextlib.suppress(Exception):
                 if proc.stdin is not None:
                     proc.stdin.close()
+            if os.name != "nt":
+                with contextlib.suppress(Exception):
+                    os.killpg(proc.pid, signal.SIGKILL)
             with contextlib.suppress(Exception):
                 proc.kill()
             with contextlib.suppress(Exception):
                 proc.wait(timeout=3.0)
+        _close_win32_handle(win_job)
 
     def shutdown(self) -> None:
         with self._lock:
@@ -877,6 +999,7 @@ def run_probe_on_file_env(
     probe_code: str,
     lake_root: Path | None = None,
     timeout_s: float = 15.0,
+    allow_meta_exec: bool = False,
 ) -> LeanExecResult | None:
     """Execute a Layer 2 probe chunk directly on the worker's cached in-RAM `fileEnv`.
 
@@ -889,18 +1012,20 @@ def run_probe_on_file_env(
     fkey = file_cache_key(target)
     if not fkey:
         return None
-    with _checkout_worker(lake_root, affinity_key=fkey) as w:
+    aff_key = f"{fkey}|meta={1 if allow_meta_exec else 0}"
+    with _checkout_worker(lake_root, affinity_key=aff_key) as w:
         resp, elapsed_ms, timed_out = w.request(
             {
                 "op": "probe",
                 "file": str(target),
                 "fileKey": fkey,
                 "code": probe_code,
+                "allowMetaExec": bool(allow_meta_exec),
             },
             timeout_s=timeout_s,
         )
         if not timed_out and resp is not None and "returncode" in resp:
-            _record_file_affinity([fkey], w)
+            _record_file_affinity([aff_key], w)
     if timed_out:
         return LeanExecResult(
             returncode=124,
@@ -925,6 +1050,7 @@ def extract_file_ir(
     decl_name: str | None = None,
     extra_stdlib: list[str] | None = None,
     timeout_s: float = 90.0,
+    allow_meta_exec: bool = False,
 ) -> ProbeOutput:
     """Run Layer 0 Extract.lean in live `file` mode (via persistent worker when enabled)."""
     target = file_path.resolve()
@@ -932,19 +1058,25 @@ def extract_file_ir(
 
     if worker_enabled():
         fkey = file_cache_key(target)
+        aff_key = f"{fkey}|meta={1 if allow_meta_exec else 0}"
         payload_req: dict[str, object] = {
             "op": "extract",
             "file": str(target),
             "fileKey": fkey,
+            "allowMetaExec": bool(allow_meta_exec),
         }
         if decl_name:
             payload_req["decl"] = decl_name
         if extra_stdlib:
             payload_req["extraStdlib"] = list(extra_stdlib)
-        with _checkout_worker(lake_root, affinity_key=fkey) as w:
+        with _checkout_worker(lake_root, affinity_key=aff_key) as w:
             resp, _ms, timed_out = w.request(payload_req, timeout_s=timeout_s)
             if not timed_out and resp is not None and "schemaVersion" in resp:
-                _record_file_affinity([fkey], w)
+                if resp.get("kernelTCBypass") or resp.get("metaExecBlocked"):
+                    # Immediately recycle worker after any security violation (zero cross-file taint)
+                    w.shutdown()
+                else:
+                    _record_file_affinity([aff_key], w)
         if timed_out:
             return ProbeOutput(
                 mode="file",
@@ -960,6 +1092,8 @@ def extract_file_ir(
         args.extend(["--decl", decl_name])
     if extra_stdlib:
         args.extend(["--extra-stdlib", ",".join(extra_stdlib)])
+    if allow_meta_exec:
+        args.append("--allow-meta-exec")
 
     res = _run_extract_probe(args, cwd=target.parent, lake_root=lake_root, timeout_s=timeout_s)
     payload = _extract_json_payload(res.stdout)
@@ -982,13 +1116,16 @@ def _extract_batch_chunk(
     decl_name: str | None,
     extra_stdlib: list[str] | None,
     timeout_s: float,
+    allow_meta_exec: bool = False,
 ) -> dict[Path, ProbeOutput]:
     """Run Extract.lean batch extraction (via persistent worker, reusing Init & populating fileEnvCache)."""
     if worker_enabled():
         fkeys = [file_cache_key(p) for p in chunk]
+        aff_keys = [f"{fk}|meta={1 if allow_meta_exec else 0}" for fk in fkeys]
         req: dict[str, object] = {
             "op": "batch",
             "files": [{"file": str(p), "fileKey": fk} for p, fk in zip(chunk, fkeys, strict=True)],
+            "allowMetaExec": bool(allow_meta_exec),
         }
         if decl_name:
             req["decl"] = decl_name
@@ -997,7 +1134,14 @@ def _extract_batch_chunk(
         with _checkout_worker(lake_root) as w:
             resp, _ms, timed_out = w.request(req, timeout_s=timeout_s)
             if not timed_out and resp is not None and isinstance(resp.get("files"), list):
-                _record_file_affinity(fkeys, w)
+                any_taint = any(
+                    isinstance(it, dict) and (it.get("kernelTCBypass") or it.get("metaExecBlocked"))
+                    for it in resp["files"]
+                )
+                if any_taint:
+                    w.shutdown()
+                else:
+                    _record_file_affinity(aff_keys, w)
         if not timed_out and resp is not None and isinstance(resp.get("files"), list):
             by_target: dict[Path, ProbeOutput] = {}
             for item in resp["files"]:
@@ -1013,6 +1157,8 @@ def _extract_batch_chunk(
         args.extend(["--decl", decl_name])
     if extra_stdlib:
         args.extend(["--extra-stdlib", ",".join(extra_stdlib)])
+    if allow_meta_exec:
+        args.append("--allow-meta-exec")
 
     res = _run_extract_probe(args, cwd=chunk[0].parent, lake_root=lake_root, timeout_s=timeout_s)
     payload = _extract_json_payload(res.stdout)
@@ -1026,7 +1172,13 @@ def _extract_batch_chunk(
 
     # Transparent fallback to individual extraction if a batch chunk failed or timed out
     return {
-        p: extract_file_ir(p, decl_name=decl_name, extra_stdlib=extra_stdlib, timeout_s=timeout_s)
+        p: extract_file_ir(
+            p,
+            decl_name=decl_name,
+            extra_stdlib=extra_stdlib,
+            timeout_s=timeout_s,
+            allow_meta_exec=allow_meta_exec,
+        )
         for p in chunk
     }
 
@@ -1037,6 +1189,7 @@ def extract_files_batch(
     extra_stdlib: list[str] | None = None,
     timeout_s: float = 180.0,
     max_workers: int | None = None,
+    allow_meta_exec: bool = False,
 ) -> dict[Path, ProbeOutput]:
     """Extract IR across many files using header-env-cached `--mode batch` chunks.
 
@@ -1052,7 +1205,15 @@ def extract_files_batch(
     resolved = [p.resolve() for p in file_paths]
     if len(resolved) == 1:
         p = resolved[0]
-        return {p: extract_file_ir(p, decl_name=decl_name, extra_stdlib=extra_stdlib, timeout_s=timeout_s)}
+        return {
+            p: extract_file_ir(
+                p,
+                decl_name=decl_name,
+                extra_stdlib=extra_stdlib,
+                timeout_s=timeout_s,
+                allow_meta_exec=allow_meta_exec,
+            )
+        }
 
     # Pre-warm native executable once (memoized even on failure)
     exe = ensure_extract_binary()
@@ -1083,12 +1244,18 @@ def extract_files_batch(
     out: dict[Path, ProbeOutput] = {}
     if len(chunk_jobs) <= 1:
         for ch, lr in chunk_jobs:
-            out.update(_extract_batch_chunk(ch, lr, decl_name, extra_stdlib, timeout_s))
+            out.update(
+                _extract_batch_chunk(
+                    ch, lr, decl_name, extra_stdlib, timeout_s, allow_meta_exec=allow_meta_exec
+                )
+            )
         return out
 
     with ThreadPoolExecutor(max_workers=min(len(chunk_jobs), effective_workers)) as pool:
         futures = [
-            pool.submit(_extract_batch_chunk, ch, lr, decl_name, extra_stdlib, timeout_s)
+            pool.submit(
+                _extract_batch_chunk, ch, lr, decl_name, extra_stdlib, timeout_s, allow_meta_exec
+            )
             for ch, lr in chunk_jobs
         ]
         for fut in futures:
@@ -1166,6 +1333,7 @@ def run_lean_snippet(
     timeout_s: float = 15.0,
     extra_lean_path: Path | None = None,
     probe_file: Path | None = None,
+    allow_meta_exec: bool = False,
 ) -> LeanExecResult:
     """Compile a temporary Lean 4 snippet (via persistent worker with cached Init/fileEnv when possible)."""
     if extra_lean_path is None and worker_enabled():
@@ -1175,13 +1343,15 @@ def run_lean_snippet(
                 code,
                 lake_root=lake_root,
                 timeout_s=timeout_s,
+                allow_meta_exec=allow_meta_exec,
             )
             if res is not None:
                 return res
         else:
             with _checkout_worker(lake_root) as w:
                 resp, elapsed_ms, timed_out = w.request(
-                    {"op": "snippet", "code": code}, timeout_s=timeout_s
+                    {"op": "snippet", "code": code, "allowMetaExec": bool(allow_meta_exec)},
+                    timeout_s=timeout_s,
                 )
             if timed_out:
                 return LeanExecResult(
@@ -1205,7 +1375,11 @@ def run_lean_snippet(
         full_code = code
         if probe_file is not None and probe_file.is_file():
             raw_ctx = probe_file.read_text(encoding="utf-8", errors="replace")
-            full_code = sanitize_lean_source_for_probe(raw_ctx).rstrip() + "\n\n" + code
+            full_code = (
+                sanitize_lean_source_for_probe(raw_ctx, allow_meta_exec=allow_meta_exec).rstrip()
+                + "\n\n"
+                + code
+            )
         with tempfile.NamedTemporaryFile(
             mode="w",
             suffix=".lean",

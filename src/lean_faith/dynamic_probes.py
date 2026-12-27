@@ -382,7 +382,7 @@ def _make_roundtrip_probes(
     If `rfl` fails for ANY reason (numeric type loss, coercion drift, shadowing, match, notation),
     all derived probe verdicts for `decl` are discarded and marked `INCOMPLETE (roundtrip_type_mismatch)`.
     """
-    if decl.kind == "example" or not decl.declName or decl.declName.startswith("_"):
+    if decl.kind == "example" or decl.isMacroGenerated or not decl.declName or decl.declName.startswith("_"):
         return []
     open_prefix = _extract_module_open_prefix(decl.declName)
     lvl_suf = _level_params_suffix(decl)
@@ -1510,6 +1510,7 @@ def run_dynamic_probes_batch(
     enable_plausible: bool = True,
     chunk_size: int = 50,
     total_timeout_s: float = 180.0,
+    allow_meta_exec: bool = False,
 ) -> dict[str, tuple[DynamicProbeSummary, list[Finding]]]:
     """Run all Layer 2 dynamic probes in declaration chunks with bisection on timeout.
 
@@ -1522,7 +1523,7 @@ def run_dynamic_probes_batch(
     target = file_path.resolve()
     lake_root = find_lake_root(target)
     source_text = target.read_text(encoding="utf-8", errors="replace")
-    sanitized_source = sanitize_lean_source_for_probe(source_text)
+    sanitized_source = sanitize_lean_source_for_probe(source_text, allow_meta_exec=allow_meta_exec)
     has_private_decls = bool(_PRIVATE_DECL_RE.search(source_text)) or any(d.isPrivate for d in decls)
     compiled_mod = None if has_private_decls else resolve_compiled_module_name(target, lake_root)
     used_olean = compiled_mod is not None
@@ -1572,7 +1573,35 @@ def run_dynamic_probes_batch(
             findings_map[decl.declName] = []
             decl_specs: list[_ProbeSpec] = []
 
-            vac = _make_vacuity_probe(decl, idx)
+            # Native kernel MetaM vacuity verdict (handles hygienic macro-generated local defs
+            # that cannot be named from external probe source strings without round-trip loss)
+            if decl.nativeVacuityProved:
+                s.vacuity_checked = True
+                s.premises_contradictory = True
+                findings_map[decl.declName].append(
+                    Finding(
+                        rule_id="LSG201",
+                        layer="L2-probe",
+                        severity=Severity.CRITICAL,
+                        sci_dimension=SCIDimension.CONSTRAINT,
+                        sci_category="C-VacuousPremises",
+                        title="Vacuous theorem: hypotheses derive False in Lean kernel",
+                        detail=(
+                            "Lean 4 automatically proved `False` directly on the kernel `Expr` "
+                            "(native MetaM delta-expansion + kernel `Meta.check`). Any conclusion "
+                            "holds vacuously under these premises."
+                        ),
+                        evidence="Native kernel MetaM vacuity probe succeeded (zero string round-trip)",
+                        machine_verified=True,
+                    )
+                )
+            if decl.hasHygienicLocalDef:
+                s.vacuity_checked = True
+                s.notes.append("native_metam_probe_used_for_hygienic_local_def")
+                specs_by_decl[decl.declName] = []
+                continue
+
+            vac = None if decl.nativeVacuityProved else _make_vacuity_probe(decl, idx)
             if vac is not None:
                 s.vacuity_checked = True
                 decl_specs.append(vac)
@@ -1699,6 +1728,8 @@ def run_dynamic_probes_batch(
                     run_kwargs["extra_lean_path"] = temp_olean_dir
                 elif use_worker_env:
                     run_kwargs["probe_file"] = target
+                if allow_meta_exec:
+                    run_kwargs["allow_meta_exec"] = True
                 res = run_lean_snippet(batch_code, **run_kwargs)  # type: ignore[arg-type]
                 local_ms += res.elapsed_ms
 
@@ -1862,7 +1893,7 @@ def run_dynamic_probes_batch(
                     by_decl_simple[spec.decl_name][spec.kind] = proved
 
         roundtrip_failed_decls: set[str] = {
-            d.declName for d in decls if not d.probeTypeVerified
+            d.declName for d in decls if not d.probeTypeVerified and not d.hasHygienicLocalDef
         }
         for d_name, reasons in incomplete_reasons_by_decl.items():
             if "roundtrip_type_mismatch" in reasons:

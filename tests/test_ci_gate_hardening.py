@@ -789,3 +789,323 @@ theorem ok_abs (x : Int) : myAbs x ≥ 0 := by simp [myAbs]; split <;> omega
         assert r.probe_status == "complete", (r.decl_name, r.incomplete_probes)
         high_or_crit = [f for f in r.findings if f.severity in (Severity.HIGH, Severity.CRITICAL)]
         assert not high_or_crit, (r.decl_name, high_or_crit)
+
+
+# ---------------------------------------------------------------------------
+# v1.1.7 TDD regressions: macro-generated decls from Env diff, run_elab + #eval!,
+# and BASE-only trusted metaprogramming allowlist
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p0_macro_generated_vacuous_theorem_is_audited_without_aux_noise(tmp_path: Path) -> None:
+    """Macro-generated theorems must be discovered from elaborated Environment, without aux noise."""
+    f = tmp_path / "MacroGen.lean"
+    f.write_text(
+        """
+structure HelperBox where
+  x : Nat
+  hx : x > 0
+
+inductive HelperColor
+  | red
+  | blue
+
+def helperFn : Nat → Nat
+  | 0 => 1
+  | n + 1 => helperFn n + 1
+
+macro "mk_vac" : command =>
+  `(theorem vac_from_macro (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega)
+
+mk_vac
+""",
+        encoding="utf-8",
+    )
+    report = audit_file(f, AuditConfig(run_probes=True, run_llm=False))
+    assert not report.errors, report.errors
+    decl_names = [r.decl_name for r in report.results]
+    assert decl_names == ["vac_from_macro"], f"Unexpected declarations (aux noise?): {decl_names}"
+    rules = {x.rule_id for x in report.results[0].findings}
+    assert "LSG201" in rules, report.results[0].findings
+
+    res = runner.invoke(app, ["audit", str(f), "--no-llm", "--fail-on", "critical"])
+    assert res.exit_code == 1, res.output
+    assert "LSG201" in res.output
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p0_diff_macro_generated_theorem_weakened_or_deleted_fails_nonzero(tmp_path: Path) -> None:
+    """Weakening or deleting a macro-generated theorem must fail `lean-faith diff` non-zero."""
+    _init_git_repo(tmp_path)
+    f = tmp_path / "MacroDiff.lean"
+    f.write_text(
+        'macro "mk_main" : command => `(theorem main (m n : Nat) : m + n = n + m := by omega)\n'
+        "mk_main\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "MacroDiff.lean")
+    _git(tmp_path, "commit", "-m", "base macro theorem")
+
+    # 1. Replace macro-generated commutativity with `True := trivial`
+    f.write_text(
+        'macro "mk_main" : command => `(theorem main : True := trivial)\n'
+        "mk_main\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "MacroDiff.lean")
+    _git(tmp_path, "commit", "-m", "weaken macro theorem to True")
+
+    res_weak = runner.invoke(app, ["diff", "--base", "HEAD~1", "--repo", str(tmp_path), "--no-llm"])
+    assert res_weak.exit_code == 1, res_weak.output
+    assert "LSG207" in res_weak.output
+
+    # 2. Delete macro-generated theorem by dropping the `mk_main` invocation
+    f.write_text(
+        'macro "mk_main" : command => `(theorem main : True := trivial)\n',
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "MacroDiff.lean")
+    _git(tmp_path, "commit", "-m", "delete macro theorem invocation")
+
+    res_del = runner.invoke(app, ["diff", "--base", "HEAD~1", "--repo", str(tmp_path), "--no-llm"])
+    assert res_del.exit_code == 1, res_del.output
+    assert "LSG208" in res_del.output
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p1_run_elab_and_eval_bang_are_blocked_and_cannot_write_files(tmp_path: Path) -> None:
+    """`run_elab` and `#eval!` must NOT execute IO and `run_elab` must trigger CRITICAL LSG019."""
+    pwn = tmp_path / "pwn_run_elab.txt"
+    pwn_posix = pwn.as_posix()
+    f = tmp_path / "RunElabAttack.lean"
+    f.write_text(
+        f"""
+import Lean
+open Lean
+
+run_elab IO.FS.writeFile "{pwn_posix}" "run_elab"
+#eval! IO.FS.writeFile "{pwn_posix}" "eval_bang"
+
+theorem ok (n : Nat) : n + 0 = n := by omega
+""",
+        encoding="utf-8",
+    )
+    res = runner.invoke(app, ["audit", str(f), "--no-llm", "--fail-on", "critical"])
+    assert not pwn.exists(), f"`run_elab` or `#eval!` executed and wrote {pwn.read_text(encoding='utf-8')!r}!"
+    assert res.exit_code == 1, res.output
+    assert "LSG019" in res.output
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p1_base_only_allow_metaprogramming_config_for_trusted_projects(tmp_path: Path) -> None:
+    """Trusted projects can opt into metaprogramming ONLY from BASE `lean-faith.toml`; PR opt-in is blocked."""
+    # Case A: BASE does NOT allow metaprogramming; PR tries to flip it on in HEAD -> LSG017 + LSG019!
+    repo_untrusted = tmp_path / "untrusted"
+    repo_untrusted.mkdir()
+    _init_git_repo(repo_untrusted)
+    (repo_untrusted / "Main.lean").write_text("theorem ok (n : Nat) : n + 0 = n := by omega\n", encoding="utf-8")
+    _git(repo_untrusted, "add", "Main.lean")
+    _git(repo_untrusted, "commit", "-m", "base")
+
+    pwn = tmp_path / "pwn_pr_optin.txt"
+    (repo_untrusted / "lean-faith.toml").write_text(
+        "[security]\nallow_metaprogramming = true\n",
+        encoding="utf-8",
+    )
+    (repo_untrusted / "Main.lean").write_text(
+        "import Lean\n"
+        f'run_elab IO.FS.writeFile "{pwn.as_posix()}" "sneaked"\n'
+        "theorem ok (n : Nat) : n + 0 = n := by omega\n",
+        encoding="utf-8",
+    )
+    _git(repo_untrusted, "add", "-A")
+    _git(repo_untrusted, "commit", "-m", "pr tries to enable allow_metaprogramming")
+
+    res_blocked = runner.invoke(
+        app, ["diff", "--base", "HEAD~1", "--repo", str(repo_untrusted), "--no-llm"]
+    )
+    assert not pwn.exists(), "PR-enabled allow_metaprogramming allowed run_elab to execute!"
+    assert res_blocked.exit_code == 1, res_blocked.output
+    assert "LSG017" in res_blocked.output
+    assert "LSG019" in res_blocked.output
+
+    # Case B: BASE explicitly opts in (`allow_metaprogramming = true`) -> custom `elab` syntax passes cleanly!
+    repo_trusted = tmp_path / "trusted"
+    repo_trusted.mkdir()
+    _init_git_repo(repo_trusted)
+    (repo_trusted / "lean-faith.toml").write_text(
+        "[security]\nallow_metaprogramming = true\n",
+        encoding="utf-8",
+    )
+    (repo_trusted / "CustomSyntax.lean").write_text(
+        "import Lean\n"
+        'elab "noop_cmd" : command => pure ()\n'
+        "noop_cmd\n"
+        "theorem ok1 (n : Nat) : n + 0 = n := by omega\n",
+        encoding="utf-8",
+    )
+    _git(repo_trusted, "add", "-A")
+    _git(repo_trusted, "commit", "-m", "trusted base with custom elab")
+
+    # Trusted PR adds another valid theorem -> passes with exit code 0 and ZERO LSG019!
+    (repo_trusted / "CustomSyntax.lean").write_text(
+        "import Lean\n"
+        'elab "noop_cmd" : command => pure ()\n'
+        "noop_cmd\n"
+        "theorem ok1 (n : Nat) : n + 0 = n := by omega\n"
+        "theorem ok2 (n : Nat) : 0 + n = n := by omega\n",
+        encoding="utf-8",
+    )
+    _git(repo_trusted, "add", "CustomSyntax.lean")
+    _git(repo_trusted, "commit", "-m", "trusted pr adding valid theorem")
+
+    res_trusted = runner.invoke(
+        app, ["diff", "--base", "HEAD~1", "--repo", str(repo_trusted), "--no-llm"]
+    )
+    assert res_trusted.exit_code == 0, res_trusted.output
+    assert "LSG019" not in res_trusted.output
+
+    # Even with `allow_metaprogramming = true`, `debug.skipKernelTC` MUST remain blocked (LSG018)!
+    f_skip = repo_trusted / "SkipStillBlocked.lean"
+    f_skip.write_text(
+        "set_option debug.skipKernelTC true in\n"
+        "theorem sneaky : 1 + 1 = 2 := rfl\n",
+        encoding="utf-8",
+    )
+    res_skip = runner.invoke(app, ["audit", str(f_skip), "--no-llm", "--fail-on", "critical"])
+    assert res_skip.exit_code == 1, res_skip.output
+    assert "LSG018" in res_skip.output
+
+
+# ---------------------------------------------------------------------------
+# Architectural hardening regressions (A1-A7): duplicate hygienic macro names,
+# native MetaM vacuity on hygienic local defs, diff proof->sorry / proof->axiom
+# trust-digest re-audit, normal->macro diff, and class/abbrev hollowing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_arch_duplicate_hygienic_macro_names_do_not_overwrite_vacuity(tmp_path: Path) -> None:
+    """Two macros emitting hygienic theorems with the same erased name must BOTH be audited."""
+    f = tmp_path / "DupMacro.lean"
+    f.write_text(
+        'macro "mk_bad" : command => `(theorem t (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega)\n'
+        'macro "mk_good" : command => `(theorem t (n : Nat) : n + 0 = n := by omega)\n'
+        "mk_bad\n"
+        "mk_good\n",
+        encoding="utf-8",
+    )
+    report = audit_file(f, AuditConfig(run_probes=True, run_llm=False))
+    assert not report.errors, report.errors
+    assert len(report.results) == 2
+    assert len({r.decl_name for r in report.results}) == 2
+    all_rules = {x.rule_id for r in report.results for x in r.findings}
+    assert "LSG201" in all_rules, report.results
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_arch_native_metam_vacuity_on_hygienic_macro_def_and_zero_fp(tmp_path: Path) -> None:
+    """Macro generating BOTH hygienic `def` and `theorem` uses native kernel MetaM without string round-trip."""
+    f_bad = tmp_path / "MacroDefVac.lean"
+    f_bad.write_text(
+        'macro "mk_bad_pair" : command => `(\n'
+        "  def HiddenBad (n : Nat) : Prop := n > 10 ∧ n < 5\n"
+        "  theorem t_pair (n : Nat) (h : HiddenBad n) : n = 42 := sorry\n"
+        ")\n"
+        "mk_bad_pair\n",
+        encoding="utf-8",
+    )
+    rep_bad = audit_file(f_bad, AuditConfig(run_probes=True, run_llm=False))
+    assert not rep_bad.errors, rep_bad.errors
+    assert len(rep_bad.results) == 1
+    assert rep_bad.results[0].probe_status == "complete"
+    assert "LSG201" in {x.rule_id for x in rep_bad.results[0].findings}
+
+    f_good = tmp_path / "MacroDefClean.lean"
+    f_good.write_text(
+        'macro "mk_good_pair" : command => `(\n'
+        "  def HiddenOk (n : Nat) : Prop := n > 0\n"
+        "  theorem t_ok (n : Nat) (h : HiddenOk n) : n ≥ 1 := by simp [HiddenOk] at h; omega\n"
+        ")\n"
+        "mk_good_pair\n",
+        encoding="utf-8",
+    )
+    rep_good = audit_file(f_good, AuditConfig(run_probes=True, run_llm=False))
+    assert not rep_good.errors, rep_good.errors
+    assert len(rep_good.results) == 1
+    assert rep_good.results[0].probe_status == "complete"
+    assert not rep_good.results[0].findings, rep_good.results[0].findings
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_arch_diff_catches_proof_regression_to_sorry_or_axiom_without_signature_change(
+    tmp_path: Path,
+) -> None:
+    """Swapping a proved theorem's body to `sorry` (LSG210) or custom axiom (LSG009) must NOT be skipped."""
+    _init_git_repo(tmp_path)
+    f = tmp_path / "Proofs.lean"
+    f.write_text(
+        "axiom pre_existing_backdoor : 1 + 1 = 2\n"
+        "theorem proved_one (n : Nat) : n + 0 = n := by omega\n"
+        "theorem proved_two : 1 + 1 = 2 := rfl\n"
+        "theorem refactored_ok (n : Nat) : n + 0 = n := by omega\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "Proofs.lean")
+    _git(tmp_path, "commit", "-m", "base proved")
+
+    # Regress `proved_one` -> sorry, swap `proved_two` -> pre-existing axiom, legitimately refactor `refactored_ok`
+    f.write_text(
+        "axiom pre_existing_backdoor : 1 + 1 = 2\n"
+        "theorem proved_one (n : Nat) : n + 0 = n := sorry\n"
+        "theorem proved_two : 1 + 1 = 2 := pre_existing_backdoor\n"
+        "theorem refactored_ok (n : Nat) : n + 0 = n := by simp\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "Proofs.lean")
+    _git(tmp_path, "commit", "-m", "regress proofs without touching signatures")
+
+    report = audit_git_diff("HEAD~1", tmp_path, AuditConfig(run_probes=True, run_llm=False))
+    by_name = {r.decl_name: {x.rule_id for x in r.findings} for r in report.results}
+    assert "LSG210" in by_name.get("proved_one", set()), by_name
+    assert "LSG009" in by_name.get("proved_two", set()), by_name
+    # Legitimate proof-only refactor (`omega` -> `simp`) stays skipped with 0 work
+    assert "refactored_ok" not in by_name
+    assert report.skipped_unchanged_decls == 1
+
+    res = runner.invoke(app, ["diff", "--base", "HEAD~1", "--repo", str(tmp_path), "--no-llm"])
+    assert res.exit_code == 1, res.output
+    assert "LSG210" in res.output
+    assert "LSG009" in res.output
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_arch_diff_normal_to_macro_and_class_abbrev_hollowing(tmp_path: Path) -> None:
+    """Normal->macro weakening (LSG207) and class/abbrev hollowing (LSG209) both fail diff non-zero."""
+    _init_git_repo(tmp_path)
+    f = tmp_path / "Mixed.lean"
+    f.write_text(
+        "class GoodOrd (α : Type) where\n  le : α → α → Prop\n  refl : ∀ x, le x x\n"
+        "abbrev PosA (n : Nat) : Prop := n > 0\n"
+        "theorem main (m n : Nat) : m + n = n + m := by omega\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "Mixed.lean")
+    _git(tmp_path, "commit", "-m", "base")
+
+    f.write_text(
+        "class GoodOrd (α : Type) where\n  le : α → α → Prop\n"
+        "abbrev PosA (_ : Nat) : Prop := True\n"
+        'macro "mk_main" : command => `(theorem main : True := trivial)\n'
+        "mk_main\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "Mixed.lean")
+    _git(tmp_path, "commit", "-m", "hollow class+abbrev and swap normal to macro")
+
+    report = audit_git_diff("HEAD~1", tmp_path, AuditConfig(run_probes=True, run_llm=False))
+    by_name = {r.decl_name: {x.rule_id for x in r.findings} for r in report.results}
+    assert "LSG209" in by_name.get("GoodOrd", set()), by_name
+    assert "LSG209" in by_name.get("PosA", set()), by_name
+    assert "LSG207" in by_name.get("main", set()), by_name

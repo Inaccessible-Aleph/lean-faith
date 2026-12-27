@@ -70,6 +70,9 @@ structure DeclIR where
   declName : String
   kind : String
   isPrivate : Bool := false
+  isMacroGenerated : Bool := false
+  hasHygienicLocalDef : Bool := false
+  nativeVacuityProved : Bool := false
   usesSorry : Bool
   axiomsUsed : Array String
   docstring : Option String
@@ -125,7 +128,8 @@ private def isStdModule (extraRoots : List Name) (modName : Name) : Bool :=
   stdLibRoots.contains root || extraRoots.contains root
 
 private def userVisibleName (n : Name) : Name :=
-  if isPrivateName n then privateToUserName n else n
+  let u := if isPrivateName n then privateToUserName n else n
+  u.eraseMacroScopes
 
 private def isLocalDecl (env : Environment) (extraRoots : List Name) (declName : Name) : Bool :=
   let u := userVisibleName declName
@@ -853,11 +857,12 @@ private partial def collectLocalDefs
     (roots : Array Name)
     (maxDepth : Nat := 5)
     (maxDefs : Nat := 24)
-    : MetaM (Array LocalDefIR × Array Expr) := do
+    : MetaM (Array LocalDefIR × Array Expr × Array Name) := do
   let mut visited : Std.HashSet Name := {}
   let mut queue : Array (Name × Nat) := roots.map fun r => (r, 0)
   let mut out : Array LocalDefIR := #[]
   let mut bodies : Array Expr := #[]
+  let mut rawNames : Array Name := #[]
   let mut idx := 0
   while idx < queue.size && out.size < maxDefs do
     let (name, depth) := queue[idx]!
@@ -918,12 +923,13 @@ private partial def collectLocalDefs
         shadowsStandard := shadowsStandardName uName
         structureFields := structFields
       }
+      rawNames := rawNames.push name
       if let some b := bodyExpr? then
         bodies := bodies.push b
       for nc in nextConsts do
         if !visited.contains nc && isLocalDecl env extraRoots nc then
           queue := queue.push (nc, depth + 1)
-  return (out, bodies)
+  return (out, bodies, rawNames)
 
 private partial def collectAxiomsCached
     (env : Environment)
@@ -1102,6 +1108,49 @@ private def displayNameForDecl (n : Name) : String :=
   else
     u.toString
 
+private def nativeCheckVacuity
+    (declType : Expr)
+    (localDefNames : Array Name) : MetaM Bool := do
+  let env ← getEnv
+  let defSet : Std.HashSet Name := localDefNames.foldl (init := {}) fun acc n =>
+    match env.find? n with
+    | some (.defnInfo _) => acc.insert n
+    | _ => acc
+  let expandedType ←
+    if defSet.isEmpty then pure declType
+    else Meta.deltaExpand declType fun n => defSet.contains n
+  Meta.forallTelescope expandedType fun xs body => do
+    if isFalseLikeConclusion body || isNotConclusion body then
+      return false
+    let mut hasPropHyp := false
+    for x in xs do
+      let xTy ← Meta.inferType x
+      if ← Meta.isProp xTy then
+        hasPropHyp := true
+    if !hasPropHyp then
+      return false
+    let goalType ← Meta.mkForallFVars xs (mkConst ``False)
+    let tacticSrc := "(intros; first | contradiction | omega | (simp_all; done) | grind)"
+    match Parser.runParserCategory env `tactic tacticSrc "<lean-faith-native-vac>" with
+    | .error _ => return false
+    | .ok tacStx =>
+      withOptions (fun o => o.set `maxHeartbeats (30000 : Nat)) do
+        try
+          let mvar ← Meta.mkFreshExprMVar goalType
+          let termM : Elab.Term.TermElabM Bool := do
+            let goals ← Elab.Tactic.run mvar.mvarId! (Elab.Tactic.evalTactic tacStx)
+            if !goals.isEmpty then
+              return false
+            let proof ← instantiateMVars mvar
+            if proof.hasSorry || proof.hasMVar then
+              return false
+            Meta.check proof
+            return true
+          let (ok, _) ← termM.run {} {}
+          return ok
+        catch _ =>
+          return false
+
 private def inspectDeclaration
     (env : Environment)
     (extraRoots : List Name)
@@ -1110,6 +1159,7 @@ private def inspectDeclaration
     (cinfo : ConstantInfo)
     (autoImplicitVars : Array String := #[])
     (isExample : Bool := false)
+    (dispNameOverride : Option String := none)
     : MetaM (DeclIR × Std.HashMap Name (Array String)) := do
   let kind :=
     if isExample || isSyntheticExampleName name then "example"
@@ -1120,7 +1170,8 @@ private def inspectDeclaration
       | .axiomInfo _ => "axiom"
       | _ => "other"
   let isPriv := isPrivateName name
-  let dispName := displayNameForDecl name
+  let isMacroGen := name.hasMacroScopes
+  let dispName := dispNameOverride.getD (displayNameForDecl name)
   let proofOpt := cinfo.value? (allowOpaque := true)
   let (axioms, axCache1) := collectAxiomsCached env axCache name
   let usesSorry := axioms.contains "sorryAx"
@@ -1138,7 +1189,13 @@ private def inspectDeclaration
   let unusedType := detectUnusedTypeBinders bindersFull concl
   let unusedHyps := detectUnusedProofHyps env bindersFull proofOpt usesSorry
   let hasSupBound := checkHasSupBoundHyp bindersFull
-  let (localDefs, localBodies) ← collectLocalDefs env extraRoots cinfo.type.getUsedConstants
+  let (localDefs, localBodies, localRawNames) ← collectLocalDefs env extraRoots cinfo.type.getUsedConstants
+  let hasHygDef := localRawNames.any (·.hasMacroScopes)
+  let nativeVac ←
+    if hasHygDef || (isMacroGen && !probeTypeVerified) then
+      nativeCheckVacuity cinfo.type localRawNames
+    else
+      pure false
   let (tcb, axCache2) := collectTcbSignals env extraRoots axCache1 name
   let usedConsts := collectUniqueConstants (#[cinfo.type] ++ localBodies)
   let premiseExprs := bindersFull.filterMap fun (_, binfo, dom) =>
@@ -1154,6 +1211,9 @@ private def inspectDeclaration
     declName := dispName
     kind := kind
     isPrivate := isPriv
+    isMacroGenerated := isMacroGen
+    hasHygienicLocalDef := hasHygDef
+    nativeVacuityProved := nativeVac
     usesSorry := usesSorry
     axiomsUsed := axioms
     docstring := docOpt
@@ -1192,15 +1252,41 @@ private def inspectDeclaration
 
 private def isCompilerAuxThmName (name : Name) : Bool :=
   let s := shortNameOf name
-  s == "sizeOf_spec" || s == "inj" || s == "injEq" || s == "noConfusion" ||
-  s == "noConfusionType" || s == "eq_def" || s == "brecOn" || s == "below" ||
-  s == "ibelow" || s == "congr_simp" || s == "congr_eq" || s.startsWith "eq_" ||
-  s == "mk" || s == "rec" || s == "recOn" || s == "casesOn" || s == "ctorIdx" ||
-  s == "toCtorIdx" || s == "elim"
+  let isQualified := match name with | .str .anonymous _ => false | _ => true
+  if s == "sizeOf_spec" || s == "inj" || s == "injEq" || s == "noConfusion" ||
+     s == "noConfusionType" || s == "eq_def" || s == "brecOn" || s == "below" ||
+     s == "ibelow" || s == "congr_simp" || s == "congr_eq" || s == "ctorIdx" ||
+     s == "toCtorIdx" || s == "ctorElim" || s == "ctorElimType" ||
+     s == "mk" || s == "rec" || s == "recOn" || s == "casesOn" || s == "elim" then
+    isQualified
+  else if isQualified && (s.startsWith "eq_" || s.startsWith "match_" || s.startsWith "proof_") then
+    true
+  else
+    false
+
+private def isAutoGeneratedAuxDecl (env : Environment) (name : Name) : Bool :=
+  let u := userVisibleName name
+  if u.isInternal || u.isInternalDetail then
+    true
+  else if env.isProjectionFn name || env.isConstructor name then
+    true
+  else if isAuxRecursor env name || isNoConfusion env name || isRecCore env name ||
+          isMatcherCore env name || isCasesOnRecursor env name then
+    true
+  else
+    isCompilerAuxThmName u
+
+private def isSyntaxMacroBoilerplateType (ty : Expr) : Bool :=
+  match ty.getAppFn with
+  | .const n _ =>
+    n == `Lean.Macro || n == `Lean.ParserDescr || n == `Lean.TrailingParserDescr ||
+    n == `Lean.Elab.Command.CommandElab || n == `Lean.Elab.Term.TermElab ||
+    n == `Lean.Elab.Tactic.Tactic || n == `Lean.Parser.Category
+  | _ => false
 
 private def shouldIncludeDeclM
     (env : Environment)
-    (isFileMode : Bool)
+    (_isFileMode : Bool)
     (declFilter : Option String)
     (exampleNames : Std.HashSet Name)
     (name : Name)
@@ -1208,7 +1294,7 @@ private def shouldIncludeDeclM
     : MetaM Bool := do
   let u := userVisibleName name
   let isEx := exampleNames.contains name || isSyntheticExampleName name
-  if !isEx && (u.isInternal || u.isInternalDetail || env.isProjectionFn name) then
+  if !isEx && isAutoGeneratedAuxDecl env name then
     return false
   let disp := displayNameForDecl name
   match declFilter with
@@ -1217,17 +1303,8 @@ private def shouldIncludeDeclM
   | none =>
     match cinfo with
     | .thmInfo _ =>
-      if isCompilerAuxThmName u then
-        return false
-      else if isFileMode then
-        return (declRangeExt.find? env name).isSome
-      else
-        return true
+      return true
     | .defnInfo _ | .opaqueInfo _ =>
-      if !isEx && isCompilerAuxThmName u then
-        return false
-      if isFileMode && !isEx && (declRangeExt.find? env name).isNone then
-        return false
       if ← Meta.isInstance name then
         return false
       try
@@ -1238,19 +1315,21 @@ private def shouldIncludeDeclM
 
 private def collectFileDefinitionsM
     (env : Environment)
+    (addedConsts : Array Name)
     (exampleNames : Std.HashSet Name)
     : MetaM (Array LocalDefIR) := do
   let mut defs : Array LocalDefIR := #[]
   let mut names : Array (Name × ConstantInfo) := #[]
-  for (n, ci) in env.constants.map₂.toList do
-    let u := userVisibleName n
+  for n in addedConsts do
+    let some ci := env.find? n | continue
     if exampleNames.contains n || isSyntheticExampleName n then continue
-    if u.isInternal || u.isInternalDetail || isCompilerAuxThmName u then continue
-    if (declRangeExt.find? env n).isNone then continue
+    if isAutoGeneratedAuxDecl env n then continue
+    if isSyntaxMacroBoilerplateType ci.type then continue
     match ci with
     | .axiomInfo _ =>
       names := names.push (n, ci)
     | .defnInfo _ | .inductInfo _ | .opaqueInfo _ =>
+      if ← Meta.isInstance n then continue
       let isP ← try Meta.isProp ci.type catch _ => pure false
       if isP then continue
       names := names.push (n, ci)
@@ -1326,6 +1405,7 @@ private def runExtraction
     (extraRoots : List Name)
     (isFileMode : Bool)
     (selected : Array (Name × ConstantInfo))
+    (addedConsts : Array Name := #[])
     (autoImpMap : Std.HashMap Name (Array String) := {})
     (exampleNames : Std.HashSet Name := {})
     : IO (Array DeclIR × Array LocalDefIR) := do
@@ -1338,11 +1418,16 @@ private def runExtraction
   let action : MetaM (Array DeclIR × Array LocalDefIR) := do
     let mut results : Array DeclIR := #[]
     let mut axCache : Std.HashMap Name (Array String) := {}
+    let mut seenDisp : Std.HashMap String Nat := {}
     for (n, ci) in selected do
-      let (ir, nextCache) ← inspectDeclaration env extraRoots axCache n ci (autoImpMap.getD n #[]) (exampleNames.contains n)
+      let baseDisp := displayNameForDecl n
+      let cnt := seenDisp.getD baseDisp 0 + 1
+      seenDisp := seenDisp.insert baseDisp cnt
+      let uniqueDisp := if cnt == 1 then baseDisp else s!"{baseDisp}#{cnt}"
+      let (ir, nextCache) ← inspectDeclaration env extraRoots axCache n ci (autoImpMap.getD n #[]) (exampleNames.contains n) (some uniqueDisp)
       axCache := nextCache
       results := results.push ir
-    let fileDefs ← if isFileMode then collectFileDefinitionsM env exampleNames else pure #[]
+    let fileDefs ← if isFileMode then collectFileDefinitionsM env addedConsts exampleNames else pure #[]
     return (results, fileDefs)
   let (res, _) ← (action.run').toIO coreCtx coreState
   return res
@@ -1352,6 +1437,7 @@ structure CliArgs where
   targets : Array String := #[]
   declFilter : Option String := none
   extraRoots : List Name := []
+  allowMetaExec : Bool := false
 
 private def parseArgs (args : List String) : Except String CliArgs := do
   let rec loop (xs : List String) (st : CliArgs) : Except String CliArgs :=
@@ -1368,6 +1454,7 @@ private def parseArgs (args : List String) : Except String CliArgs := do
     | "--module" :: m :: rest =>
       loop rest { st with mode := "olean", targets := st.targets.push m }
     | "--decl" :: d :: rest => loop rest { st with declFilter := some d }
+    | "--allow-meta-exec" :: rest => loop rest { st with allowMetaExec := true }
     | "--extra-stdlib" :: csv :: rest =>
       let names := (csv.splitOn ",").filterMap fun s =>
         let t := stripWs s
@@ -1467,14 +1554,20 @@ private def sanitizeScopesNoSkipKernelTC (cstate : Elab.Command.State) : Bool ×
 private def blockedAttrNames : List Name :=
   [ `command_elab, `term_elab, `tactic
   , `builtin_command_elab, `builtin_term_elab, `builtin_tactic
-  , `linter
+  , `linter, `app_unexpander, `delab
   ]
+
+private def syntaxContainsEval (stx : Syntax) : Bool :=
+  syntaxContainsKind stx `Lean.Parser.Command.eval ||
+  syntaxContainsKind stx `Lean.Parser.Command.evalBang
 
 private partial def findBlockedMetaExec (stx : Syntax) : Option String :=
   let k := stx.getKind
   if k == `Lean.runCmd then some "run_cmd"
   else if k == `Lean.runMeta then some "run_meta"
+  else if k == `Lean.runElab then some "run_elab"
   else if k == `Lean.Parser.Tactic.runTac then some "run_tac"
+  else if k == `Lean.Parser.Term.elabToSyntax then some "elab_to_syntax"
   else if k == `Lean.Parser.Command.initialize then some "initialize"
   else if k == `Lean.Parser.Command.elab then some "elab"
   else if k == `Lean.Parser.Command.elab_rules then some "elab_rules"
@@ -1492,24 +1585,27 @@ private partial def findBlockedMetaExec (stx : Syntax) : Option String :=
 private def checkExpandedMetaExec
     (cmdCtx : Elab.Command.Context)
     (cstate : Elab.Command.State)
-    (stx : Syntax) : IO (Option String) := do
+    (stx : Syntax)
+    (allowMetaExec : Bool := false) : IO (Option String) := do
   let checkM : Elab.Command.CommandElabM (Option String) := do
     let mut cur := stx
     for _ in [:12] do
       if hasSkipKernelTC cur then
         return some "skipKernelTC(macro)"
-      if let some blocked := findBlockedMetaExec cur then
-        return some blocked
-      if syntaxContainsKind cur `Lean.Parser.Command.eval then
+      if !allowMetaExec then
+        if let some blocked := findBlockedMetaExec cur then
+          return some blocked
+      if syntaxContainsEval cur then
         return some "#eval(macro)"
       match ← Elab.liftMacroM (expandMacro? cur) with
       | some next => cur := next
       | none => return none
     if hasSkipKernelTC cur then
       return some "skipKernelTC(macro)"
-    if let some blocked := findBlockedMetaExec cur then
-      return some blocked
-    if syntaxContainsKind cur `Lean.Parser.Command.eval then
+    if !allowMetaExec then
+      if let some blocked := findBlockedMetaExec cur then
+        return some blocked
+    if syntaxContainsEval cur then
       return some "#eval(macro)"
     return none
   match ← ((checkM.run cmdCtx).run cstate).toBaseIO with
@@ -1531,6 +1627,7 @@ private def withIsolatedIO {α : Type} (x : IO α) : IO α := do
 
 private structure AuditedElabResult where
   commandState : Elab.Command.State
+  addedConsts : Array Name := #[]
   exampleNames : Std.HashSet Name := {}
   kernelTCBypass : Bool := false
   kernelTCBypassLines : Array Nat := #[]
@@ -1543,10 +1640,15 @@ private def processCommandsAudited
     (parserState : Parser.ModuleParserState)
     (initState : Elab.Command.State)
     (captureExamples : Bool := true)
+    (allowMetaExec : Bool := false)
     : IO AuditedElabResult := do
   let mut pstate := parserState
   let mut cstate := { initState with messages := {} }
   let mut allMessages : MessageLog := initState.messages
+  let mut seenConsts : Std.HashSet Name := {}
+  for (n, _) in initState.env.constants.map₂.toList do
+    seenConsts := seenConsts.insert n
+  let mut addedConsts : Array Name := #[]
   let mut exampleNames : Std.HashSet Name := {}
   let mut skipBypass := false
   let mut skipLines : Array Nat := #[]
@@ -1569,12 +1671,12 @@ private def processCommandsAudited
     if Parser.isTerminalCommand stx then
       break
 
-    -- 1. Never execute `#eval` during static/kernel auditing
-    if syntaxContainsKind stx `Lean.Parser.Command.eval then
+    -- 1. Never execute `#eval` or `#eval!` during static/kernel auditing
+    if syntaxContainsEval stx then
       evalSkipped := evalSkipped + 1
       continue
 
-    -- 2. Detect and refuse `set_option debug.skipKernelTC true`
+    -- 2. Detect and refuse `set_option debug.skipKernelTC true` (ALWAYS blocked, even when allowMetaExec=true)
     let mut cmdStxOpt : Option Syntax := some stx
     if hasSkipKernelTC stx then
       skipBypass := true
@@ -1593,13 +1695,16 @@ private def processCommandsAudited
       cancelTk? := none
     }
 
-    -- 2b. Block elaboration-time meta-IO commands (`run_cmd`, `run_meta`, `run_tac`,
+    -- 2b. Block elaboration-time meta-IO commands (`run_cmd`, `run_meta`, `run_elab`, `run_tac`,
     --     `initialize`, `elab`, `elab_rules`, `@[command_elab/term_elab/tactic]`, and macros
-    --     expanding to any of them) BEFORE `elabCommandTopLevel` can execute IO!
+    --     expanding to any of them) unless explicitly permitted via trusted BASE config.
     let blockedOpt ←
-      match findBlockedMetaExec cmdStx with
-      | some b => pure (some b)
-      | none => checkExpandedMetaExec cmdCtx cstate cmdStx
+      if !allowMetaExec then
+        match findBlockedMetaExec cmdStx with
+        | some b => pure (some b)
+        | none => checkExpandedMetaExec cmdCtx cstate cmdStx false
+      else
+        checkExpandedMetaExec cmdCtx cstate cmdStx true
     if let some bKind := blockedOpt then
       if bKind == "#eval(macro)" then
         evalSkipped := evalSkipped + 1
@@ -1677,6 +1782,13 @@ private def processCommandsAudited
         }
         allMessages := allMessages.add errMsg
 
+    -- Record every constant newly added to the elaborated Environment by this command
+    -- (discovers macro-generated theorems/defs/axioms without relying on source syntax ranges)
+    for (n, _) in cstate.env.constants.map₂.toList do
+      if !seenConsts.contains n then
+        seenConsts := seenConsts.insert n
+        addedConsts := addedConsts.push n
+
     -- Guard against macros that programmatically enable `debug.skipKernelTC`
     let (macroSkip, cleanState) := sanitizeScopesNoSkipKernelTC cstate
     if macroSkip then
@@ -1685,6 +1797,7 @@ private def processCommandsAudited
 
   return {
     commandState := { cstate with messages := allMessages }
+    addedConsts := addedConsts
     exampleNames := exampleNames
     kernelTCBypass := skipBypass
     kernelTCBypassLines := skipLines
@@ -1700,6 +1813,7 @@ private def detectAutoImplicitVars
     (headerMsgs : MessageLog)
     (normalEnv : Environment)
     (targetDecls : Array (Name × ConstantInfo))
+    (allowMetaExec : Bool := false)
     : IO (Std.HashMap Name (Array String)) := do
   if !(targetDecls.any fun (_, ci) => exprHasImplicitBinder ci.type) then
     return {}
@@ -1709,7 +1823,7 @@ private def detectAutoImplicitVars
     return {}
   let optsNoAuto := Options.empty.setBool `autoImplicit false
   let s2 ← processCommandsAudited
-    input inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs optsNoAuto) (captureExamples := false)
+    input inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs optsNoAuto) (captureExamples := false) (allowMetaExec := allowMetaExec)
   let mut declRanges : Array (Name × Nat × Nat × Nat × Nat) := #[]
   for (n, _) in targetDecls do
     if let some rng := declRangeExt.find? normalEnv n then
@@ -1758,6 +1872,7 @@ private def extractSingleFileWithCache
     (extraRoots : List Name)
     (envCache : Std.HashMap String Environment)
     (reEnableInit : IO Unit := pure ())
+    (allowMetaExec : Bool := false)
     : IO (ProbeOutput × Option Environment × Std.HashMap String Environment) := do
   let path : System.FilePath := ⟨target⟩
   if !(← path.pathExists) then
@@ -1811,7 +1926,7 @@ private def extractSingleFileWithCache
     }, none, nextEnvCache)
   let baseEnv := baseEnv.setMainModule `LeanFaithTarget
   let s1 ← processCommandsAudited
-    input inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty) (captureExamples := true)
+    input inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty) (captureExamples := true) (allowMetaExec := allowMetaExec)
   if s1.commandState.messages.hasErrors then
     let mut errMsg := "Lean elaboration failed with errors"
     if s1.kernelTCBypass then
@@ -1830,10 +1945,11 @@ private def extractSingleFileWithCache
       metaExecBlocked := s1.metaExecBlocked
     }, none, nextEnvCache)
   let env := s1.commandState.env
-  let candidates := env.constants.map₂.toList.toArray
+  let candidates := s1.addedConsts.filterMap fun n =>
+    (env.find? n).map fun ci => (n, ci)
   let selected ← selectTargetDecls env true declFilter candidates s1.exampleNames
-  let autoImpMap ← detectAutoImplicitVars input inputCtx parserState baseEnv headerMsgs env selected
-  let (irs, fileDefs) ← runExtraction env extraRoots true selected autoImpMap s1.exampleNames
+  let autoImpMap ← detectAutoImplicitVars input inputCtx parserState baseEnv headerMsgs env selected allowMetaExec
+  let (irs, fileDefs) ← runExtraction env extraRoots true selected s1.addedConsts autoImpMap s1.exampleNames
   return ({
     schemaVersion := "0.2"
     leanVersion := Lean.versionString
@@ -1852,8 +1968,9 @@ private def extractSingleFileWithCache
 private def extractSingleFile
     (target : String)
     (declFilter : Option String)
-    (extraRoots : List Name) : IO ProbeOutput := do
-  let (out, _, _) ← extractSingleFileWithCache target declFilter extraRoots {}
+    (extraRoots : List Name)
+    (allowMetaExec : Bool := false) : IO ProbeOutput := do
+  let (out, _, _) ← extractSingleFileWithCache target declFilter extraRoots {} (pure ()) allowMetaExec
   return out
 
 private structure SnippetExecOut where
@@ -1902,6 +2019,7 @@ private def runSnippetWithEnvCache
     (envCache : Std.HashMap String Environment)
     (fileName : String := "<lean-faith-snippet>")
     (reEnableInit : IO Unit := pure ())
+    (allowMetaExec : Bool := false)
     : IO (SnippetExecOut × Std.HashMap String Environment) := do
   let inputCtx := Parser.mkInputContext code fileName
   let (header, parserState, headerMsgs) ← Parser.parseHeader inputCtx
@@ -1928,7 +2046,7 @@ private def runSnippetWithEnvCache
     return ({ ok := false, returncode := 1, stdout := outStr, stderr := errStr, cacheHit := hit }, nextEnvCache)
   let baseEnv := baseEnv.setMainModule `LeanFaithTarget
   let res ← processCommandsAudited
-    code inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty) (captureExamples := false)
+    code inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty) (captureExamples := false) (allowMetaExec := allowMetaExec)
   let (hasErr, outStr, errStr) ← formatMessageLog res.commandState.messages
   return ({
     ok := !hasErr
@@ -1966,6 +2084,16 @@ private def parseExtraRootsField (j : Json) : List Name :=
       | .str s => let t := stripWs s; if t.isEmpty then none else some t.toName
       | _ => none
   | _ => []
+
+private def parseBoolField (j : Json) (k : String) (defaultVal : Bool := false) : Bool :=
+  match j.getObjVal? k with
+  | .ok (.bool b) => b
+  | _ => defaultVal
+
+private def taggedFileKey (fileKey : String) (allowMetaExec : Bool) : String :=
+  if fileKey.isEmpty then ""
+  else if allowMetaExec then fileKey ++ "|meta=1"
+  else fileKey ++ "|meta=0"
 
 private def writeProtoFrame
     (protoOut : IO.FS.Stream)
@@ -2016,26 +2144,30 @@ private def runWorkerLoop (reEnableInit : IO Unit := pure ()) : IO UInt32 := do
             let fileKey := (parseOptStrField req "fileKey").getD ""
             let declFilter := parseOptStrField req "decl"
             let extraRoots := parseExtraRootsField req
+            let allowMeta := parseBoolField req "allowMetaExec" false
+            let effKey := taggedFileKey fileKey allowMeta
             let (out, envOpt, nextEnvCache) ← withIsolatedIO do
-              extractSingleFileWithCache target declFilter extraRoots envCache reEnableInit
+              extractSingleFileWithCache target declFilter extraRoots envCache reEnableInit allowMeta
             envCache := nextEnvCache
             if let some fenv := envOpt then
-              fileEnvCache := insertFileEnv fileEnvCache fileKey fenv
+              fileEnvCache := insertFileEnv fileEnvCache effKey fenv
             pure (toJson out)
           else if op == "batch" then
             let declFilter := parseOptStrField req "decl"
             let extraRoots := parseExtraRootsField req
+            let allowMeta := parseBoolField req "allowMetaExec" false
             let mut results : Array ProbeOutput := #[]
             match req.getObjVal? "files" with
             | .ok (.arr items) =>
               for item in items do
                 let target := (parseOptStrField item "file").getD ""
                 let fileKey := (parseOptStrField item "fileKey").getD ""
+                let effKey := taggedFileKey fileKey allowMeta
                 let (out, envOpt, nextEnvCache) ← withIsolatedIO do
-                  extractSingleFileWithCache target declFilter extraRoots envCache reEnableInit
+                  extractSingleFileWithCache target declFilter extraRoots envCache reEnableInit allowMeta
                 envCache := nextEnvCache
                 if let some fenv := envOpt then
-                  fileEnvCache := insertFileEnv fileEnvCache fileKey fenv
+                  fileEnvCache := insertFileEnv fileEnvCache effKey fenv
                 results := results.push out
             | _ => pure ()
             let batchOut : BatchProbeOutput := {
@@ -2049,18 +2181,20 @@ private def runWorkerLoop (reEnableInit : IO Unit := pure ()) : IO UInt32 := do
             let target := (parseOptStrField req "file").getD ""
             let fileKey := (parseOptStrField req "fileKey").getD ""
             let code := (parseOptStrField req "code").getD ""
-            match lookupFileEnv fileEnvCache fileKey with
+            let allowMeta := parseBoolField req "allowMetaExec" false
+            let effKey := taggedFileKey fileKey allowMeta
+            match lookupFileEnv fileEnvCache effKey with
             | some fenv =>
               let res ← withIsolatedIO do
                 runProbeOnEnv fenv code "<lean-faith-probe>" true
               pure (toJson res)
             | none =>
               let (out, envOpt, nextEnvCache) ← withIsolatedIO do
-                extractSingleFileWithCache target none [] envCache reEnableInit
+                extractSingleFileWithCache target none [] envCache reEnableInit allowMeta
               envCache := nextEnvCache
               match envOpt with
               | some fenv =>
-                fileEnvCache := insertFileEnv fileEnvCache fileKey fenv
+                fileEnvCache := insertFileEnv fileEnvCache effKey fenv
                 let res ← withIsolatedIO do
                   runProbeOnEnv fenv code "<lean-faith-probe>" false
                 pure (toJson res)
@@ -2076,8 +2210,9 @@ private def runWorkerLoop (reEnableInit : IO Unit := pure ()) : IO UInt32 := do
                 pure (toJson res)
           else if op == "snippet" then
             let code := (parseOptStrField req "code").getD ""
+            let allowMeta := parseBoolField req "allowMetaExec" false
             let (res, nextEnvCache) ← withIsolatedIO do
-              runSnippetWithEnvCache code envCache "<lean-faith-snippet>" reEnableInit
+              runSnippetWithEnvCache code envCache "<lean-faith-snippet>" reEnableInit allowMeta
             envCache := nextEnvCache
             pure (toJson res)
           else
@@ -2116,7 +2251,7 @@ def main (args : List String) : IO UInt32 := do
         let mut envCache : Std.HashMap String Environment := {}
         for target in cfg.targets do
           let (res, _, nextCache) ← withIsolatedIO do
-            extractSingleFileWithCache target cfg.declFilter cfg.extraRoots envCache reEnableInit
+            extractSingleFileWithCache target cfg.declFilter cfg.extraRoots envCache reEnableInit cfg.allowMetaExec
           envCache := nextCache
           results := results.push res
         protoOut.putStrLn (toJson ({
@@ -2130,7 +2265,7 @@ def main (args : List String) : IO UInt32 := do
       else if cfg.mode == "file" then
         let target := cfg.targets[0]!
         let res ← withIsolatedIO do
-          extractSingleFile target cfg.declFilter cfg.extraRoots
+          extractSingleFile target cfg.declFilter cfg.extraRoots cfg.allowMetaExec
         protoOut.putStrLn (toJson res).compress
         protoOut.flush
         return if res.ok then 0 else 2
@@ -2156,7 +2291,7 @@ def main (args : List String) : IO UInt32 := do
           if let some ci := env.find? n then
             candidates := candidates.push (n, ci)
         let selected ← selectTargetDecls env false cfg.declFilter candidates {}
-        let (irs, _) ← runExtraction env cfg.extraRoots false selected {} {}
+        let (irs, _) ← runExtraction env cfg.extraRoots false selected #[] {} {}
         emitJson {
           schemaVersion := "0.2"
           leanVersion := Lean.versionString

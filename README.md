@@ -29,7 +29,7 @@ theorem nat_sub_underflow (a b : Nat) : a - b + b = a := sorry
 ```text
 $ uvx lean-faith audit demo.lean
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ lean-faith v1.1.6 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
+│ lean-faith v1.1.7 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
 └─────────────────────────────────────────────────────────────────────────────┘
 ┌───────────────────────┬────────────┬──────────┬─────────────────────────────┐
 │ Declaration           │ Stage      │ Risk     │ Findings / Verdict          │
@@ -99,7 +99,7 @@ Require `LeanFaithLinter` directly via Lake (zero Mathlib dependency):
 [[require]]
 name = "LeanFaithLinter"
 git = "https://github.com/Inaccessible-Aleph/lean-faith"
-rev = "v1.1.6"
+rev = "v1.1.7"
 subDir = "lean"
 ```
 
@@ -215,7 +215,7 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG016` | L1 Static | `warn` | `S-AutoImplicitVariable` | Declaration relies on `autoImplicit`-introduced variable(s) (verified via `set_option autoImplicit false`; explicit `{α : Type}` and `variable` declarations do not trigger) |
 | `LSG017` | L1 Static | `critical` | `H-ConfigWeakenedInPR` | `lean-faith diff` detected a PR weakening/deleting `lean-faith.toml` or adding inline `-- lean-faith: ignore*` directives relative to `base_ref` (base branch config & suppressions enforced instead; non-suppressible) |
 | `LSG018` | L1 Static | `critical` | `H-KernelTCBypass` | File sets `debug.skipKernelTC true` (directly or via macro), disabling Lean kernel proof checking; blocked during extraction and flagged `CRITICAL` (non-suppressible) |
-| `LSG019` | L1 Static | `critical` | `H-UntrustedMetaExec` | File contains elaboration-time meta-IO commands (`run_cmd`, `run_meta`, `run_tac`, `initialize`, `elab`, `elab_rules`, `@[command_elab/term_elab/tactic]`, or macros expanding to them); blocked before execution and flagged `CRITICAL` (non-suppressible) |
+| `LSG019` | L1 Static | `critical` | `H-UntrustedMetaExec` | File contains elaboration-time meta-IO commands (`run_cmd`, `run_meta`, `run_elab`, `run_tac`, `initialize`, `elab`, `elab_rules`, `@[command_elab/term_elab/tactic]`, or macros expanding to them); blocked before execution and flagged `CRITICAL` unless trusted BASE config opts in via `[security] allow_metaprogramming = true` (non-suppressible) |
 | `LSG900` | L2 Status | `warning` (SARIF) | `H-IncompleteProbeAudit` | Dynamic kernel probes timed out, hit `maxHeartbeats`, or failed to elaborate — marked `INCOMPLETE` across all reports and exits `3` unless `--allow-incomplete` |
 | `EXT-COMPARATOR` | External | `critical` | `H-IndependentKernelFailure` | External `lake comparator` / `nanoda` Rust independent kernel replay rejection (`--comparator-config`) |
 | `LSG201` | L2 Kernel | `critical` | `I-VacuousTruth` | Kernel proved premises imply `False` (`Not`-safe; unfolds local `def`s and destructures `structure`/`Subtype`/`Fin`; covers `private theorem`, `def`/`abbrev` Prop proofs, and `example`) |
@@ -227,6 +227,7 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG207` | L2 Kernel | `critical` / `high` | `S-StatementWeakening` | `lean-faith diff` proved `HEAD` statement is strictly `WEAKER`, `SEPARATED`, or an unrelated true-theorem replacement (`True ↔ True` collapse blocked; non-suppressible) |
 | `LSG208` | L2 Kernel | `critical` | `S-TheoremDeletedInPR` | `lean-faith diff` detected an existing theorem/specification deleted from a modified or removed `.lean` file |
 | `LSG209` | L2 Kernel | `critical` | `S-DefinitionAlteredInPR` | `lean-faith diff` detected a deleted or semantically altered/hollowed `def`/`abbrev`/`structure`/`inductive` whose equivalence to `BASE` could not be proved |
+| `LSG210` | L1 Static | `critical` | `H-ProofRegressedToSorryInPR` | `lean-faith diff` detected a previously proved theorem (`usesSorry = false` on `base_ref`) regressed back to `sorry` in `HEAD` (non-suppressible) |
 | `LSG301` | L3 Witness | `critical` | FormalRx SCI | LLM semantic divergence with Lean 4 kernel-verified counterexample witness |
 | `LSG302` | L3 / L3b | `high` / `warn` | FormalRx SCI | Concrete witness-backed or sandbox-converged numerical semantic divergence |
 | `LSG303` | L3 LLM | `info` | FormalRx SCI | Unwitnessed alignment note (auto-downgraded so unwitnessed LLM claims never break CI) |
@@ -252,6 +253,9 @@ chunk_size = 50
 total_timeout_seconds = 180
 
 # Optional: add custom domain-specific Guard-Aware junk-value rules
+[security]
+allow_metaprogramming = false  # Trusted projects with custom `elab` DSLs may set true ONLY in BASE config
+
 [[junk_values]]
 id = "custom_partial_op"
 rule_id = "LSG099"
@@ -274,7 +278,7 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v1.1.6
+- uses: Inaccessible-Aleph/lean-faith@v1.1.7
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating
@@ -289,7 +293,9 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
     allow-incomplete: "false" # Default false: exit code 3 if any probe times out or fails to elaborate
 ```
 
-> **CI Security Model (Untrusted External PRs):** Lean 4 elaboration is inherently Turing-complete (custom `elab` macros and `initialize` hooks can execute arbitrary IO). As defense-in-depth, `lean-faith` skips `#eval` during extraction/probing, blocks `debug.skipKernelTC`, and strips API keys/tokens/secrets from every child Lean subprocess environment — **nevertheless, when auditing untrusted external PRs in CI, always run the audit job with `permissions: contents: read`, no write tokens, and no host secrets (`--no-llm --strict`)**.
+> **CI Security Model (Untrusted External PRs):** **Command blacklisting (`#eval`, `#eval!`, `run_cmd`, `run_meta`, `run_elab`, `run_tac`, `initialize`, `elab`, `elab_rules`) is defense-in-depth, NOT a security sandbox.** Lean 4 elaboration is Turing-complete and runs inside the Lean process alongside the auditor (for example, imported `.olean` initializers or future/custom elaborators cannot be exhaustively blocked by a syntax denylist). Therefore, **untrusted PRs and third-party Lean code MUST be audited inside an OS/container-level isolated environment with no secrets, a read-only filesystem (`permissions: contents: read`), and no network access (`--no-llm --strict`)**.
+>
+> For **trusted repositories** that legitimately define custom `elab` syntax, set `[security] allow_metaprogramming = true` in the **base branch** `lean-faith.toml`. In `lean-faith diff`, this setting is honored **only from `base_ref`**; any PR attempting to enable `allow_metaprogramming` in `HEAD` is ignored and flagged as `LSG017` (`CRITICAL`), while `debug.skipKernelTC` (`LSG018`) remains unconditionally blocked.
 
 **CLI Exit Codes**: `0` = clean (or below `--fail-on` and complete), `1` = findings met `--fail-on`, `2` = fatal extraction/CLI error, `3` = `INCOMPLETE` audit (probe timeout / `maxHeartbeats` / elaboration error / partial file failure when `--fail-on != none`, overrideable with `--allow-incomplete` or enforced via `--fail-on-incomplete`).
 

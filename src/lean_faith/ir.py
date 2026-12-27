@@ -100,6 +100,9 @@ class DeclIR(BaseModel):
     declName: str
     kind: str
     isPrivate: bool = False
+    isMacroGenerated: bool = False
+    hasHygienicLocalDef: bool = False
+    nativeVacuityProved: bool = False
     usesSorry: bool = False
     axiomsUsed: list[str] = Field(default_factory=list)
     docstring: str | None = None
@@ -272,7 +275,7 @@ class DeclAuditResult(BaseModel):
 
 class AuditReport(BaseModel):
     tool: str = "lean-faith"
-    version: str = "1.1.6"
+    version: str = "1.1.7"
     lean_version: str = ""
     target: str
     results: list[DeclAuditResult] = Field(default_factory=list)
@@ -305,6 +308,33 @@ class AuditReport(BaseModel):
 
 def _normalize_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
+
+
+_FOUNDATIONAL_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
+
+def compute_trust_digest(decl: DeclIR) -> str:
+    """Compute a proof-trust digest covering `sorry`, non-foundational axioms, and TCB signals.
+
+    Separate from `compute_fingerprint` (which is proof-body-immune for LLM caching) so
+    `lean-faith diff` ALWAYS re-audits a theorem whose proof regressed to `sorry`, a custom
+    `axiom`, `native_decide`, or `@[csimp]`/`@[implemented_by]` without changing its signature,
+    while benign proof refactors that only differ in foundational axioms (`propext`/
+    `Classical.choice`/`Quot.sound`) remain skipped.
+    """
+    non_foundational = sorted(ax for ax in decl.axiomsUsed if ax not in _FOUNDATIONAL_AXIOMS)
+    payload = {
+        "uses_sorry": decl.usesSorry,
+        "non_foundational_axioms": non_foundational,
+        "untrusted_axioms": sorted(decl.astSignals.untrustedAxioms),
+        "csimp": sorted(decl.astSignals.csimpDecls),
+        "implemented_by": sorted(decl.astSignals.implementedByDecls),
+        "local_extern": sorted(decl.astSignals.localExternDecls),
+        "unsafe": sorted(decl.astSignals.unsafeDecls),
+        "smuggled": sorted(decl.astSignals.csimpSmuggledAxioms),
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return "trust:" + hashlib.sha256(encoded).hexdigest()
 
 
 def compute_fingerprint(

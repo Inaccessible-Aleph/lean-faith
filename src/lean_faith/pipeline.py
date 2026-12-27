@@ -48,6 +48,7 @@ from lean_faith.ir import (
     SCIDimension,
     Severity,
     compute_fingerprint,
+    compute_trust_digest,
 )
 from lean_faith.lean_runner import extract_file_ir, extract_files_batch, find_lake_root
 from lean_faith.llm_auditor import run_llm_audit
@@ -93,7 +94,7 @@ class AuditConfig:
     strict: bool = False
 
 
-_NON_SUPPRESSIBLE_RULES = frozenset({"LSG017", "LSG018", "LSG019", "LSG207", "LSG208", "LSG209"})
+_NON_SUPPRESSIBLE_RULES = frozenset({"LSG017", "LSG018", "LSG019", "LSG207", "LSG208", "LSG209", "LSG210"})
 
 
 def _make_kernel_tc_bypass_finding(lines: list[int], file_path: Path) -> Finding:
@@ -364,6 +365,7 @@ def _audit_extracted_file(
             head_source=source_text,
             file_path=file_path,
             timeout_s=probe_timeout,
+            allow_meta_exec=project_cfg.allow_metaprogramming,
         )
         for status, dname, evidence in def_issues:
             is_del = status == "DELETED"
@@ -409,9 +411,14 @@ def _audit_extracted_file(
             inline_spec_text=cfg.inline_spec,
         )
         fp = compute_fingerprint(decl, spec_text=spec_text)
+        base_d = base_decls.get(decl.declName) if base_decls else None
+        trust_changed = (
+            base_d is not None and compute_trust_digest(decl) != compute_trust_digest(base_d)
+        )
         if (
             base_fingerprints is not None
             and base_fingerprints.get(decl.declName) == fp
+            and not trust_changed
             and not probe.kernelTCBypass
             and not probe.metaExecBlocked
         ):
@@ -454,6 +461,7 @@ def _audit_extracted_file(
             enable_plausible=plausible_on,
             chunk_size=probe_chunk_size,
             total_timeout_s=probe_total_timeout,
+            allow_meta_exec=project_cfg.allow_metaprogramming,
         )
     else:
         batch_probes = {
@@ -469,6 +477,30 @@ def _audit_extracted_file(
             findings.append(_make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path))
         if probe.metaExecBlocked:
             findings.append(_make_meta_exec_blocked_finding(probe.metaExecBlocked, file_path))
+        # Diff-mode proof regression guard: previously proved theorem regressed back to `sorry`
+        if (
+            is_diff_mode
+            and base_decls
+            and decl.declName in base_decls
+            and not base_decls[decl.declName].usesSorry
+            and decl.usesSorry
+        ):
+            findings.append(
+                Finding(
+                    rule_id="LSG210",
+                    layer="L1-static",
+                    severity=Severity.CRITICAL,
+                    sci_dimension=SCIDimension.HYGIENE,
+                    sci_category="H-ProofRegressedToSorryInPR",
+                    title="Previously proved theorem regressed to `sorry` in PR",
+                    detail=(
+                        f"Declaration `{decl.declName}` had a complete proof on the base branch "
+                        "(no `sorryAx`), but HEAD introduces `sorry`. Non-suppressible in diff mode."
+                    ),
+                    evidence=f"{decl.declName}: BASE usesSorry=False -> HEAD usesSorry=True",
+                    machine_verified=True,
+                )
+            )
         findings.extend(
             evaluate_static_rules(
                 decl,
@@ -499,6 +531,7 @@ def _audit_extracted_file(
                     head_source=source_text,
                     file_path=file_path,
                     timeout_s=probe_timeout,
+                    allow_meta_exec=project_cfg.allow_metaprogramming,
                 )
             elif base_types and decl.declName in base_types:
                 diff_eq = check_statement_equivalence(
@@ -763,6 +796,7 @@ def _audit_joint_roots(
             enable_plausible=plausible_on,
             chunk_size=probe_chunk_size,
             total_timeout_s=probe_total_timeout,
+            allow_meta_exec=project_cfg.allow_metaprogramming,
         )
         agg_inc_probes: list[str] = []
         agg_inc_reasons: list[str] = []
@@ -894,6 +928,7 @@ def audit_file(file_path: Path, cfg: AuditConfig) -> AuditReport:
         decl_name=None if cfg.roots else cfg.decl_name,
         extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
         timeout_s=cfg.extract_timeout_s,
+        allow_meta_exec=project_cfg.allow_metaprogramming,
     )
     report = AuditReport(lean_version=probe.leanVersion, target=str(file_path))
     cache = VerdictCache(cfg.cache_dir) if (cfg.run_llm and cfg.use_cache) else None
@@ -957,6 +992,7 @@ def audit_path(target_path: Path, cfg: AuditConfig) -> AuditReport:
         decl_name=cfg.decl_name,
         extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
         timeout_s=max(cfg.extract_timeout_s, 180.0),
+        allow_meta_exec=project_cfg.allow_metaprogramming,
     )
     cache = VerdictCache(cfg.cache_dir) if (cfg.run_llm and cfg.use_cache) else None
     block_cache: dict[Path, list[DeclBlock]] = {}
@@ -1139,6 +1175,7 @@ def _extract_base_snapshots(
             created_tmps,
             extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
             timeout_s=max(cfg.extract_timeout_s, 180.0),
+            allow_meta_exec=project_cfg.allow_metaprogramming,
         )
         fps_out: dict[Path, dict[str, str]] = {}
         types_out: dict[Path, dict[str, str]] = {}
@@ -1287,6 +1324,7 @@ def audit_git_diff(base_ref: str, repo_dir: Path, cfg: AuditConfig) -> AuditRepo
             decl_name=cfg.decl_name,
             extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
             timeout_s=max(cfg.extract_timeout_s, 180.0),
+            allow_meta_exec=project_cfg.allow_metaprogramming,
         )
         if changed
         else {}
