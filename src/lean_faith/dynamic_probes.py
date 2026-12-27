@@ -469,10 +469,18 @@ def _is_potentially_uninhabited_binder(b, struct_map: dict[str, list[str]], loca
     return bool(ty.startswith("{") and "//" in ty)
 
 
-def _build_vacuity_destructure_prefix(decl: DeclIR) -> tuple[str, bool]:
-    """Build Lean core tactic steps to unfold local defs and expose structure/Subtype/Fin fields.
+def _build_vacuity_local_branches(decl: DeclIR) -> tuple[list[str], bool]:
+    """Build multi-stage Lean core tactic branches to catch vacuity behind local `def`/structures.
 
-    Returns `(tactic_prefix, has_local_defs_or_structs)`.
+    Stage 1 (pure unfold): unfolds local `def`s without running `cases` on `Prop` hypotheses
+      (avoiding splitting `Nat.le` into 2 subgoals or failing after 0-goal `Eq` elimination).
+    Stage 2 (unfold + `<;>` destructuring): exposes `structure` (up to 2 levels), `Subtype`,
+      `Fin`, `Empty`, type-alias `def` binders (`def BadType := { n : Nat // ... }`), `∃`, `Or`,
+      and local inductive Props, chaining via `<;>` so both 0-goal closures and multi-subgoal
+      splits succeed cleanly!
+    Stage 3 (pattern-matching / recursive `def` case split): when local `def`s exist and a
+      `Nat`/`Bool`/`Option`/`List` value binder is present, splits on the first such binder to
+      expose recursive/match definitions (e.g. `alwaysPos n = 0`).
     """
     unfold_names = _local_def_unfold_names(decl)
     struct_map = _local_struct_map(decl)
@@ -482,12 +490,15 @@ def _build_vacuity_destructure_prefix(decl: DeclIR) -> tuple[str, bool]:
         if ld.kind in ("structure", "inductive", "def")
         for nm in (ld.name, ld.name.split(".")[-1])
     }
+    ulist = ", ".join(unfold_names)
+    close_core = "(first | done | contradiction | omega | (simp_all; done) | grind)"
 
-    steps: list[str] = []
+    branches: list[str] = []
     if unfold_names:
-        ulist = ", ".join(unfold_names)
-        steps.append(f"(try dsimp only [{ulist}] at *)")
-        steps.append(f"(try simp only [{ulist}] at *)")
+        # Stage 1: pure unfold without destructive `cases` (catches `two_defs`, `val_fn_eq`, `def_with_or`, etc.)
+        branches.append(
+            f"(exfalso; (try dsimp only [{ulist}] at *); (try simp only [{ulist}] at *); {close_core}; done)"
+        )
 
     # Map field name -> nested structure fields (for 2-level nested structure projections like `o.inner.h1`)
     struct_field_types: dict[tuple[str, str], str] = {}
@@ -499,7 +510,6 @@ def _build_vacuity_destructure_prefix(decl: DeclIR) -> tuple[str, bool]:
                     continue
                 fname, fty = seg.split(":", 1)
                 fname = fname.strip()
-                # Field projection type is `StructName → FieldType`
                 parts = fty.split("→")
                 ret_ty = parts[-1].strip() if parts else fty.strip()
                 ret_head = _binder_head_name(ret_ty)
@@ -507,44 +517,85 @@ def _build_vacuity_destructure_prefix(decl: DeclIR) -> tuple[str, bool]:
                     struct_field_types[(ld.name, fname)] = ret_head
                     struct_field_types[(ld.name.split(".")[-1], fname)] = ret_head
 
+    destruct_steps: list[str] = []
     destructured_any = bool(unfold_names)
+    if unfold_names:
+        destruct_steps.append(f"(try dsimp only [{ulist}] at *)")
+        destruct_steps.append(f"(try simp only [{ulist}] at *)")
+
+    val_case_binders: list[str] = []
+    prop_case_binders: list[str] = []
+    split_candidate_var: str | None = None
+
+    def _emit_struct_projs(expr_prefix: str, sname: str, depth: int, budget: list[int]) -> None:
+        if depth <= 0 or budget[0] <= 0 or sname not in struct_map:
+            return
+        for f in struct_map[sname][:12]:
+            if budget[0] <= 0:
+                return
+            proj_expr = f"{expr_prefix}.{f}"
+            destruct_steps.append(f"(try have := {proj_expr})")
+            budget[0] -= 1
+            nested_s = struct_field_types.get((sname, f))
+            if nested_s and nested_s in struct_map:
+                _emit_struct_projs(proj_expr, nested_s, depth - 1, budget)
+
     for b in decl.binders:
         if b.isInstance or not _is_valid_lean_ident(b.name):
             continue
         ty = _strip_outer_parens(b.prettyType)
         head = _binder_head_name(ty)
-        if head in struct_map:
-            destructured_any = True
-            for f in struct_map[head][:12]:
-                steps.append(f"(try have := {b.name}.{f})")
-                nested_s = struct_field_types.get((head, f))
-                if nested_s and nested_s in struct_map:
-                    for nf in struct_map[nested_s][:8]:
-                        steps.append(f"(try have := {b.name}.{f}.{nf})")
-            steps.append(f"(try cases {b.name})")
-        elif head in ("Empty", "PEmpty"):
-            destructured_any = True
-            steps.append(f"(try cases {b.name})")
-        elif head == "Fin":
-            destructured_any = True
-            steps.append(f"(try have := {b.name}.isLt)")
-        elif head == "Subtype" or (ty.startswith("{") and "//" in ty):
-            destructured_any = True
-            steps.append(f"(try have := {b.name}.property)")
-            steps.append(f"(try cases {b.name})")
-        elif b.isProp and (ty.startswith("∃") or head == "Exists"):
-            if any(sn in ty for sn in struct_map):
+        if not b.isProp:
+            if head in struct_map:
                 destructured_any = True
-                steps.append(f"(try (cases {b.name} with | intro _lf_w _lf_hw => (try cases _lf_w)))")
-        elif b.isProp and head in local_type_names:
-            destructured_any = True
-            steps.append(f"(try cases {b.name})")
+                _emit_struct_projs(b.name, head, depth=5, budget=[24])
+                val_case_binders.append(b.name)
+            elif head in ("Empty", "PEmpty"):
+                destructured_any = True
+                val_case_binders.append(b.name)
+            elif head == "Fin":
+                destructured_any = True
+                destruct_steps.append(f"(try have := {b.name}.isLt)")
+                val_case_binders.append(b.name)
+            elif head == "Subtype" or (ty.startswith("{") and "//" in ty):
+                destructured_any = True
+                destruct_steps.append(f"(try have := {b.name}.property)")
+                val_case_binders.append(b.name)
+            elif head in local_type_names:
+                # Type-alias `def` (e.g. `def BadType := { n : Nat // ... }`, `def BadFin := Fin 0`, `def BoxAlias := Box`)
+                destructured_any = True
+                val_case_binders.append(b.name)
+            elif split_candidate_var is None and head in ("Nat", "ℕ", "Bool", "Option", "List"):
+                split_candidate_var = b.name
+        else:
+            if ty.startswith("∃") or head == "Exists":
+                destructured_any = True
+                destruct_steps.append(
+                    f"(try (cases {b.name} with | intro _lf_w _lf_hw => (try cases _lf_w)))"
+                )
+            elif head in local_type_names or "∨" in ty:
+                destructured_any = True
+                prop_case_binders.append(b.name)
 
-    if unfold_names and any("have :=" in s or "cases " in s for s in steps):
-        ulist = ", ".join(unfold_names)
-        steps.append(f"(try simp only [{ulist}] at *)")
+    if val_case_binders or prop_case_binders or len(destruct_steps) > (2 if unfold_names else 0):
+        # Stage 2: unfold + destructure with `<;>` so 0-goal closures and multi-branch splits BOTH succeed!
+        chain_parts: list[str] = list(destruct_steps)
+        for vb in val_case_binders[:4]:
+            chain_parts.append(f"(try cases {vb})")
+        for pb in prop_case_binders[:3]:
+            chain_parts.append(f"(try cases {pb})")
+        if unfold_names:
+            chain_parts.append(f"(try simp only [{ulist}] at *)")
+        chain_parts.append(close_core)
+        branches.append(f"(exfalso; {' <;> '.join(chain_parts)}; done)")
 
-    return ("; ".join(steps) + "; " if steps else ""), destructured_any
+    if unfold_names and split_candidate_var is not None:
+        # Stage 3: case-split on first Nat/Bool/Option/List binder to unfold pattern-matching / recursive `def`s
+        branches.append(
+            f"(exfalso; cases {split_candidate_var} <;> (try simp only [{ulist}] at *) <;> {close_core}; done)"
+        )
+
+    return branches, destructured_any
 
 
 def _make_vacuity_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
@@ -568,7 +619,7 @@ def _make_vacuity_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
     probe_name = f"_lf_vac_{idx}_{_sanitize_ident(decl.declName)}"
     open_prefix = _extract_module_open_prefix(decl.declName)
     has_open_val = any(not b.isProp and not b.isInstance for b in decl.binders)
-    unfold_prefix, has_local = _build_vacuity_destructure_prefix(decl)
+    local_branches, has_local = _build_vacuity_local_branches(decl)
     arith_only = (
         bool(prop_binders)
         and not has_local
@@ -578,17 +629,12 @@ def _make_vacuity_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
             for b in prop_binders
         )
     )
-    local_branch = (
-        f"(exfalso; {unfold_prefix}(first | contradiction | omega | (simp_all; done) | grind); done)"
-        if unfold_prefix
-        else ""
-    )
     if not has_open_val:
         named_props = [b.name for b in prop_binders if _is_valid_lean_ident(b.name)]
         dec_branch = f"(exfalso; revert {' '.join(named_props)}; decide)" if named_props else "(exfalso; decide)"
         parts = ["contradiction", "(exfalso; omega)", dec_branch, "(exfalso; simp_all; done)"]
-        if local_branch:
-            parts.append(local_branch)
+        if local_branches:
+            parts.extend(local_branches)
         else:
             parts.append("grind")
         parts.append("sorry")
@@ -597,8 +643,8 @@ def _make_vacuity_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
         tactic = "first | contradiction | (exfalso; omega) | (exfalso; simp_all; done) | sorry"
     else:
         parts = ["contradiction", "(exfalso; omega)", "(exfalso; simp_all; done)"]
-        if local_branch:
-            parts.append(local_branch)
+        if local_branches:
+            parts.extend(local_branches)
         else:
             parts.append("grind")
         parts.append("sorry")

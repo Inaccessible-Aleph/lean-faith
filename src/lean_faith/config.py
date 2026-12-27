@@ -126,8 +126,14 @@ def detect_config_weakening(base_cfg: ProjectConfig, head_cfg: ProjectConfig) ->
                 downgraded.append(f"{rid} -> {head_sev.value}")
         elif head_sev.rank() < base_sev.rank():
             downgraded.append(f"{rid}: {base_sev.value} -> {head_sev.value}")
+    for rid, base_sev in sorted(base_cfg.severity_overrides.items()):
+        if rid not in head_cfg.severity_overrides and base_sev in (Severity.HIGH, Severity.CRITICAL):
+            downgraded.append(f"removed {rid} = {base_sev.value}")
     if downgraded:
         reasons.append(f"severity downgrades: {', '.join(downgraded)}")
+
+    if base_cfg.custom_junk_rules and len(head_cfg.custom_junk_rules) < len(base_cfg.custom_junk_rules):
+        reasons.append("removed custom junk_values rules")
 
     if base_cfg.enable_plausible and not head_cfg.enable_plausible:
         reasons.append("disabled probes.enable_plausible")
@@ -184,6 +190,30 @@ class FileSuppressions:
             k.endswith("." + short) for k in self.decl_rules
         )
         return not has_qualified and (short in self.decl_all or rid in self.decl_rules.get(short, set()))
+
+
+def detect_inline_suppression_weakening(
+    base_sup: FileSuppressions,
+    head_sup: FileSuppressions,
+) -> list[str]:
+    """Return human-readable descriptions of any inline `-- lean-faith: ignore*` directives added in HEAD."""
+    reasons: list[str] = []
+    if head_sup.file_all and not base_sup.file_all:
+        reasons.append("added `-- lean-faith: ignore-file` (all rules)")
+    new_file_rules = sorted(head_sup.file_rules - base_sup.file_rules)
+    if new_file_rules and not base_sup.file_all:
+        reasons.append(f"added file-level ignore for: {', '.join(new_file_rules)}")
+    new_decl_all = sorted(head_sup.decl_all - base_sup.decl_all)
+    if new_decl_all and not base_sup.file_all:
+        reasons.append(f"added declaration-level ignore-all on: {', '.join(new_decl_all)}")
+    for dname, h_rules in sorted(head_sup.decl_rules.items()):
+        if base_sup.file_all or dname in base_sup.decl_all:
+            continue
+        b_rules = base_sup.decl_rules.get(dname, set()) | base_sup.file_rules
+        added = sorted(h_rules - b_rules)
+        if added:
+            reasons.append(f"added inline ignore on `{dname}` for: {', '.join(added)}")
+    return reasons
 
 
 def _parse_directive(line: str) -> tuple[str | None, set[str]]:

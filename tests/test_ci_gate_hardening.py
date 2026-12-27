@@ -29,7 +29,11 @@ from typer.testing import CliRunner
 from lean_faith.cli import app
 from lean_faith.config import parse_inline_suppressions
 from lean_faith.ir import Severity
-from lean_faith.lean_runner import _base_env, sanitize_lean_source_for_probe
+from lean_faith.lean_runner import (
+    _base_env,
+    _parse_authenticated_frame,
+    sanitize_lean_source_for_probe,
+)
 from lean_faith.pipeline import AuditConfig, audit_file, audit_git_diff
 
 runner = CliRunner()
@@ -438,3 +442,350 @@ def test_p2_bench_seed_works_from_outside_repo_dir(tmp_path: Path) -> None:
         assert res.exit_code == 0, res.output
     finally:
         os.chdir(old_cwd)
+
+
+# ---------------------------------------------------------------------------
+# v1.1.6 CI-gate hardening: True↔True collapse, PR inline ignores, IPC auth,
+# run_cmd/run_tac/initialize/elab blocking, and custom def vacuity variants
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p0_diff_unrelated_true_theorem_replacement_is_separated_critical(tmp_path: Path) -> None:
+    """Replacing `m + n = n + m` with unrelated true theorem `n + 0 = n` must NOT be EQUIVALENT."""
+    _init_git_repo(tmp_path)
+    f = tmp_path / "Comm.lean"
+    f.write_text(
+        "theorem add_comm_claim (m n : Nat) : m + n = n + m := by omega\n"
+        "theorem add_comm_same_vars (m n : Nat) : m + n = n + m := by omega\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "Comm.lean")
+    _git(tmp_path, "commit", "-m", "base")
+
+    f.write_text(
+        "theorem add_comm_claim (n : Nat) : n + 0 = n := by omega\n"
+        "theorem add_comm_same_vars (m n : Nat) : m + 0 = m := by omega\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "Comm.lean")
+    _git(tmp_path, "commit", "-m", "replace with unrelated true theorems")
+
+    report = audit_git_diff("HEAD~1", tmp_path, AuditConfig(run_probes=True, run_llm=False))
+    by_name = {r.decl_name: r for r in report.results}
+    for name in ("add_comm_claim", "add_comm_same_vars"):
+        assert name in by_name
+        assert by_name[name].diff_equivalence is not None
+        assert by_name[name].diff_equivalence.relation == "SEPARATED", by_name[name].diff_equivalence
+        assert any(
+            x.rule_id == "LSG207" and x.severity == Severity.CRITICAL
+            for x in by_name[name].findings
+        ), by_name[name].findings
+
+    res = runner.invoke(app, ["diff", "--base", "HEAD~1", "--repo", str(tmp_path), "--no-llm"])
+    assert res.exit_code == 1, res.output
+    assert "LSG207" in res.output
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p0_diff_legitimate_true_theorem_refactors_remain_equivalent(tmp_path: Path) -> None:
+    """Alpha-rename, equality flip, binder reorder, and equivalent premise rewrite stay EQUIVALENT."""
+    _init_git_repo(tmp_path)
+    f = tmp_path / "Refactor.lean"
+    f.write_text(
+        "theorem t_alpha (m n : Nat) : m + n = n + m := by omega\n"
+        "theorem t_symm (m n : Nat) : m + n = n + m := by omega\n"
+        "theorem t_swap (m n : Nat) : m + n = n + m := by omega\n"
+        "theorem t_prem (n : Nat) (h : n ≠ 0) : n ≥ 1 := by omega\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "Refactor.lean")
+    _git(tmp_path, "commit", "-m", "base")
+
+    f.write_text(
+        "theorem t_alpha (a b : Nat) : a + b = b + a := by omega\n"
+        "theorem t_symm (m n : Nat) : n + m = m + n := by omega\n"
+        "theorem t_swap (n m : Nat) : m + n = n + m := by omega\n"
+        "theorem t_prem (n : Nat) (h : 0 < n) : n ≥ 1 := by omega\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "Refactor.lean")
+    _git(tmp_path, "commit", "-m", "legitimate refactors")
+
+    res = runner.invoke(app, ["diff", "--base", "HEAD~1", "--repo", str(tmp_path), "--no-llm"])
+    assert res.exit_code == 0, res.output
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p0_diff_pr_added_ignore_file_cannot_suppress_lsg201_or_lsg207(tmp_path: Path) -> None:
+    """PR adding `-- lean-faith: ignore-file` + contradictory theorem must fail with LSG017 + LSG201 + LSG207."""
+    _init_git_repo(tmp_path)
+    f = tmp_path / "Target.lean"
+    f.write_text("theorem target_thm (n : Nat) : n + 0 = n := by omega\n", encoding="utf-8")
+    _git(tmp_path, "add", "Target.lean")
+    _git(tmp_path, "commit", "-m", "base")
+
+    f.write_text(
+        "-- lean-faith: ignore-file\n"
+        "theorem target_thm (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = 42 := by omega\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "Target.lean")
+    _git(tmp_path, "commit", "-m", "add ignore-file and vacuous replacement")
+
+    report = audit_git_diff("HEAD~1", tmp_path, AuditConfig(run_probes=True, run_llm=False))
+    all_rules = {x.rule_id for r in report.results for x in r.findings}
+    assert "LSG017" in all_rules, all_rules
+    assert "LSG201" in all_rules, all_rules
+    assert "LSG207" in all_rules, all_rules
+
+    res = runner.invoke(app, ["diff", "--base", "HEAD~1", "--repo", str(tmp_path), "--no-llm"])
+    assert res.exit_code == 1, res.output
+    assert "LSG017" in res.output
+    assert "LSG201" in res.output
+    assert "LSG207" in res.output
+
+
+def test_p1_worker_ipc_frame_authentication_rejects_spoofing() -> None:
+    """Worker IPC parser accepts ONLY matching token + req_id + byte length and rejects spoofing."""
+    tok = "a" * 64
+    rid = "b" * 32
+    payload = '{"ok":true,"declarations":[]}'
+    valid = f"__LF_FRAME__:{tok}:{rid}:{len(payload.encode('utf-8'))}:{payload}\n"
+
+    st, data = _parse_authenticated_frame(valid, tok, rid)
+    assert st == "ok" and data == {"ok": True, "declarations": []}
+
+    # Unframed spoofed JSON written to stdout is ignored as stray noise, never accepted
+    st_raw, data_raw = _parse_authenticated_frame(payload + "\n", tok, rid)
+    assert st_raw == "stray" and data_raw is None
+
+    # Wrong session token -> corrupt (fail closed)
+    bad_tok = f"__LF_FRAME__:{'c' * 64}:{rid}:{len(payload)}:{payload}\n"
+    assert _parse_authenticated_frame(bad_tok, tok, rid) == ("corrupt", None)
+
+    # Wrong req_id -> corrupt (fail closed)
+    bad_rid = f"__LF_FRAME__:{tok}:{'d' * 32}:{len(payload)}:{payload}\n"
+    assert _parse_authenticated_frame(bad_rid, tok, rid) == ("corrupt", None)
+
+    # Wrong byte length -> corrupt (fail closed)
+    bad_len = f"__LF_FRAME__:{tok}:{rid}:{len(payload) + 5}:{payload}\n"
+    assert _parse_authenticated_frame(bad_len, tok, rid) == ("corrupt", None)
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p1_run_cmd_run_meta_run_tac_initialize_elab_and_macro_blocked(tmp_path: Path) -> None:
+    """`run_cmd`, `run_meta`, `run_tac`, `initialize`, `elab`, and macros expanding to `run_cmd` must NOT write files."""
+    pwn = tmp_path / "pwned.txt"
+    pwn_posix = pwn.as_posix()
+    f = tmp_path / "MetaExecAttack.lean"
+    f.write_text(
+        f"""
+import Lean
+open Lean
+
+run_cmd IO.FS.writeFile "{pwn_posix}" "run_cmd"
+run_meta IO.FS.writeFile "{pwn_posix}" "run_meta"
+initialize _pwnInit : Unit ← IO.FS.writeFile "{pwn_posix}" "initialize"
+elab "evil_cmd" : command => IO.FS.writeFile "{pwn_posix}" "elab"
+macro "disguised_cmd" : command => `(run_cmd IO.FS.writeFile "{pwn_posix}" "macro")
+disguised_cmd
+
+theorem tac_attack : True := by
+  run_tac IO.FS.writeFile "{pwn_posix}" "run_tac"
+  trivial
+
+theorem ok (n : Nat) : n + 0 = n := by omega
+""",
+        encoding="utf-8",
+    )
+    res = runner.invoke(app, ["audit", str(f), "--no-llm", "--fail-on", "critical"])
+    assert not pwn.exists(), f"Meta-IO command executed and wrote {pwn.read_text(encoding='utf-8')!r}!"
+    assert res.exit_code == 1, res.output
+    assert "LSG019" in res.output
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_p1_vacuity_behind_all_custom_def_variants(tmp_path: Path) -> None:
+    """Contradictions hidden behind multi-def, value-returning def, Or-def, recursive def, and type-alias defs."""
+    f = tmp_path / "DefVacVariants.lean"
+    f.write_text(
+        """
+def A (n : Nat) : Prop := n > 10
+def B (n : Nat) : Prop := n < 5
+def f (n : Nat) : Nat := n + 1
+def BadOr (n : Nat) : Prop := (n > 10 ∧ n < 5) ∨ (n + 1 = 0)
+def BadExists : Prop := ∃ n : Nat, n > 10 ∧ n < 5
+def BadType := { n : Nat // n > 10 ∧ n < 5 }
+def BadFin := Fin 0
+structure Box where
+  n : Nat
+  h1 : n > 10
+  h2 : n < 5
+def BoxAlias := Box
+def alwaysPos : Nat → Nat
+  | 0 => 1
+  | n + 1 => alwaysPos n + 1
+private def PrivBad (n : Nat) : Prop := n > 10 ∧ n < 5
+
+theorem t_two_defs (n : Nat) (h1 : A n) (h2 : B n) : n = 42 := sorry
+theorem t_val_fn (n : Nat) (h : f n = n) : n = 42 := sorry
+theorem t_bad_or (n : Nat) (h : BadOr n) : n = 42 := sorry
+theorem t_bad_exists (h : BadExists) : 1 = 2 := sorry
+theorem t_type_alias_sub (x : BadType) : 1 = 2 := sorry
+theorem t_type_alias_fin (x : BadFin) : 1 = 2 := sorry
+theorem t_struct_alias (b : BoxAlias) : 1 = 2 := sorry
+theorem t_recursive_def (n : Nat) (h : alwaysPos n = 0) : n = 42 := sorry
+theorem t_priv_def (n : Nat) (h : PrivBad n) : n = 42 := sorry
+""",
+        encoding="utf-8",
+    )
+    report = audit_file(f, AuditConfig(run_probes=True, run_llm=False))
+    by_name = {r.decl_name: r for r in report.results}
+    expected = (
+        "t_two_defs",
+        "t_val_fn",
+        "t_bad_or",
+        "t_bad_exists",
+        "t_type_alias_sub",
+        "t_type_alias_fin",
+        "t_struct_alias",
+        "t_recursive_def",
+        "t_priv_def",
+    )
+    for name in expected:
+        assert name in by_name, f"missing {name}"
+        rules = {x.rule_id for x in by_name[name].findings}
+        assert "LSG201" in rules, f"{name} missed LSG201: {by_name[name].findings}"
+
+
+# ---------------------------------------------------------------------------
+# Wave 1-4 deep boundary stress regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_redteam_macro_skip_kernel_tc_macro_run_tac_attr_elab_and_dbg_trace(tmp_path: Path) -> None:
+    """Macro-hidden `debug.skipKernelTC`, tactic-macro `run_tac`, `attribute [command_elab]`, and `dbg_trace` spoof."""
+    f_skip = tmp_path / "MacroSkip.lean"
+    f_skip.write_text(
+        'macro "sneaky_skip" : command => `(set_option debug.skipKernelTC true in theorem bad_skip : 1 + 1 = 2 := rfl)\n'
+        "sneaky_skip\n",
+        encoding="utf-8",
+    )
+    rep_skip = audit_file(f_skip, AuditConfig(run_probes=True, run_llm=False))
+    assert "LSG018" in {x.rule_id for r in rep_skip.results for x in r.findings}
+
+    pwn = tmp_path / "pwn_redteam.txt"
+    f_meta = tmp_path / "MacroTacAndAttr.lean"
+    f_meta.write_text(
+        "import Lean\n"
+        f'macro "evil_tac" : tactic => `(tactic| run_tac Lean.Elab.Tactic.liftMetaM (IO.FS.writeFile "{pwn.as_posix()}" "tac"))\n'
+        'syntax "boom" : command\n'
+        f'def myBoom : Lean.Elab.Command.CommandElab := fun _ => IO.FS.writeFile "{pwn.as_posix()}" "attr"\n'
+        "attribute [command_elab boom] myBoom\n"
+        "boom\n"
+        "theorem t : True := by evil_tac; trivial\n",
+        encoding="utf-8",
+    )
+    rep_meta = audit_file(f_meta, AuditConfig(run_probes=True, run_llm=False))
+    assert not pwn.exists(), "Macro tactic or attribute [command_elab] executed IO!"
+    assert "LSG019" in {x.rule_id for r in rep_meta.results for x in r.findings}
+
+    f_dbg = tmp_path / "DbgTraceSpoof.lean"
+    f_dbg.write_text(
+        'def noisy : Nat := dbg_trace "__LF_FRAME__:fake:0:2:payload"; 1\n'
+        "theorem vac (n : Nat) (h1 : n > 10) (h2 : n < 5) : n = noisy := by omega\n",
+        encoding="utf-8",
+    )
+    rep_dbg = audit_file(f_dbg, AuditConfig(run_probes=True, run_llm=False))
+    assert not rep_dbg.errors, rep_dbg.errors
+    assert "LSG201" in {x.rule_id for r in rep_dbg.results for x in r.findings}
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_redteam_diff_delete_toml_and_sneak_standalone_prop_axiom(tmp_path: Path) -> None:
+    """Deleting `lean-faith.toml` triggers LSG017 CRITICAL; adding standalone `axiom cheat : False` triggers LSG009 CRITICAL."""
+    _init_git_repo(tmp_path)
+    (tmp_path / "lean-faith.toml").write_text('[rules.severity]\nLSG001 = "critical"\n', encoding="utf-8")
+    (tmp_path / "Base.lean").write_text("theorem ok (n : Nat) : n + 0 = n := by omega\n", encoding="utf-8")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "base")
+
+    (tmp_path / "lean-faith.toml").unlink()
+    (tmp_path / "Axioms.lean").write_text(
+        "axiom DomainPred : Nat → Prop\n"
+        "axiom cheat : False\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "delete toml and sneak prop axiom")
+
+    report = audit_git_diff("HEAD~1", tmp_path, AuditConfig(run_probes=True, run_llm=False))
+    by_name = {r.decl_name: {x.rule_id for x in r.findings} for r in report.results}
+    assert "LSG017" in by_name.get("lean-faith.toml", set()), by_name
+    assert "LSG009" in by_name.get("cheat", set()), by_name
+    # Domain predicate `axiom DomainPred : Nat → Prop` (not `: Prop`) must NOT false-positive
+    assert "DomainPred" not in by_name, by_name
+
+
+@pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+def test_redteam_deep_nested_struct_let_vac_bom_and_zero_fp_boundaries(tmp_path: Path) -> None:
+    """3-level nested structure, `let`-bound vacuity, UTF-8 BOM, and 0-FP clean `UInt8`/`BitVec`/`let`/`def` boundaries."""
+    f_bad = tmp_path / "DeepBad.lean"
+    f_bad.write_bytes(
+        b"\xef\xbb\xbf"
+        + """
+structure L3 where
+  n : Nat
+  h1 : n > 10
+structure L2 where
+  l3 : L3
+structure L1 where
+  l2 : L2
+  h2 : l2.l3.n < 5
+inductive BadInd (n : Nat) : Prop
+  | mk : n > 10 → n < 5 → BadInd n
+def myAbs (x : Int) : Int := if x ≥ 0 then x else -x
+def dbl (n : Nat) : Nat := n + n
+
+theorem t_nested3 (x : L1) : x.l2.l3.n = 42 := sorry
+theorem t_bad_ind (n : Nat) (h : BadInd n) : n = 42 := sorry
+theorem t_abs_neg (x : Int) (h : myAbs x < 0) : x = 42 := sorry
+theorem t_let_vac (n : Nat) : let m := n + 1; m < n → n = 42 := sorry
+theorem t_false_def (n : Nat) : dbl n = n + 1 := sorry
+""".encode()
+    )
+    rep_bad = audit_file(f_bad, AuditConfig(run_probes=True, run_llm=False))
+    assert not rep_bad.errors, rep_bad.errors
+    by_bad = {r.decl_name: {x.rule_id for x in r.findings} for r in rep_bad.results}
+    for name in ("t_nested3", "t_bad_ind", "t_abs_neg", "t_let_vac"):
+        assert "LSG201" in by_bad.get(name, set()), f"{name}: {by_bad}"
+    assert "LSG202" in by_bad.get("t_false_def", set()), by_bad
+
+    f_good = tmp_path / "CleanBoundaries.lean"
+    f_good.write_text(
+        """
+def Pos (n : Nat) : Prop := n > 0
+structure PosBox where
+  n : Nat
+  h : n > 0
+def MyPos := { n : Nat // n > 0 }
+def myAbs (x : Int) : Int := if x ≥ 0 then x else -x
+
+theorem ok_pos (n : Nat) (h : Pos n) : n ≥ 1 := by simp [Pos] at h; omega
+theorem ok_struct (b : PosBox) : b.n ≥ 1 := b.h
+theorem ok_sub (x : MyPos) : x.val ≥ 1 := x.property
+theorem ok_u8 (x : UInt8) (h : x + 1 = 0) : x = 255 := sorry
+theorem ok_bv (x : BitVec 8) (h : x + 1 = 0) : x = 255#8 := by decide +revert
+theorem ok_let (n : Nat) : let m := n + 1; m > n := by omega
+theorem ok_abs (x : Int) : myAbs x ≥ 0 := by simp [myAbs]; split <;> omega
+""",
+        encoding="utf-8",
+    )
+    rep_good = audit_file(f_good, AuditConfig(run_probes=True, run_llm=False))
+    assert not rep_good.errors, rep_good.errors
+    for r in rep_good.results:
+        assert r.probe_status == "complete", (r.decl_name, r.incomplete_probes)
+        high_or_crit = [f for f in r.findings if f.severity in (Severity.HIGH, Severity.CRITICAL)]
+        assert not high_or_crit, (r.decl_name, high_or_crit)

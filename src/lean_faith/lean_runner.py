@@ -10,10 +10,12 @@ from __future__ import annotations
 import atexit
 import contextlib
 import hashlib
+import hmac
 import json
 import os
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -232,20 +234,27 @@ def strip_lean_comments_and_strings_mask(source: str) -> list[bool]:
 
 
 _SKIP_KERNEL_TC_RE = re.compile(r"\b(set_option\s+debug\.skipKernelTC\s+)true\b")
-_EVAL_CMD_RE = re.compile(r"^(\s*)#eval\b")
+_BLOCKED_META_CMD_RE = re.compile(
+    r"^(\s*)(?:(?:local|scoped|private|protected)\s+)*"
+    r"(?:#eval|run_cmd|run_meta|initialize|builtin_initialize|elab_rules|elab)\b"
+)
+_RUN_TAC_RE = re.compile(r"\brun_tac\b")
 
 
 def sanitize_lean_source_for_probe(source: str) -> str:
-    """Neutralize `#eval` blocks and `set_option debug.skipKernelTC true` in inlined probe context.
+    """Neutralize `#eval`, `run_cmd`, `run_meta`, `run_tac`, `initialize`, `elab`, and
+    `set_option debug.skipKernelTC true` in inlined probe context.
 
     Preserves line count so Lean error line-span mapping stays accurate, and ignores
     occurrences inside Lean string literals or comments.
     """
+    if source.startswith("\ufeff"):
+        source = source[1:]
     mask = strip_lean_comments_and_strings_mask(source)
     lines = source.splitlines(keepends=True)
     out_lines: list[str] = []
     offset = 0
-    stripping_eval_indent: int | None = None
+    stripping_meta_indent: int | None = None
 
     for line in lines:
         line_len = len(line)
@@ -254,23 +263,23 @@ def sanitize_lean_source_for_probe(source: str) -> str:
         eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
         body = line[: -len(eol)] if eol else line
 
-        if stripping_eval_indent is not None:
+        if stripping_meta_indent is not None:
             stripped = body.strip()
             indent = len(body) - len(body.lstrip(" \t"))
             if not stripped:
-                out_lines.append("-- [lean-faith: #eval stripped]" + eol)
+                out_lines.append("-- [lean-faith: meta-exec stripped]" + eol)
                 continue
-            if indent > stripping_eval_indent:
-                out_lines.append("-- [lean-faith: #eval stripped]" + eol)
+            if indent > stripping_meta_indent:
+                out_lines.append("-- [lean-faith: meta-exec stripped]" + eol)
                 continue
-            stripping_eval_indent = None
+            stripping_meta_indent = None
 
-        m_eval = _EVAL_CMD_RE.match(body)
-        if m_eval:
-            col = len(m_eval.group(1))
+        m_meta = _BLOCKED_META_CMD_RE.match(body)
+        if m_meta:
+            col = len(m_meta.group(1))
             if col < len(line_mask) and line_mask[col]:
-                stripping_eval_indent = col
-                out_lines.append("-- [lean-faith: #eval stripped]" + eol)
+                stripping_meta_indent = col
+                out_lines.append("-- [lean-faith: meta-exec stripped]" + eol)
                 continue
 
         # Neutralize `set_option debug.skipKernelTC true` outside strings/comments
@@ -281,6 +290,12 @@ def sanitize_lean_source_for_probe(source: str) -> str:
             return m.group(0)
 
         sanitized_body = _SKIP_KERNEL_TC_RE.sub(_repl_skip, body)
+
+        # Neutralize inline `run_tac` outside strings/comments
+        m_rt = _RUN_TAC_RE.search(sanitized_body)
+        if m_rt and m_rt.start() < len(line_mask) and line_mask[m_rt.start()]:
+            sanitized_body = sanitized_body[: m_rt.start()] + "sorry -- [lean-faith: run_tac stripped]"
+
         out_lines.append(sanitized_body + eol)
 
     return "".join(out_lines)
@@ -570,13 +585,62 @@ def file_cache_key(file_path: Path) -> str:
         return ""
 
 
+_FRAME_PREFIX = "__LF_FRAME__:"
+_MAX_STRAY_STDOUT_LINES = 512
+
+
+def _parse_authenticated_frame(
+    line: str,
+    expected_token: str,
+    expected_req_id: str,
+) -> tuple[str, dict | None]:
+    """Parse and authenticate a worker protocol frame.
+
+    Returns:
+      - `("ok", dict)` on exact token + req_id + UTF-8 byte-length match
+      - `("stray", None)` for non-frame lines (e.g. raw stdout noise)
+      - `("corrupt", None)` for forged/mismatched/truncated `__LF_FRAME__:` lines (fail closed!)
+    """
+    s = line.strip()
+    if not s:
+        return "stray", None
+    if not s.startswith(_FRAME_PREFIX):
+        return "stray", None
+    rest = s[len(_FRAME_PREFIX) :]
+    parts = rest.split(":", 3)
+    if len(parts) != 4:
+        return "corrupt", None
+    tok, rid, len_str, body = parts
+    if not expected_token or not hmac.compare_digest(tok, expected_token):
+        return "corrupt", None
+    if rid != expected_req_id:
+        return "corrupt", None
+    try:
+        expected_len = int(len_str)
+    except ValueError:
+        return "corrupt", None
+    if len(body.encode("utf-8")) != expected_len:
+        return "corrupt", None
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        return "corrupt", None
+    if not isinstance(data, dict):
+        return "corrupt", None
+    return "ok", data
+
+
 class _PersistentLeanWorker:
     """Thread-safe, timeout-enforced persistent `Extract.lean --mode worker` subprocess.
 
     Keeps Lean's `Init` environment and up to 32 elaborated `fileEnv`s in RAM across calls,
     eliminating repeated OS process spawn + `.olean` loading + file re-elaboration.
-    Always runs with `_base_env()` (all API keys / tokens / secrets scrubbed).
-    On timeout or crash, kills the worker process immediately so the next request spawns clean.
+    Security isolation:
+      - Runs with `_base_env()` (all API keys / tokens / secrets scrubbed).
+      - Uses an unguessable 256-bit per-session token (passed via stdin `hello`, never argv/env)
+        + 128-bit per-request `id` + UTF-8 byte-length verified `__LF_FRAME__:` envelope.
+      - Untrusted Lean elaboration executes under `IO.withStdout stderr` and null `stdin`.
+      - On timeout, protocol spoofing/corruption, or crash, kills the worker immediately.
     """
 
     def __init__(self, lake_root: Path | None) -> None:
@@ -586,6 +650,7 @@ class _PersistentLeanWorker:
         self._proc: subprocess.Popen[str] | None = None
         self._q: queue.Queue[str | None] = queue.Queue()
         self._reader: threading.Thread | None = None
+        self._session_token: str = ""
 
     def _build_cmd(self) -> list[str]:
         exe = ensure_extract_binary()
@@ -596,8 +661,56 @@ class _PersistentLeanWorker:
         extract_script = get_extract_script_path()
         return _build_lean_cmd(self.lake_root, ["--run", str(extract_script), "--mode", "worker"])
 
+    def _send_and_recv_locked(
+        self,
+        payload: dict,
+        timeout_s: float,
+    ) -> tuple[dict | None, bool, bool]:
+        """Send one request with a fresh `id` and wait for an authenticated matching frame.
+
+        Returns `(response_dict | None, timed_out, saw_stray_stdout)`.
+        """
+        assert self._proc is not None and self._proc.stdin is not None
+        req_id = secrets.token_hex(16)
+        wire = {**payload, "id": req_id}
+        try:
+            self._proc.stdin.write(json.dumps(wire, separators=(",", ":")) + "\n")
+            self._proc.stdin.flush()
+        except Exception:
+            self._kill_locked()
+            return None, False, False
+
+        deadline = time.monotonic() + max(0.2, timeout_s)
+        stray_count = 0
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                self._kill_locked()
+                return None, True, stray_count > 0
+            try:
+                line = self._q.get(timeout=rem)
+            except queue.Empty:
+                self._kill_locked()
+                return None, True, stray_count > 0
+            if line is None:
+                self._kill_locked()
+                return None, False, stray_count > 0
+            if not line.strip():
+                continue
+            status, data = _parse_authenticated_frame(line, self._session_token, req_id)
+            if status == "ok" and data is not None:
+                return data, False, stray_count > 0
+            if status == "corrupt":
+                # Forged frame, mismatched req_id, or corrupted length -> fail closed & kill worker!
+                self._kill_locked()
+                return None, False, True
+            stray_count += 1
+            if stray_count > _MAX_STRAY_STDOUT_LINES:
+                self._kill_locked()
+                return None, False, True
+
     def _start_locked(self) -> bool:
-        if self._proc is not None and self._proc.poll() is None:
+        if self._proc is not None and self._proc.poll() is None and self._session_token:
             return True
         self._kill_locked()
         cmd = self._build_cmd()
@@ -634,11 +747,22 @@ class _PersistentLeanWorker:
         self._proc = proc
         self._q = q
         self._reader = t
+        self._session_token = secrets.token_hex(32)
+
+        # Authenticated session handshake (token never appears in argv, env, or Lean Environment)
+        resp, timed_out, _ = self._send_and_recv_locked(
+            {"op": "hello", "token": self._session_token},
+            timeout_s=30.0,
+        )
+        if timed_out or resp is None or not resp.get("ok"):
+            self._kill_locked()
+            return False
         return True
 
     def _kill_locked(self) -> None:
         proc = self._proc
         self._proc = None
+        self._session_token = ""
         if proc is not None:
             with contextlib.suppress(Exception):
                 if proc.stdin is not None:
@@ -653,51 +777,27 @@ class _PersistentLeanWorker:
             proc = self._proc
             if proc is not None and proc.poll() is None and proc.stdin is not None:
                 with contextlib.suppress(Exception):
-                    proc.stdin.write('{"op":"quit"}\n')
+                    proc.stdin.write('{"op":"quit","id":"quit"}\n')
                     proc.stdin.flush()
                     proc.wait(timeout=1.0)
             self._kill_locked()
 
     def request(self, payload: dict, timeout_s: float) -> tuple[dict | None, int, bool]:
-        """Send one JSONL request and return `(response_dict | None, elapsed_ms, timed_out)`."""
+        """Send one authenticated JSONL request and return `(response_dict | None, elapsed_ms, timed_out)`."""
         with self._lock:
             t0 = time.perf_counter()
             if not self._start_locked():
                 return None, int((time.perf_counter() - t0) * 1000), False
-            assert self._proc is not None and self._proc.stdin is not None
-            try:
-                self._proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
-                self._proc.stdin.flush()
-            except Exception:
+            data, timed_out, saw_stray = self._send_and_recv_locked(payload, timeout_s=timeout_s)
+            if saw_stray:
+                # Recycle worker if untrusted code wrote raw bytes directly to OS fd 1
                 self._kill_locked()
-                return None, int((time.perf_counter() - t0) * 1000), False
-
-            deadline = time.monotonic() + max(0.2, timeout_s)
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    self._kill_locked()
-                    return None, int((time.perf_counter() - t0) * 1000), True
-                try:
-                    line = self._q.get(timeout=rem)
-                except queue.Empty:
-                    self._kill_locked()
-                    return None, int((time.perf_counter() - t0) * 1000), True
-                if line is None:
-                    self._kill_locked()
-                    return None, int((time.perf_counter() - t0) * 1000), False
-                s = line.strip()
-                if s.startswith("{") and s.endswith("}"):
-                    try:
-                        data = json.loads(s)
-                        if isinstance(data, dict):
-                            return data, int((time.perf_counter() - t0) * 1000), False
-                    except json.JSONDecodeError:
-                        continue
+            return data, int((time.perf_counter() - t0) * 1000), timed_out
 
 
 _WORKERS_LOCK = threading.Lock()
 _WORKER_POOLS: dict[str, list[_PersistentLeanWorker]] = {}
+_FILE_AFFINITY: dict[str, _PersistentLeanWorker] = {}
 _MAX_WORKERS_PER_ROOT = max(1, min(3, os.cpu_count() or 1))
 
 
@@ -705,34 +805,53 @@ def worker_enabled() -> bool:
     return os.environ.get("LEAN_FAITH_NO_WORKER") != "1"
 
 
-@contextlib.contextmanager
-def _checkout_worker(lake_root: Path | None):
-    """Check out an idle persistent worker for `lake_root` (lazy pool up to min(3, cpu_count)).
+def _record_file_affinity(file_keys: list[str], worker: _PersistentLeanWorker) -> None:
+    if not file_keys:
+        return
+    with _WORKERS_LOCK:
+        if len(_FILE_AFFINITY) > 256:
+            _FILE_AFFINITY.clear()
+        for fk in file_keys:
+            if fk:
+                _FILE_AFFINITY[fk] = worker
 
-    Single-threaded / sequential callers only ever spawn 1 worker (1 copy of `Init` in RAM);
-    multi-threaded callers (e.g. chunked 300-theorem probes on multi-core CPUs) scale up to
-    3 parallel workers seamlessly with zero contention.
+
+@contextlib.contextmanager
+def _checkout_worker(lake_root: Path | None, affinity_key: str | None = None):
+    """Check out a persistent worker for `lake_root` (with fileEnvCache affinity routing).
+
+    When `affinity_key` matches a worker whose in-RAM `fileEnvCache` already holds that file's
+    elaborated `Environment`, routes directly to that worker (~10ms warm hit!) instead of
+    spawning cold sibling workers that would have to reload `Init.olean` and re-elaborate.
     """
     key = str(lake_root.resolve()) if lake_root is not None else "__standalone__"
     worker: _PersistentLeanWorker | None = None
+    owned_busy = False
     with _WORKERS_LOCK:
         pool = _WORKER_POOLS.setdefault(key, [])
-        for cand in pool:
-            if not cand._busy:
-                cand._busy = True
-                worker = cand
-                break
+        if affinity_key:
+            aff = _FILE_AFFINITY.get(affinity_key)
+            if aff is not None and aff in pool:
+                worker = aff
+                if not aff._busy:
+                    aff._busy = True
+                    owned_busy = True
+        if worker is None:
+            for cand in pool:
+                if not cand._busy:
+                    cand._busy = True
+                    worker = cand
+                    owned_busy = True
+                    break
         if worker is None and len(pool) < _MAX_WORKERS_PER_ROOT:
             worker = _PersistentLeanWorker(lake_root)
             worker._busy = True
             pool.append(worker)
+            owned_busy = True
         if worker is None:
-            # All pool slots busy: pick least-recently-used worker (its internal lock will serialize)
             worker = pool[0]
             pool.append(pool.pop(0))
             owned_busy = False
-        else:
-            owned_busy = True
     try:
         yield worker
     finally:
@@ -745,6 +864,7 @@ def _shutdown_all_workers() -> None:
     with _WORKERS_LOCK:
         workers = [w for pool in _WORKER_POOLS.values() for w in pool]
         _WORKER_POOLS.clear()
+        _FILE_AFFINITY.clear()
     for w in workers:
         w.shutdown()
 
@@ -769,7 +889,7 @@ def run_probe_on_file_env(
     fkey = file_cache_key(target)
     if not fkey:
         return None
-    with _checkout_worker(lake_root) as w:
+    with _checkout_worker(lake_root, affinity_key=fkey) as w:
         resp, elapsed_ms, timed_out = w.request(
             {
                 "op": "probe",
@@ -779,6 +899,8 @@ def run_probe_on_file_env(
             },
             timeout_s=timeout_s,
         )
+        if not timed_out and resp is not None and "returncode" in resp:
+            _record_file_affinity([fkey], w)
     if timed_out:
         return LeanExecResult(
             returncode=124,
@@ -809,17 +931,20 @@ def extract_file_ir(
     lake_root = find_lake_root(target)
 
     if worker_enabled():
+        fkey = file_cache_key(target)
         payload_req: dict[str, object] = {
             "op": "extract",
             "file": str(target),
-            "fileKey": file_cache_key(target),
+            "fileKey": fkey,
         }
         if decl_name:
             payload_req["decl"] = decl_name
         if extra_stdlib:
             payload_req["extraStdlib"] = list(extra_stdlib)
-        with _checkout_worker(lake_root) as w:
+        with _checkout_worker(lake_root, affinity_key=fkey) as w:
             resp, _ms, timed_out = w.request(payload_req, timeout_s=timeout_s)
+            if not timed_out and resp is not None and "schemaVersion" in resp:
+                _record_file_affinity([fkey], w)
         if timed_out:
             return ProbeOutput(
                 mode="file",
@@ -860,9 +985,10 @@ def _extract_batch_chunk(
 ) -> dict[Path, ProbeOutput]:
     """Run Extract.lean batch extraction (via persistent worker, reusing Init & populating fileEnvCache)."""
     if worker_enabled():
+        fkeys = [file_cache_key(p) for p in chunk]
         req: dict[str, object] = {
             "op": "batch",
-            "files": [{"file": str(p), "fileKey": file_cache_key(p)} for p in chunk],
+            "files": [{"file": str(p), "fileKey": fk} for p, fk in zip(chunk, fkeys, strict=True)],
         }
         if decl_name:
             req["decl"] = decl_name
@@ -870,6 +996,8 @@ def _extract_batch_chunk(
             req["extraStdlib"] = list(extra_stdlib)
         with _checkout_worker(lake_root) as w:
             resp, _ms, timed_out = w.request(req, timeout_s=timeout_s)
+            if not timed_out and resp is not None and isinstance(resp.get("files"), list):
+                _record_file_affinity(fkeys, w)
         if not timed_out and resp is not None and isinstance(resp.get("files"), list):
             by_target: dict[Path, ProbeOutput] = {}
             for item in resp["files"]:
@@ -940,12 +1068,14 @@ def extract_files_batch(
 
     chunk_jobs: list[tuple[list[Path], Path | None]] = []
     for lr, grp in groups.items():
-        # When persistent worker is enabled, 1 batch call per Lake root reuses Init in RAM
-        # and populates `fileEnvCache` for all files in a single round-trip (~10-20ms/file)!
-        if worker_enabled() or exe is None or effective_workers <= 1 or len(grp) <= 10:
+        # For <= 48 files (within 1 worker's 64-entry fileEnvCache), 1 batch call reuses Init in
+        # RAM with zero extra worker spawns; for > 48 files on multi-core CPUs, shard across up to
+        # _MAX_WORKERS_PER_ROOT workers so every worker keeps 100% fileEnvCache hit rate.
+        if (worker_enabled() and len(grp) <= 48) or exe is None or effective_workers <= 1 or len(grp) <= 10:
             chunk_jobs.append((grp, lr))
         else:
-            n_chunks = min(effective_workers, max(1, len(grp) // 8))
+            max_shards = min(effective_workers, _MAX_WORKERS_PER_ROOT) if worker_enabled() else effective_workers
+            n_chunks = min(max_shards, max(1, (len(grp) + 47) // 48 if worker_enabled() else len(grp) // 8))
             chunk_sz = (len(grp) + n_chunks - 1) // n_chunks
             for i in range(0, len(grp), chunk_sz):
                 chunk_jobs.append((grp[i : i + chunk_sz], lr))

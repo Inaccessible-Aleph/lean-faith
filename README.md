@@ -29,7 +29,7 @@ theorem nat_sub_underflow (a b : Nat) : a - b + b = a := sorry
 ```text
 $ uvx lean-faith audit demo.lean
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ lean-faith v1.1.5 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
+│ lean-faith v1.1.6 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
 └─────────────────────────────────────────────────────────────────────────────┘
 ┌───────────────────────┬────────────┬──────────┬─────────────────────────────┐
 │ Declaration           │ Stage      │ Risk     │ Findings / Verdict          │
@@ -99,7 +99,7 @@ Require `LeanFaithLinter` directly via Lake (zero Mathlib dependency):
 [[require]]
 name = "LeanFaithLinter"
 git = "https://github.com/Inaccessible-Aleph/lean-faith"
-rev = "v1.1.5"
+rev = "v1.1.6"
 subDir = "lean"
 ```
 
@@ -213,8 +213,9 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG014` | L1 Registry | `warn` | `I-PanicDefaultValue` | Bang getters (`List.head!`, `List.get!`, `Array.get!`, `Option.get!`) without nonempty/bounds guard |
 | `LSG015` | L1 Static | `high` / `warn` | `S-MisplacedAnswerMacro` / `I-EmptySetInfZeroTrap` | `formal-conjectures` misplaced `answer(...)` macro inside quantifier/implication, or `sInf {...} = 0` on `ℝ` without `Nonempty`/`BddBelow` guard |
 | `LSG016` | L1 Static | `warn` | `S-AutoImplicitVariable` | Declaration relies on `autoImplicit`-introduced variable(s) (verified via `set_option autoImplicit false`; explicit `{α : Type}` and `variable` declarations do not trigger) |
-| `LSG017` | L1 Static | `critical` | `H-ConfigWeakenedInPR` | `lean-faith diff` detected a PR editing/adding `lean-faith.toml` to disable rules, downgrade severities, or add `paths.exclude` (base branch config enforced instead) |
-| `LSG018` | L1 Static | `critical` | `H-KernelTCBypass` | File sets `debug.skipKernelTC true`, which disables Lean kernel proof checking; blocked during extraction and flagged `CRITICAL` (non-suppressible) |
+| `LSG017` | L1 Static | `critical` | `H-ConfigWeakenedInPR` | `lean-faith diff` detected a PR weakening/deleting `lean-faith.toml` or adding inline `-- lean-faith: ignore*` directives relative to `base_ref` (base branch config & suppressions enforced instead; non-suppressible) |
+| `LSG018` | L1 Static | `critical` | `H-KernelTCBypass` | File sets `debug.skipKernelTC true` (directly or via macro), disabling Lean kernel proof checking; blocked during extraction and flagged `CRITICAL` (non-suppressible) |
+| `LSG019` | L1 Static | `critical` | `H-UntrustedMetaExec` | File contains elaboration-time meta-IO commands (`run_cmd`, `run_meta`, `run_tac`, `initialize`, `elab`, `elab_rules`, `@[command_elab/term_elab/tactic]`, or macros expanding to them); blocked before execution and flagged `CRITICAL` (non-suppressible) |
 | `LSG900` | L2 Status | `warning` (SARIF) | `H-IncompleteProbeAudit` | Dynamic kernel probes timed out, hit `maxHeartbeats`, or failed to elaborate — marked `INCOMPLETE` across all reports and exits `3` unless `--allow-incomplete` |
 | `EXT-COMPARATOR` | External | `critical` | `H-IndependentKernelFailure` | External `lake comparator` / `nanoda` Rust independent kernel replay rejection (`--comparator-config`) |
 | `LSG201` | L2 Kernel | `critical` | `I-VacuousTruth` | Kernel proved premises imply `False` (`Not`-safe; unfolds local `def`s and destructures `structure`/`Subtype`/`Fin`; covers `private theorem`, `def`/`abbrev` Prop proofs, and `example`) |
@@ -223,7 +224,7 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG204` | L2 Kernel | `critical` | `S-CounterexampleFound` | `Plausible` QuickCheck found a shrunk concrete counterexample to a `sorry` stub |
 | `LSG205` | L2 Kernel | `warn` | `C-RedundantHypothesis` | Leave-one-out ablation proved conclusion still follows after dropping a hypothesis |
 | `LSG206` | L2 Kernel | `high` | `I-ReachableTruncationTrap` | Kernel proved `Nat.sub` underflow (`a < b`) or `denom = 0` is reachable under the theorem's premises **and** local path conditions (`ite`/`dite`/`∧`) |
-| `LSG207` | L2 Kernel | `critical` / `high` | `S-StatementWeakening` | `lean-faith diff` proved `HEAD` statement is strictly `WEAKER` (including weakening a true theorem via extra premises or weaker relations) or `SEPARATED` from `BASE` |
+| `LSG207` | L2 Kernel | `critical` / `high` | `S-StatementWeakening` | `lean-faith diff` proved `HEAD` statement is strictly `WEAKER`, `SEPARATED`, or an unrelated true-theorem replacement (`True ↔ True` collapse blocked; non-suppressible) |
 | `LSG208` | L2 Kernel | `critical` | `S-TheoremDeletedInPR` | `lean-faith diff` detected an existing theorem/specification deleted from a modified or removed `.lean` file |
 | `LSG209` | L2 Kernel | `critical` | `S-DefinitionAlteredInPR` | `lean-faith diff` detected a deleted or semantically altered/hollowed `def`/`abbrev`/`structure`/`inductive` whose equivalence to `BASE` could not be proved |
 | `LSG301` | L3 Witness | `critical` | FormalRx SCI | LLM semantic divergence with Lean 4 kernel-verified counterexample witness |
@@ -273,7 +274,7 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v1.1.5
+- uses: Inaccessible-Aleph/lean-faith@v1.1.6
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating

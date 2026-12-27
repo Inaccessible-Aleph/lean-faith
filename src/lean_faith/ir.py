@@ -128,6 +128,7 @@ class ProbeOutput(BaseModel):
     kernelTCBypass: bool = False
     kernelTCBypassLines: list[int] = Field(default_factory=list)
     evalSkippedCount: int = 0
+    metaExecBlocked: list[str] = Field(default_factory=list)
 
 
 class Finding(BaseModel):
@@ -271,7 +272,7 @@ class DeclAuditResult(BaseModel):
 
 class AuditReport(BaseModel):
     tool: str = "lean-faith"
-    version: str = "1.1.5"
+    version: str = "1.1.6"
     lean_version: str = ""
     target: str
     results: list[DeclAuditResult] = Field(default_factory=list)

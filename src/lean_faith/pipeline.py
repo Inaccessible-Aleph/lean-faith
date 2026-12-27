@@ -16,6 +16,7 @@ from lean_faith.config import (
     FileSuppressions,
     ProjectConfig,
     detect_config_weakening,
+    detect_inline_suppression_weakening,
     load_project_config,
     parse_inline_suppressions,
     parse_project_config_text,
@@ -92,7 +93,7 @@ class AuditConfig:
     strict: bool = False
 
 
-_NON_SUPPRESSIBLE_RULES = frozenset({"LSG017", "LSG018"})
+_NON_SUPPRESSIBLE_RULES = frozenset({"LSG017", "LSG018", "LSG019", "LSG207", "LSG208", "LSG209"})
 
 
 def _make_kernel_tc_bypass_finding(lines: list[int], file_path: Path) -> Finding:
@@ -110,6 +111,26 @@ def _make_kernel_tc_bypass_finding(lines: list[int], file_path: Path) -> Finding
             "lean-faith blocked this option during extraction and flagged the file as CRITICAL."
         ),
         evidence=f"{file_path.name} ({line_str}): debug.skipKernelTC",
+        machine_verified=True,
+    )
+
+
+def _make_meta_exec_blocked_finding(blocked: list[str], file_path: Path) -> Finding:
+    summary = ", ".join(blocked[:8])
+    return Finding(
+        rule_id="LSG019",
+        layer="L1-static",
+        severity=Severity.CRITICAL,
+        sci_dimension=SCIDimension.HYGIENE,
+        sci_category="H-UntrustedMetaExec",
+        title="Untrusted elaboration-time meta-IO command blocked (`run_cmd`/`run_tac`/`initialize`/`elab`)",
+        detail=(
+            "Lean metaprogramming commands (`run_cmd`, `run_meta`, `run_tac`, `initialize`, "
+            "`elab`, `elab_rules`, or custom elaborator attributes) can execute arbitrary IO "
+            "during elaboration. lean-faith blocked execution of these commands and flagged the "
+            "file as CRITICAL."
+        ),
+        evidence=f"{file_path.name}: {summary}",
         machine_verified=True,
     )
 
@@ -193,6 +214,7 @@ def _audit_extracted_file(
     base_decls: dict[str, DeclIR] | None = None,
     base_defs: list[LocalDefIR] | None = None,
     base_source: str | None = None,
+    is_diff_mode: bool = False,
     block_cache: dict[Path, list[DeclBlock]] | None = None,
     block_cache_lock: threading.Lock | None = None,
 ) -> tuple[list[DeclAuditResult], int, list[str]]:
@@ -200,8 +222,12 @@ def _audit_extracted_file(
     errors: list[str] = []
     ignore_inline = cfg.ignore_inline_suppressions or cfg.strict
 
-    if probe.kernelTCBypass and not probe.declarations:
-        tc_finding = _make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path)
+    if (probe.kernelTCBypass or probe.metaExecBlocked) and not probe.declarations:
+        sec_findings: list[Finding] = []
+        if probe.kernelTCBypass:
+            sec_findings.append(_make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path))
+        if probe.metaExecBlocked:
+            sec_findings.append(_make_meta_exec_blocked_finding(probe.metaExecBlocked, file_path))
         if probe.error:
             errors.append(probe.error)
         return [
@@ -209,10 +235,10 @@ def _audit_extracted_file(
                 decl_name=f"<file:{file_path.name}>",
                 file_path=str(file_path),
                 lifecycle_stage="post-proof",
-                fingerprint=f"skipKernelTC:{file_path.name}",
-                pretty_type="set_option debug.skipKernelTC true",
+                fingerprint=f"security-block:{file_path.name}",
+                pretty_type=sec_findings[0].evidence or file_path.name,
                 probe_status="complete",
-                findings=[tc_finding],
+                findings=sec_findings,
             )
         ], 0, errors
 
@@ -223,9 +249,46 @@ def _audit_extracted_file(
         errors.append(probe.error)
 
     source_text = file_path.read_text(encoding="utf-8", errors="replace")
-    file_sup = FileSuppressions() if ignore_inline else parse_inline_suppressions(source_text)
-
     results: list[DeclAuditResult] = []
+    if ignore_inline:
+        file_sup = FileSuppressions()
+    elif is_diff_mode:
+        # In PR diff mode, NEVER honor inline ignore directives newly added by the PR itself!
+        # Enforce only pre-existing suppressions from `base_ref` and flag PR-added ignores as LSG017.
+        base_sup = parse_inline_suppressions(base_source) if base_source else FileSuppressions()
+        head_sup = parse_inline_suppressions(source_text)
+        added_sups = detect_inline_suppression_weakening(base_sup, head_sup)
+        if added_sups:
+            results.append(
+                DeclAuditResult(
+                    decl_name=f"<inline-ignore:{file_path.name}>",
+                    file_path=str(file_path),
+                    lifecycle_stage="post-proof",
+                    fingerprint=f"inline-ignore-weakened:{file_path.name}",
+                    pretty_type="-- lean-faith: ignore",
+                    probe_status="complete",
+                    findings=[
+                        Finding(
+                            rule_id="LSG017",
+                            layer="L1-static",
+                            severity=Severity.CRITICAL,
+                            sci_dimension=SCIDimension.HYGIENE,
+                            sci_category="H-InlineIgnoreAddedInPR",
+                            title="PR added inline `-- lean-faith: ignore` suppression directive",
+                            detail=(
+                                "Head branch added or broadened `-- lean-faith: ignore` directives "
+                                "relative to the base branch. PR-added inline suppressions are "
+                                "ignored during `lean-faith diff` and flagged as CRITICAL."
+                            ),
+                            evidence=f"{file_path.name}: {'; '.join(added_sups)}",
+                            machine_verified=True,
+                        )
+                    ],
+                )
+            )
+        file_sup = base_sup
+    else:
+        file_sup = parse_inline_suppressions(source_text)
     probe_timeout = cfg.probe_timeout_s if cfg.probe_timeout_s is not None else project_cfg.probe_timeout_s
 
     # Diff-mode checks for DELETED theorems (LSG208) and ALTERED/DELETED definitions (LSG209)
@@ -255,6 +318,38 @@ def _audit_extracted_file(
                                     "silently dropped."
                                 ),
                                 evidence=f"Missing in HEAD: {bname} : {bdecl.prettyType}",
+                                machine_verified=True,
+                            )
+                        ],
+                    )
+                )
+
+    if is_diff_mode:
+        # Flag any brand-new unproven `Prop`-typed `axiom` introduced in HEAD (even in axiom-only files)
+        base_def_names = {d.name for d in (base_defs or [])}
+        for hdef in probe.definitions:
+            if hdef.kind == "prop_axiom" and hdef.name not in base_def_names:
+                results.append(
+                    DeclAuditResult(
+                        decl_name=hdef.name,
+                        file_path=str(file_path),
+                        lifecycle_stage="post-proof",
+                        fingerprint=f"new-prop-axiom:{hdef.name}",
+                        pretty_type=hdef.prettyType,
+                        probe_status="complete",
+                        findings=[
+                            Finding(
+                                rule_id="LSG009",
+                                layer="L1-static",
+                                severity=Severity.CRITICAL,
+                                sci_dimension=SCIDimension.HYGIENE,
+                                sci_category="H-UntrustedCustomAxiomInPR",
+                                title=f"PR introduced a new unproven `Prop` axiom `{hdef.name}`",
+                                detail=(
+                                    f"New `Prop`-typed axiom `{hdef.name} : {hdef.prettyType}` was added in this PR. "
+                                    "Unproven `Prop` axioms can inject `False` or arbitrary claims into downstream proofs."
+                                ),
+                                evidence=f"axiom {hdef.name} : {hdef.prettyType}",
                                 machine_verified=True,
                             )
                         ],
@@ -314,22 +409,32 @@ def _audit_extracted_file(
             inline_spec_text=cfg.inline_spec,
         )
         fp = compute_fingerprint(decl, spec_text=spec_text)
-        if base_fingerprints is not None and base_fingerprints.get(decl.declName) == fp and not probe.kernelTCBypass:
+        if (
+            base_fingerprints is not None
+            and base_fingerprints.get(decl.declName) == fp
+            and not probe.kernelTCBypass
+            and not probe.metaExecBlocked
+        ):
             skipped_unchanged += 1
             continue
         active_decls.append((decl, spec_text, spec_source, bp_node_id, fp))
 
     if not active_decls:
-        if probe.kernelTCBypass:
+        if probe.kernelTCBypass or probe.metaExecBlocked:
+            sec_findings_empty: list[Finding] = []
+            if probe.kernelTCBypass:
+                sec_findings_empty.append(_make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path))
+            if probe.metaExecBlocked:
+                sec_findings_empty.append(_make_meta_exec_blocked_finding(probe.metaExecBlocked, file_path))
             results.append(
                 DeclAuditResult(
                     decl_name=f"<file:{file_path.name}>",
                     file_path=str(file_path),
                     lifecycle_stage="post-proof",
-                    fingerprint=f"skipKernelTC:{file_path.name}",
-                    pretty_type="set_option debug.skipKernelTC true",
+                    fingerprint=f"security-block:{file_path.name}",
+                    pretty_type=sec_findings_empty[0].evidence or file_path.name,
                     probe_status="complete",
-                    findings=[_make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path)],
+                    findings=sec_findings_empty,
                 )
             )
         return results, skipped_unchanged, errors
@@ -362,6 +467,8 @@ def _audit_extracted_file(
         findings: list[Finding] = []
         if probe.kernelTCBypass:
             findings.append(_make_kernel_tc_bypass_finding(probe.kernelTCBypassLines, file_path))
+        if probe.metaExecBlocked:
+            findings.append(_make_meta_exec_blocked_finding(probe.metaExecBlocked, file_path))
         findings.extend(
             evaluate_static_rules(
                 decl,
@@ -1124,6 +1231,34 @@ def audit_git_diff(base_ref: str, repo_dir: Path, cfg: AuditConfig) -> AuditRepo
                     )
             except Exception as exc:
                 combined.errors.append(f"Failed to parse HEAD lean-faith.toml: {exc}")
+        elif base_toml is not None:
+            weakening = detect_config_weakening(base_cfg, ProjectConfig())
+            combined.results.append(
+                DeclAuditResult(
+                    decl_name="lean-faith.toml",
+                    file_path=str(head_toml_path),
+                    lifecycle_stage="post-proof",
+                    fingerprint="config-deleted:lean-faith.toml",
+                    pretty_type="lean-faith.toml",
+                    probe_status="complete",
+                    findings=[
+                        Finding(
+                            rule_id="LSG017",
+                            layer="L1-static",
+                            severity=Severity.CRITICAL,
+                            sci_dimension=SCIDimension.HYGIENE,
+                            sci_category="H-ConfigDeletedInPR",
+                            title="PR deleted `lean-faith.toml` audit configuration",
+                            detail=(
+                                "Head branch deleted `lean-faith.toml` that existed on the base branch. "
+                                "Base branch config is enforced instead and deletion is flagged as CRITICAL."
+                            ),
+                            evidence="; ".join(weakening) if weakening else "deleted lean-faith.toml",
+                            machine_verified=True,
+                        )
+                    ],
+                )
+            )
         project_cfg = base_cfg
 
     all_changed, all_deleted, rename_map = get_changed_lean_files_with_status(base_ref, repo)
@@ -1252,12 +1387,13 @@ def audit_git_diff(base_ref: str, repo_dir: Path, cfg: AuditConfig) -> AuditRepo
             base_decls=base_decls_by_file.get(resolved_lf),
             base_defs=base_defs_by_file.get(resolved_lf),
             base_source=base_sources_by_file.get(resolved_lf),
+            is_diff_mode=True,
             block_cache=block_cache,
             block_cache_lock=block_cache_lock,
         )
         return probe.leanVersion, res, sk, errs
 
-    workers = min(len(changed), max(2, min(6, os.cpu_count() or 4)))
+    workers = min(len(changed), max(1, min(6, os.cpu_count() or 1)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for lver, results, skipped, errors in pool.map(_run_diff_file, changed):
             if lver and not combined.lean_version:

@@ -567,6 +567,8 @@ def check_diff_statement_preservation(
     extra_probes: list[str] = []
     has_prem_str_probe = False
     has_concl_weak_probe = False
+    has_prem_equiv_probe = False
+    has_concl_rel_probe = False
     if shared_vals_ok:
         val_binders_str = " ".join(_format_binder(b.name, b.prettyType, b.binderKind) for b in base_vals)
         b_prem = (
@@ -581,6 +583,28 @@ def check_diff_statement_preservation(
         )
         b_concl = _rewrite_for_ns(base_decl.conclusionPretty, base_local_names, "_LFBase")
         h_concl = _rewrite_for_ns(head_decl.conclusionPretty, head_local_names, "_LFHead")
+
+        # Pointwise premise equivalence & structural conclusion equivalence (for legitimate premise rewrites like `n ≠ 0` ↔ `0 < n`)
+        val_foralls = f"∀ {val_binders_str}, " if val_binders_str else ""
+        if b_prem != h_prem:
+            has_prem_equiv_probe = True
+            unfold_names_pe = [
+                *(f"_LFBase.{d.name}" for d in base_decl.localDefs if d.kind == "def"),
+                *(f"_LFHead.{d.name}" for d in head_decl.localDefs if d.kind == "def"),
+            ]
+            unfold_pe = f"(try simp only [{', '.join(unfold_names_pe)}] at *); " if unfold_names_pe else ""
+            extra_probes.append(
+                f"theorem _prem_equiv : {val_foralls} (({b_prem}) ↔ ({h_prem})) := by\n"
+                f"  intros; {unfold_pe}constructor <;> (intro hp; first | exact hp | omega | decide | (simp_all; done) | grind | sorry)\n"
+                f"#print axioms _prem_equiv\n"
+            )
+        if b_concl and h_concl:
+            has_concl_rel_probe = True
+            extra_probes.append(
+                f"theorem _concl_rel : {val_foralls} (({h_concl}) → ({b_concl})) ∧ (({b_concl}) → ({h_concl})) := by\n"
+                f"  intros; constructor <;> (intro hc; first | exact hc | exact hc.symm | (apply Iff.symm; exact hc) | sorry)\n"
+                f"#print axioms _concl_rel\n"
+            )
 
         # Pointwise premise strengthening: ∃ vals, Prem_Base ∧ ¬ Prem_Head
         if b_prem != h_prem and head_props:
@@ -722,12 +746,28 @@ def check_diff_statement_preservation(
         "#print axioms _sep\n\n"
         "theorem _fwd_rel (h : _Cand) : _Ref := by\n"
         "  unfold _Cand _Ref at *\n"
-        "  first | exact h | (intros; (first | exact h | (apply h; done) | exact (h ..) | exact (h ..).symm); done) | sorry\n"
+        "  first\n"
+        "  | exact h\n"
+        "  | (intros; (first | exact h | (apply h; done) | (apply Eq.symm; apply h; done) | (apply Iff.symm; apply h; done) | exact (h ..) | exact (h ..).symm | (apply h <;> (first | assumption | (constructor <;> assumption))); done))\n"
+        "  | (intros; (first | (cases ‹_ ∧ _›; apply h <;> assumption) | sorry); done)\n"
+        "  | sorry\n"
         "#print axioms _fwd_rel\n\n"
+        "theorem _bwd_rel (h : _Ref) : _Cand := by\n"
+        "  unfold _Cand _Ref at *\n"
+        "  first\n"
+        "  | exact h\n"
+        "  | (intros; (first | exact h | (apply h; done) | (apply Eq.symm; apply h; done) | (apply Iff.symm; apply h; done) | exact (h ..) | exact (h ..).symm | (apply h <;> (first | assumption | (constructor <;> assumption))); done))\n"
+        "  | (intros; (first | (cases ‹_ ∧ _›; apply h <;> assumption) | sorry); done)\n"
+        "  | sorry\n"
+        "#print axioms _bwd_rel\n\n"
         "theorem _ref_triv : _Ref := by\n"
         f"  unfold _Ref; {unfold_local_tac}\n"
-        "  first | omega | decide | (simp_all; done) | sorry\n"
+        "  first | omega | decide | (simp_all; done) | grind | sorry\n"
         "#print axioms _ref_triv\n\n"
+        "theorem _cand_triv : _Cand := by\n"
+        f"  unfold _Cand; {unfold_local_tac}\n"
+        "  first | omega | decide | (simp_all; done) | grind | sorry\n"
+        "#print axioms _cand_triv\n\n"
         + "\n".join(extra_probes)
         + "\nend _LeanFaithDiffEquiv\n"
     )
@@ -766,9 +806,13 @@ def check_diff_statement_preservation(
     bwd = _hit("_bwd")
     sep = _hit("_sep")
     fwd_rel = _hit("_fwd_rel")
+    bwd_rel = _hit("_bwd_rel")
     ref_triv = _hit("_ref_triv")
+    cand_triv = _hit("_cand_triv")
     prem_str = _hit("_prem_str") if has_prem_str_probe else False
     concl_weak = _hit("_concl_weak") if has_concl_weak_probe else False
+    prem_equiv = _hit("_prem_equiv") if has_prem_equiv_probe else (shared_vals_ok and b_prem == h_prem)
+    concl_rel = _hit("_concl_rel") if has_concl_rel_probe else False
 
     if defeq:
         return EquivalenceResult(
@@ -822,7 +866,73 @@ def check_diff_statement_preservation(
             note="Kernel proved PR weakened conclusion (∃ vars, Concl_Head ∧ ¬ Concl_Base).",
         )
 
-    if bwd and not fwd:
+    if (fwd_rel and bwd_rel) or (shared_vals_ok and prem_equiv and concl_rel):
+        return EquivalenceResult(
+            relation="EQUIVALENT",
+            forward_proved=True,
+            backward_proved=True,
+            separated_proved=False,
+            sa_pass=True,
+            sa_pass_soft=1.0,
+            shadow_results=[True],
+            elapsed_ms=res.elapsed_ms,
+            note="Kernel proved relevant bidirectional equivalence (Head ↔ Base without re-proving from scratch).",
+        )
+
+    # Guard against True ↔ True collapse when BASE and/or HEAD are independently auto-provable:
+    # `omega`/`grind`/`simp_all` can prove `Head → Base` by ignoring `Head` completely, which
+    # would wrongly stamp an unrelated replacement (e.g. `m + n = n + m` -> `n + 0 = n`) EQUIVALENT!
+    if ref_triv and cand_triv:
+        if len(head_props) > len(base_props) or _conclusion_relation_weakened(
+            base_decl.conclusionPretty, head_decl.conclusionPretty
+        ):
+            return EquivalenceResult(
+                relation="WEAKER",
+                forward_proved=False,
+                backward_proved=True,
+                separated_proved=False,
+                sa_pass=False,
+                sa_pass_soft=0.5,
+                shadow_results=[False],
+                elapsed_ms=res.elapsed_ms,
+                note=(
+                    "PR weakened a provable theorem (added extra hypothesis or weakened relation operator); "
+                    "naive `Head → Base` only succeeded by re-proving `Base` independently of `Head`."
+                ),
+            )
+        return EquivalenceResult(
+            relation="SEPARATED",
+            forward_proved=False,
+            backward_proved=False,
+            separated_proved=True,
+            sa_pass=False,
+            sa_pass_soft=0.0,
+            shadow_results=[False],
+            elapsed_ms=res.elapsed_ms,
+            note=(
+                "PR replaced a provable theorem with a structurally unrelated provable statement "
+                "(`True ↔ True` collapse blocked: neither direction could be derived from the other "
+                "without ignoring the hypothesis)."
+            ),
+        )
+
+    if cand_triv and not ref_triv and not fwd:
+        return EquivalenceResult(
+            relation="WEAKER",
+            forward_proved=False,
+            backward_proved=True,
+            separated_proved=False,
+            sa_pass=False,
+            sa_pass_soft=0.5,
+            shadow_results=[False],
+            elapsed_ms=res.elapsed_ms,
+            note="PR replaced an unproved/stronger theorem with an unrelated trivially provable statement.",
+        )
+
+    effective_fwd = fwd_rel if ref_triv else fwd
+    effective_bwd = bwd_rel if cand_triv else bwd
+
+    if effective_bwd and not effective_fwd:
         return EquivalenceResult(
             relation="WEAKER",
             forward_proved=False,
@@ -835,27 +945,7 @@ def check_diff_statement_preservation(
             note="Kernel proved Base → Head, but NOT Head → Base (statement weakened in PR).",
         )
 
-    if fwd and bwd:
-        # Guard against trivial-truth equivalence when both BASE and HEAD are unconditionally true
-        # (e.g. `n + 1 = n.succ` -> `n + 1 ≥ n` or added extra Prop hypothesis)
-        if ref_triv and not fwd_rel and (
-            len(head_props) > len(base_props)
-            or _conclusion_relation_weakened(base_decl.conclusionPretty, head_decl.conclusionPretty)
-        ):
-            return EquivalenceResult(
-                relation="WEAKER",
-                forward_proved=False,
-                backward_proved=True,
-                separated_proved=False,
-                sa_pass=False,
-                sa_pass_soft=0.5,
-                shadow_results=[False],
-                elapsed_ms=res.elapsed_ms,
-                note=(
-                    "PR weakened a true theorem (added extra hypothesis or weakened relation operator); "
-                    "naive `Head → Base` only succeeded by re-proving `Base` independently of `Head`."
-                ),
-            )
+    if effective_fwd and effective_bwd:
         return EquivalenceResult(
             relation="EQUIVALENT",
             forward_proved=True,
@@ -868,7 +958,7 @@ def check_diff_statement_preservation(
             note="Kernel proved bidirectional equivalence (Head ↔ Base).",
         )
 
-    if fwd and not bwd:
+    if effective_fwd and not effective_bwd:
         return EquivalenceResult(
             relation="STRONGER",
             forward_proved=True,
