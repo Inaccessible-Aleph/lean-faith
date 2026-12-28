@@ -132,7 +132,10 @@ def evaluate_junk_registry(
     seen_rule_evidence: set[tuple[str, str]] = set()
 
     for rule in all_rules:
-        matched = _match_constants(rule.constants, used_consts, fallback_text)
+        if rule.rule_id == "LSG003" and sig.supCheckedInKernel:
+            matched = _match_constants(rule.constants, set(sig.unboundedSupInf), " ".join(sig.unboundedSupInf))
+        else:
+            matched = _match_constants(rule.constants, used_consts, fallback_text)
         if not matched:
             continue
         if _has_rule_guard(rule, decl):

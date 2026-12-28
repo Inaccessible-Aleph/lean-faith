@@ -1391,15 +1391,30 @@ def _make_reachability_probes(decl: DeclIR, idx: int) -> list[_ProbeSpec]:
     return specs
 
 
+_PRIVATE_AXIOM_PREFIX_RE = re.compile(r"^_private\.(?:[^.]+\.)*\d+\.")
+
+
 def parse_print_axioms_hits(output: str) -> dict[str, bool]:
-    """Parse `#print axioms` output into `{probe_name: proved_without_sorry}`."""
+    """Parse `#print axioms` output into `{probe_name: proved_without_sorry}`.
+
+    Also records normalized names with Lean 4's `_private.<Module>.<idx>.` prefix stripped so
+    probes elaborated inside Lean 4 `module` files (where declarations outside `public section`
+    become automatically private) match cleanly.
+    """
     results: dict[str, bool] = {}
+
+    def _record(raw_name: str, proved: bool) -> None:
+        results[raw_name] = proved
+        stripped = _PRIVATE_AXIOM_PREFIX_RE.sub("", raw_name)
+        if stripped and stripped != raw_name:
+            results[stripped] = proved
+
     for m in _AXIOM_NONE_RE.finditer(output):
-        results[m.group(1)] = True
+        _record(m.group(1), True)
     for m in _AXIOM_LIST_RE.finditer(output):
         name = m.group(1)
         axioms = [tok.strip() for tok in m.group(2).split(",") if tok.strip()]
-        results[name] = "sorryAx" not in axioms
+        _record(name, "sorryAx" not in axioms)
     return results
 
 
@@ -1428,6 +1443,100 @@ def _prepend_import(header_code: str, import_line: str) -> str:
     if import_line in header_code:
         return header_code
     return f"{import_line}\n{header_code}"
+
+
+def _parse_plausible_batch_output(
+    combined: str,
+    line_spans: dict[str, tuple[int, int]],
+) -> dict[str, str]:
+    """Map `Found a counter-example!` diagnostics back to their owning declaration via line spans."""
+    results: dict[str, str] = {}
+    if "Found a counter-example!" not in combined:
+        return results
+
+    diag_re = re.compile(r"^.*?:(\d+):(\d+):\s*(?:error|warning|info):\s*(.*)$")
+    lines = combined.splitlines()
+    cur_decl: str | None = None
+    i = 0
+    while i < len(lines):
+        m = diag_re.match(lines[i])
+        if m:
+            ln = int(m.group(1))
+            cur_decl = None
+            for dname, (s_l, e_l) in line_spans.items():
+                if s_l <= ln <= e_l:
+                    cur_decl = dname
+                    break
+        if "Found a counter-example!" in lines[i]:
+            snippet = "\n".join(lines[i : i + 12])
+            ce = parse_plausible_counterexample(snippet)
+            if ce:
+                target_decl = cur_decl
+                if target_decl is None and len(line_spans) == 1:
+                    target_decl = next(iter(line_spans))
+                if target_decl is not None and target_decl not in results:
+                    results[target_decl] = ce
+        i += 1
+    return results
+
+
+def _run_plausible_batch(
+    context_code: str,
+    decls: list[DeclIR],
+    cwd: Path,
+    lake_root: Path | None,
+    timeout_s: float,
+    extra_lean_path: Path | None = None,
+    allow_meta_exec: bool = False,
+) -> tuple[dict[str, str], int, str | None]:
+    """Run `leanprover-community/plausible` for multiple `sorry` decls in ONE batched invocation.
+
+    Returns `(counterexamples_by_decl, elapsed_ms, note_if_not_clean)`.
+    Timeouts and elaboration errors are returned as advisory notes rather than blocking INCOMPLETE.
+    """
+    if not decls:
+        return {}, 0, None
+    header = (
+        f"{_prepend_import(context_code, 'import Plausible')}\n"
+        f"{_PROBE_PREAMBLE}\n"
+        "namespace _LeanFaithPlausibleBatch\n\n"
+    )
+    cur_line = header.count("\n") + 1
+    parts = [header]
+    line_spans: dict[str, tuple[int, int]] = {}
+    for idx, decl in enumerate(decls):
+        open_prefix = _extract_module_open_prefix(decl.declName)
+        probe_name = f"_lf_plausible_{idx}_{_sanitize_ident(decl.declName)}"
+        block = (
+            f"{open_prefix}"
+            f"private theorem {probe_name} : {decl.prettyType} := by\n"
+            f"  plausible\n"
+        )
+        n_lines = block.count("\n")
+        line_spans[decl.declName] = (cur_line, cur_line + max(n_lines - 1, 0))
+        parts.append(block + "\n")
+        cur_line += n_lines + 1
+    parts.append("end _LeanFaithPlausibleBatch\n")
+    snippet = "".join(parts)
+
+    res = run_lean_snippet(
+        snippet,
+        cwd=cwd,
+        lake_root=lake_root,
+        timeout_s=timeout_s,
+        extra_lean_path=extra_lean_path,
+        allow_meta_exec=allow_meta_exec,
+    )
+    combined = f"{res.stdout}\n{res.stderr}"
+    ces = _parse_plausible_batch_output(combined, line_spans)
+    note: str | None = None
+    if res.timed_out:
+        note = "plausible_timeout"
+    elif not ces and res.returncode != 0:
+        low = combined.lower()
+        if "unknown identifier" in low or "unknown module" in low or "heartbeat" in low:
+            note = "plausible_elaboration_or_heartbeat_error"
+    return ces, res.elapsed_ms, note
 
 
 def _run_plausible_probe(
@@ -1572,6 +1681,13 @@ def run_dynamic_probes_batch(
             summaries[decl.declName] = s
             findings_map[decl.declName] = []
             decl_specs: list[_ProbeSpec] = []
+
+            # Standalone `Prop`-typed `axiom` declarations have no proof body and are already
+            # flagged as CRITICAL LSG009 in Layer 1; skip theorem-signature probes cleanly.
+            if decl.kind == "axiom":
+                s.notes.append("axiom_decl_probes_skipped")
+                specs_by_decl[decl.declName] = []
+                continue
 
             # Native kernel MetaM vacuity verdict (handles hygienic macro-generated local defs
             # that cannot be named from external probe source strings without round-trip loss)
@@ -2053,45 +2169,66 @@ def run_dynamic_probes_batch(
                 )
 
         # Optional Plausible QuickCheck counterexample pass for unfalsified `sorry` declarations
+        # Batched into a single deadline-bounded Lean call so best-effort QuickCheck never blows
+        # past `total_timeout_s` or turns completed kernel probes into blocking `INCOMPLETE`.
         plausible_ok = enable_plausible and is_plausible_available(
             str(lake_root) if lake_root else None
         )
         if plausible_ok:
-            for decl in decls:
-                s = summaries[decl.declName]
-                if not decl.usesSorry or s.premises_contradictory or s.negation_provable:
-                    continue
-                s.plausible_checked = True
-                ce, ce_ms, p_inc = _run_plausible_probe(
-                    context_code=sanitized_source.rstrip() + "\n\n" if use_worker_env else context_code,
-                    decl=decl,
-                    cwd=target.parent,
-                    lake_root=lake_root,
-                    timeout_s=timeout_s,
-                    extra_lean_path=temp_olean_dir,
-                )
-                s.elapsed_ms += ce_ms
-                if p_inc:
-                    incomplete_probes_by_decl[decl.declName].append("plausible")
-                    incomplete_reasons_by_decl[decl.declName].append(p_inc)
-                elif ce:
-                    s.plausible_counterexample = ce
-                    findings_map[decl.declName].append(
-                        Finding(
-                            rule_id="LSG204",
-                            layer="L2-probe",
-                            severity=Severity.HIGH,
-                            sci_dimension=SCIDimension.SEMANTIC,
-                            sci_category="S-PlausibleCounterexample",
-                            title="Plausible found a concrete counterexample before proof search",
-                            detail=(
-                                "The `plausible` property-testing tactic falsified this `sorry`-stubbed "
-                                "declaration and shrank a concrete counterexample."
-                            ),
-                            evidence=ce,
-                            machine_verified=False,
-                        )
+            eligible_plausible = [
+                decl
+                for decl in decls
+                if decl.usesSorry
+                and decl.kind != "axiom"
+                and not summaries[decl.declName].premises_contradictory
+                and not summaries[decl.declName].negation_provable
+            ]
+            if eligible_plausible:
+                max_plausible_per_file = 12
+                batch_decls = eligible_plausible[:max_plausible_per_file]
+                for skipped_decl in eligible_plausible[max_plausible_per_file:]:
+                    summaries[skipped_decl.declName].notes.append("plausible_capped")
+                rem_budget = deadline - time.monotonic()
+                if rem_budget <= 2.0:
+                    for decl in batch_decls:
+                        summaries[decl.declName].notes.append("plausible_skipped_budget")
+                else:
+                    plausible_timeout = min(rem_budget, max(timeout_s, 30.0))
+                    ces, ce_ms, p_note = _run_plausible_batch(
+                        context_code=sanitized_source.rstrip() + "\n\n" if use_worker_env else context_code,
+                        decls=batch_decls,
+                        cwd=target.parent,
+                        lake_root=lake_root,
+                        timeout_s=plausible_timeout,
+                        extra_lean_path=temp_olean_dir,
+                        allow_meta_exec=allow_meta_exec,
                     )
+                    per_decl_ms = ce_ms // max(1, len(batch_decls))
+                    for decl in batch_decls:
+                        s = summaries[decl.declName]
+                        s.plausible_checked = True
+                        s.elapsed_ms += per_decl_ms
+                        ce = ces.get(decl.declName)
+                        if ce:
+                            s.plausible_counterexample = ce
+                            findings_map[decl.declName].append(
+                                Finding(
+                                    rule_id="LSG204",
+                                    layer="L2-probe",
+                                    severity=Severity.HIGH,
+                                    sci_dimension=SCIDimension.SEMANTIC,
+                                    sci_category="S-PlausibleCounterexample",
+                                    title="Plausible found a concrete counterexample before proof search",
+                                    detail=(
+                                        "The `plausible` property-testing tactic falsified this `sorry`-stubbed "
+                                        "declaration and shrank a concrete counterexample."
+                                    ),
+                                    evidence=ce,
+                                    machine_verified=False,
+                                )
+                            )
+                        elif p_note:
+                            s.notes.append(p_note)
 
         # Finalize probe_status & incomplete_probes for every declaration
         for decl in decls:

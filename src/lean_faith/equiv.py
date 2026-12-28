@@ -29,19 +29,21 @@ from lean_faith.lean_runner import (
     resolve_compiled_module_name,
     run_lean_snippet,
     sanitize_lean_source_for_probe,
+    strip_lean_comments_and_strings_mask,
 )
 
 _EQUIV_PREAMBLE = """
 set_option maxHeartbeats 80000
 set_option maxRecDepth 512
 set_option linter.unusedVariables false
+set_option autoImplicit true
 """
 
 _BEQ_TACTIC_CHAIN = (
     "first "
     "| exact h "
     "| assumption "
-    "| (intros; (first | exact h | (apply h; done) | exact (h ..) | exact (h ..).symm | omega | decide | grind | (simp_all; done) | (simp_all; omega) | (simp_all; grind)); done) "
+    "| (intros; (first | exact h | (apply h; done) | (apply h <;> (first | assumption | (constructor <;> assumption))) | exact (h ..) | exact (h ..).symm | omega | decide | grind | (simp_all; done) | (simp_all; omega) | (simp_all; grind)); done) "
     "| (simp_all; done) "
     "| (simp_all; omega) "
     "| omega "
@@ -50,6 +52,35 @@ _BEQ_TACTIC_CHAIN = (
     "| contradiction "
     "| sorry"
 )
+
+
+def _is_heavy_lake_project(lake_root: Path | None, merged_imp: str) -> bool:
+    """Detect Mathlib or large multi-module Lake projects whose import headers need >15s."""
+    if "Mathlib" in merged_imp:
+        return True
+    if lake_root is not None:
+        manifest = lake_root / "lake-manifest.json"
+        if manifest.is_file():
+            try:
+                txt = manifest.read_text(encoding="utf-8", errors="replace").lower()
+                if '"mathlib"' in txt:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def _diff_equiv_timeout(
+    timeout_s: float,
+    lake_root: Path | None,
+    merged_imp: str,
+    n_decls: int,
+) -> float:
+    """Compute a Mathlib-aware timeout budget for batched `_LFBase`/`_LFHead` diff snippets."""
+    n = max(1, n_decls)
+    if _is_heavy_lake_project(lake_root, merged_imp):
+        return min(max(timeout_s, 65.0 + 10.0 * n), 240.0)
+    return min(max(timeout_s, 20.0 + 5.0 * n), 120.0)
 
 
 def _find_top_level_token(text: str, tok: str, start: int = 0) -> int:
@@ -453,12 +484,22 @@ def generate_verified_shadows(
     }
 
 
-_IMPORT_LINE_RE = re.compile(r"^\s*(?:public\s+|private\s+)?import\s+.+$")
+_IMPORT_LINE_RE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import(?:\s+all)?\s+(.+)$")
 _CONCL_STRONG_REL_RE = re.compile(r"(?:=|↔)")
 _CONCL_WEAK_REL_RE = re.compile(r"(?:≤|≥|<|>|<=|>=|→|\bTrue\b)")
 _UNSCOPED_SYNTAX_CMD_RE = re.compile(
     r"^(\s*)(macro_rules|macro|syntax|notation|infixl|infixr|infix|prefix|postfix|elab_rules|elab)\b"
 )
+_MODULE_EXPOSE_PUB_SECTION_RE = re.compile(r"^(\s*)(?:@\[[^\]]*\bexpose\b[^\]]*\]\s+)?public\s+section(?:\s+(\S+))?\s*$")
+_MODULE_PUBLIC_MOD_RE = re.compile(
+    r"^(\s*(?:@\[[^\]]*\]\s+)*)public\s+"
+    r"(def|abbrev|theorem|lemma|structure|inductive|class|instance|axiom|opaque|"
+    r"noncomputable|protected|partial|unsafe|scoped|local|meta)\b"
+)
+_MODULE_EXPOSE_ONLY_ATTR_RE = re.compile(r"@\[\s*expose\s*\]\s*")
+_MODULE_EXPOSE_IN_ATTR_RE = re.compile(r"(@\[[^\]]*)\bexpose\s*,\s*|,\s*\bexpose\b(?=[^\]]*\])")
+_ANON_SECTION_RE = re.compile(r"^\s*section\s*$")
+_BARE_END_RE = re.compile(r"^\s*end\s*$")
 
 
 def _scope_syntax_cmds_local(body: str) -> str:
@@ -474,21 +515,112 @@ def _scope_syntax_cmds_local(body: str) -> str:
     return "\n".join(out)
 
 
+def _normalize_module_body(body: str) -> str:
+    """Strip Lean 4 `module`-only visibility directives so a `module` file body can be safely
+    elaborated inside a non-`module` `_LFBase`/`_LFHead` diff namespace wrapper."""
+    mask = strip_lean_comments_and_strings_mask(body)
+    lines = body.splitlines(keepends=True)
+    # Pre-scan anonymous `section` vs bare `end` counts to decide whether an anonymous
+    # `public section` has a matching `end` or is file-wide (unclosed, the Mathlib norm).
+    anon_pub_sections = 0
+    anon_plain_sections = 0
+    bare_ends = 0
+    offset = 0
+    line_exec_flags: list[bool] = []
+    for line in lines:
+        l_len = len(line)
+        lmask = mask[offset : offset + l_len]
+        offset += l_len
+        body_ln = line.rstrip("\r\n")
+        first_non_ws = len(body_ln) - len(body_ln.lstrip(" \t"))
+        is_exec = first_non_ws < len(lmask) and lmask[first_non_ws]
+        line_exec_flags.append(is_exec)
+        if not is_exec:
+            continue
+        m_ps = _MODULE_EXPOSE_PUB_SECTION_RE.match(body_ln)
+        if m_ps and not m_ps.group(2):
+            anon_pub_sections += 1
+        elif _ANON_SECTION_RE.match(body_ln):
+            anon_plain_sections += 1
+        elif _BARE_END_RE.match(body_ln):
+            bare_ends += 1
+
+    # Number of anonymous `public section` lines that actually have a matching bare `end`
+    closable_pub_sections = max(0, bare_ends - anon_plain_sections)
+    kept_pub_sections = 0
+
+    out_lines: list[str] = []
+    for line, is_exec in zip(lines, line_exec_flags, strict=True):
+        if not is_exec:
+            out_lines.append(line)
+            continue
+        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body_ln = line[: -len(eol)] if eol else line
+
+        m_ps = _MODULE_EXPOSE_PUB_SECTION_RE.match(body_ln)
+        if m_ps:
+            indent, sec_name = m_ps.group(1), m_ps.group(2)
+            if sec_name:
+                out_lines.append(f"{indent}section {sec_name}{eol}")
+            elif kept_pub_sections < closable_pub_sections:
+                kept_pub_sections += 1
+                out_lines.append(f"{indent}section{eol}")
+            else:
+                out_lines.append(f"{indent}-- [lean-faith: module public section normalized]{eol}")
+            continue
+
+        cleaned = _MODULE_EXPOSE_ONLY_ATTR_RE.sub("", body_ln)
+        cleaned = _MODULE_EXPOSE_IN_ATTR_RE.sub(lambda m: m.group(1) or "", cleaned)
+        cleaned = _MODULE_PUBLIC_MOD_RE.sub(r"\1\2", cleaned)
+        out_lines.append(cleaned + eol)
+
+    return "".join(out_lines)
+
+
 def _split_imports_and_body(source: str, allow_meta_exec: bool = False) -> tuple[list[str], str]:
-    """Hoist leading `import` statements so a file's body can be safely wrapped in a namespace."""
+    """Hoist leading `import` statements (and skip comments / `module` header) so a file's body
+    can be safely wrapped in a `_LFBase`/`_LFHead` diff namespace."""
     sanitized = sanitize_lean_source_for_probe(source, allow_meta_exec=allow_meta_exec)
+    mask = strip_lean_comments_and_strings_mask(sanitized)
+    lines = sanitized.splitlines(keepends=True)
     imports: list[str] = []
     body_lines: list[str] = []
     in_header = True
-    for line in sanitized.splitlines():
-        s = line.strip()
-        if in_header and (_IMPORT_LINE_RE.match(line) or not s or s.startswith("--")):
-            if _IMPORT_LINE_RE.match(line):
-                imports.append(s)
-            continue
-        in_header = False
-        body_lines.append(line)
-    return imports, _scope_syntax_cmds_local("\n".join(body_lines))
+    was_module = False
+    offset = 0
+
+    for line in lines:
+        l_len = len(line)
+        lmask = mask[offset : offset + l_len]
+        offset += l_len
+        body_ln = line.rstrip("\r\n")
+        s = body_ln.strip()
+        has_exec = any(lmask[i] and not line[i].isspace() for i in range(l_len))
+
+        if in_header:
+            if not has_exec:
+                # Blank line, `--` line comment, or `/- ... -/` copyright block comment in header
+                continue
+            if s == "module":
+                was_module = True
+                continue
+            m_imp = _IMPORT_LINE_RE.match(body_ln)
+            if m_imp:
+                mod_target = m_imp.group(1).strip()
+                # Strip any trailing inline comment on the import line
+                if " --" in mod_target:
+                    mod_target = mod_target.split(" --", 1)[0].strip()
+                if mod_target:
+                    imports.append(f"import {mod_target}")
+                continue
+            in_header = False
+
+        body_lines.append(body_ln)
+
+    body_text = "\n".join(body_lines)
+    if was_module:
+        body_text = _normalize_module_body(body_text)
+    return imports, _scope_syntax_cmds_local(body_text)
 
 
 def _merge_imports(imp_a: list[str], imp_b: list[str]) -> str:
@@ -518,52 +650,28 @@ def _conclusion_relation_weakened(base_concl: str, head_concl: str) -> bool:
     return bool(_CONCL_STRONG_REL_RE.search(bc) and not _CONCL_STRONG_REL_RE.search(hc) and _CONCL_WEAK_REL_RE.search(hc))
 
 
-def check_diff_statement_preservation(
+def _build_diff_decl_subblock(
+    idx: int,
     base_decl: DeclIR,
     head_decl: DeclIR,
-    base_source: str,
-    head_source: str,
-    file_path: Path,
-    timeout_s: float = 20.0,
-    allow_meta_exec: bool = False,
-) -> EquivalenceResult:
-    """Diff-aware semantic preservation check comparing BASE vs HEAD with their OWN local definitions.
+    base_file_def_names: set[str] | None,
+    head_file_def_names: set[str] | None,
+    use_file_env: bool = False,
+) -> tuple[str, dict[str, bool]]:
+    """Build one isolated `namespace _D{idx} ... end _D{idx}` diff-equivalence block.
 
-    Closes three CI-gate bypasses in `lean-faith diff`:
-      1. Hollowed-out local `def`/`structure` referenced by a theorem (BASE runs in `_LFBase`,
-         HEAD runs in `_LFHead`, so `_Cand` and `_Ref` each bind their own definitions!).
-      2. Weakening a TRUE theorem (e.g. adding extra hypothesis `n > 10` to `n + 0 = n`, or
-         changing `n > 5 → n > 0` to `n > 10 → n > 0`, or weakening `=` to `≤`/`True`), where
-         naive `Head → Base` succeeds by ignoring `h` and re-proving `Base` via `omega`.
-      3. Pretty-printing drift (extracts exact kernel types via `_lf_typeof @_LFHead.d` / `_LFBase.d`).
+    When `use_file_env=True` (zero in-file definitions referenced by either BASE or HEAD),
+    checks directly against HEAD's cached `fileEnv` without wrapping the file in `_LFBase`/
+    `_LFHead` namespaces (avoiding `namespace MeasureTheory` shadowing and Mathlib re-elaboration).
     """
-    target = file_path.resolve()
-    cwd = target.parent
-    lake_root = find_lake_root(target)
-
-    # Check if we can isolate both BASE and HEAD in separate namespaces
-    use_isolated = (
-        base_decl.kind != "example"
-        and head_decl.kind != "example"
-        and base_decl.levelParams == head_decl.levelParams
-    )
-    if not use_isolated:
-        return check_statement_equivalence(
-            candidate_prop=head_decl.probeType or head_decl.prettyType,
-            reference_prop=base_decl.probeType or base_decl.prettyType,
-            context_file=target,
-            timeout_s=timeout_s,
-        )
-
-    imp_b, body_b = _split_imports_and_body(base_source, allow_meta_exec=allow_meta_exec)
-    imp_h, body_h = _split_imports_and_body(head_source, allow_meta_exec=allow_meta_exec)
-    merged_imp = _merge_imports(imp_b, imp_h)
-
-    lvl_suf = ".{" + ", ".join(base_decl.levelParams) + "}" if base_decl.levelParams else ""
+    head_lvls = list(head_decl.levelParams)
+    base_lvls = list(base_decl.levelParams)
+    all_lvls = list(dict.fromkeys([*base_lvls, *head_lvls]))
+    head_lvl_suf = ".{" + ", ".join(head_lvls) + "}" if head_lvls else ""
+    base_lvl_suf = ".{" + ", ".join(base_lvls) + "}" if base_lvls else ""
+    all_lvl_suf = ".{" + ", ".join(all_lvls) + "}" if all_lvls else ""
     dname = head_decl.declName
 
-    # Build optional pointwise premise-strengthening & conclusion-weakening checks when
-    # BASE and HEAD share matching non-Prop binders (catches weakening TRUE theorems!)
     base_vals = [b for b in base_decl.binders if not b.isProp and not b.isInstance]
     head_vals = [b for b in head_decl.binders if not b.isProp and not b.isInstance]
     base_props = [b for b in base_decl.binders if b.isProp and not b.isInstance]
@@ -578,15 +686,39 @@ def check_diff_statement_preservation(
             for bv, hv in zip(base_vals, head_vals, strict=True)
         )
     )
-    base_local_names = [d.name for d in base_decl.localDefs]
-    head_local_names = [d.name for d in head_decl.localDefs]
+
+    base_local_names = (
+        []
+        if use_file_env
+        else [
+            d.name for d in base_decl.localDefs
+            if base_file_def_names is None or d.name in base_file_def_names
+        ]
+    )
+    head_local_names = (
+        []
+        if use_file_env
+        else [
+            d.name for d in head_decl.localDefs
+            if head_file_def_names is None or d.name in head_file_def_names
+        ]
+    )
+    base_local_set = set(base_local_names)
+    head_local_set = set(head_local_names)
+
+    def _qual_base_def(dname_local: str) -> str:
+        return f"_LFBase.{dname_local}" if dname_local in base_local_set else dname_local
+
+    def _qual_head_def(dname_local: str) -> str:
+        return f"_LFHead.{dname_local}" if dname_local in head_local_set else dname_local
 
     extra_probes: list[str] = []
     has_prem_str_probe = False
     has_concl_weak_probe = False
     has_prem_equiv_probe = False
     has_concl_rel_probe = False
-    if shared_vals_ok:
+    same_prem = False
+    if shared_vals_ok and not all_lvls:
         val_binders_str = " ".join(_format_binder(b.name, b.prettyType, b.binderKind) for b in base_vals)
         b_prem = (
             " ∧ ".join(f"({_rewrite_for_ns(b.prettyType, base_local_names, '_LFBase')})" for b in base_props)
@@ -598,17 +730,17 @@ def check_diff_statement_preservation(
             if head_props
             else "True"
         )
+        same_prem = b_prem == h_prem
         b_concl = _rewrite_for_ns(base_decl.conclusionPretty, base_local_names, "_LFBase")
         h_concl = _rewrite_for_ns(head_decl.conclusionPretty, head_local_names, "_LFHead")
 
-        # Pointwise premise equivalence & structural conclusion equivalence (for legitimate premise rewrites like `n ≠ 0` ↔ `0 < n`)
         val_foralls = f"∀ {val_binders_str}, " if val_binders_str else ""
         if b_prem != h_prem:
             has_prem_equiv_probe = True
-            unfold_names_pe = [
-                *(f"_LFBase.{d.name}" for d in base_decl.localDefs if d.kind == "def"),
-                *(f"_LFHead.{d.name}" for d in head_decl.localDefs if d.kind == "def"),
-            ]
+            unfold_names_pe = list(dict.fromkeys([
+                *(_qual_base_def(d.name) for d in base_decl.localDefs if d.kind == "def"),
+                *(_qual_head_def(d.name) for d in head_decl.localDefs if d.kind == "def"),
+            ]))
             unfold_pe = f"(try simp only [{', '.join(unfold_names_pe)}] at *); " if unfold_names_pe else ""
             extra_probes.append(
                 f"theorem _prem_equiv : {val_foralls} (({b_prem}) ↔ ({h_prem})) := by\n"
@@ -623,20 +755,18 @@ def check_diff_statement_preservation(
                 f"#print axioms _concl_rel\n"
             )
 
-        # Pointwise premise strengthening: ∃ vals, Prem_Base ∧ ¬ Prem_Head
         if b_prem != h_prem and head_props:
             has_prem_str_probe = True
-            unfold_names = [
-                *(f"_LFBase.{d.name}" for d in base_decl.localDefs if d.kind == "def"),
-                *(f"_LFHead.{d.name}" for d in head_decl.localDefs if d.kind == "def"),
-            ]
+            unfold_names = list(dict.fromkeys([
+                *(_qual_base_def(d.name) for d in base_decl.localDefs if d.kind == "def"),
+                *(_qual_head_def(d.name) for d in head_decl.localDefs if d.kind == "def"),
+            ]))
             unfold_step = f"(try simp only [{', '.join(unfold_names)}] at *); " if unfold_names else ""
             val_exists = (
                 " ".join(f"∃ {b.name} : {b.prettyType}," for b in base_vals)
                 if base_vals
                 else ""
             )
-            # Build simple witness candidates (0, 1, extracted literals) for existential proof
             lit_matches = re.findall(r"(?<![A-Za-z0-9_])(-?\d+)(?![A-Za-z0-9_])", f"{b_prem} {h_prem}")
             lits = list(dict.fromkeys([0, 1, 2, *(int(x) for x in lit_matches[:8])]))
             wit_branches: list[str] = []
@@ -669,13 +799,12 @@ def check_diff_statement_preservation(
                 f"#print axioms _prem_str\n"
             )
 
-        # Pointwise conclusion weakening: ∃ vals, Concl_Head ∧ ¬ Concl_Base
         if b_concl and h_concl and b_concl != h_concl:
             has_concl_weak_probe = True
-            unfold_names = [
-                *(f"_LFBase.{d.name}" for d in base_decl.localDefs if d.kind == "def"),
-                *(f"_LFHead.{d.name}" for d in head_decl.localDefs if d.kind == "def"),
-            ]
+            unfold_names = list(dict.fromkeys([
+                *(_qual_base_def(d.name) for d in base_decl.localDefs if d.kind == "def"),
+                *(_qual_head_def(d.name) for d in head_decl.localDefs if d.kind == "def"),
+            ]))
             unfold_step = f"(try simp only [{', '.join(unfold_names)}] at *); " if unfold_names else ""
             val_exists = (
                 " ".join(f"∃ {b.name} : {b.prettyType}," for b in base_vals)
@@ -713,12 +842,11 @@ def check_diff_statement_preservation(
                 f"  first | {wit_chain}\n"
                 f"#print axioms _concl_weak\n"
             )
-            _ = val_binders_str
 
-    unfold_all_local = [
-        *(f"_LFBase.{d.name}" for d in base_decl.localDefs if d.kind == "def"),
-        *(f"_LFHead.{d.name}" for d in head_decl.localDefs if d.kind == "def"),
-    ]
+    unfold_all_local = list(dict.fromkeys([
+        *(_qual_base_def(d.name) for d in base_decl.localDefs if d.kind == "def"),
+        *(_qual_head_def(d.name) for d in head_decl.localDefs if d.kind == "def"),
+    ]))
     unfold_local_tac = f"(try simp only [{', '.join(unfold_all_local)}] at *); " if unfold_all_local else ""
 
     cand_stmt_ns = _rewrite_for_ns(
@@ -730,97 +858,90 @@ def check_diff_statement_preservation(
 
     rt_checks = ""
     if not base_decl.isMacroGenerated and not head_decl.isMacroGenerated:
-        rt_checks = (
-            f"theorem _rt_head : (_lf_typeof @_LFHead.{dname}{lvl_suf}) = _Cand := rfl\n"
-            f"theorem _rt_base : (_lf_typeof @_LFBase.{dname}{lvl_suf}) = _Ref := rfl\n\n"
-        )
+        if use_file_env:
+            rt_checks = (
+                f"theorem _rt_head{head_lvl_suf} : (_lf_typeof @{dname}{head_lvl_suf}) = _Cand{head_lvl_suf} := rfl\n\n"
+            )
+        else:
+            rt_checks = (
+                f"theorem _rt_head{head_lvl_suf} : (_lf_typeof @_LFHead.{dname}{head_lvl_suf}) = _Cand{head_lvl_suf} := rfl\n"
+                f"theorem _rt_base{base_lvl_suf} : (_lf_typeof @_LFBase.{dname}{base_lvl_suf}) = _Ref{base_lvl_suf} := rfl\n\n"
+            )
 
-    code = (
-        f"{merged_imp}"
-        "namespace _LFBase\n"
-        f"{body_b}\n"
-        "end _LFBase\n\n"
-        "namespace _LFHead\n"
-        f"{body_h}\n"
-        "end _LFHead\n\n"
-        f"{_EQUIV_PREAMBLE}\n"
-        "namespace _LeanFaithDiffEquiv\n\n"
-        "private abbrev _lf_typeof.{_lf_u} {α : Sort _lf_u} (_ : α) : Sort _lf_u := α\n"
-        f"private abbrev _Cand : Prop := ({cand_stmt_ns})\n"
-        f"private abbrev _Ref  : Prop := ({ref_stmt_ns})\n\n"
-        # Kernel round-trip checks ensure _Cand/_Ref are definitionally equal to the true
-        # kernel types of _LFHead.d and _LFBase.d WITHOUT leaking `sorryAx` into _fwd/_bwd/_sep!
+    sub = (
+        f"namespace _D{idx}\n"
+        f"private abbrev _Cand{head_lvl_suf} : Prop := ({cand_stmt_ns})\n"
+        f"private abbrev _Ref{base_lvl_suf}  : Prop := ({ref_stmt_ns})\n\n"
         f"{rt_checks}"
-        "theorem _defeq : _Cand = _Ref := by\n"
+        f"theorem _defeq{all_lvl_suf} : _Cand{head_lvl_suf} = _Ref{base_lvl_suf} := by\n"
         "  first | rfl | sorry\n"
         "#print axioms _defeq\n\n"
-        "theorem _fwd (h : _Cand) : _Ref := by\n"
+        f"theorem _fwd{all_lvl_suf} (h : _Cand{head_lvl_suf}) : _Ref{base_lvl_suf} := by\n"
         f"  unfold _Cand _Ref at *; {unfold_local_tac}\n"
         f"  {_BEQ_TACTIC_CHAIN}\n"
         "#print axioms _fwd\n\n"
-        "theorem _bwd (h : _Ref) : _Cand := by\n"
+        f"theorem _bwd{all_lvl_suf} (h : _Ref{base_lvl_suf}) : _Cand{head_lvl_suf} := by\n"
         f"  unfold _Cand _Ref at *; {unfold_local_tac}\n"
         f"  {_BEQ_TACTIC_CHAIN}\n"
         "#print axioms _bwd\n\n"
-        "theorem _sep : ¬ (_Cand ↔ _Ref) := by\n"
+        f"theorem _sep{all_lvl_suf} : ¬ (_Cand{head_lvl_suf} ↔ _Ref{base_lvl_suf}) := by\n"
         f"  unfold _Cand _Ref; {unfold_local_tac}\n"
         "  intro hiff\n"
         "  first | grind | (revert hiff; decide) | (simp_all; done) | omega | sorry\n"
         "#print axioms _sep\n\n"
-        "theorem _fwd_rel (h : _Cand) : _Ref := by\n"
+        f"theorem _fwd_rel{all_lvl_suf} (h : _Cand{head_lvl_suf}) : _Ref{base_lvl_suf} := by\n"
         "  unfold _Cand _Ref at *\n"
         "  first\n"
         "  | exact h\n"
-        "  | (intros; (first | exact h | (apply h; done) | (apply Eq.symm; apply h; done) | (apply Iff.symm; apply h; done) | exact (h ..) | exact (h ..).symm | (apply h <;> (first | assumption | (constructor <;> assumption))); done))\n"
+        "  | (intros; (first | exact h | (apply h; done) | (apply Eq.symm; apply h; done) | (apply Iff.symm; apply h; done) | exact (h ..) | exact (h ..).symm | (apply h <;> (first | assumption | (constructor <;> assumption) | omega | decide)); done))\n"
         "  | (intros; (first | (cases ‹_ ∧ _›; apply h <;> assumption) | sorry); done)\n"
         "  | sorry\n"
         "#print axioms _fwd_rel\n\n"
-        "theorem _bwd_rel (h : _Ref) : _Cand := by\n"
+        f"theorem _bwd_rel{all_lvl_suf} (h : _Ref{base_lvl_suf}) : _Cand{head_lvl_suf} := by\n"
         "  unfold _Cand _Ref at *\n"
         "  first\n"
         "  | exact h\n"
-        "  | (intros; (first | exact h | (apply h; done) | (apply Eq.symm; apply h; done) | (apply Iff.symm; apply h; done) | exact (h ..) | exact (h ..).symm | (apply h <;> (first | assumption | (constructor <;> assumption))); done))\n"
+        "  | (intros; (first | exact h | (apply h; done) | (apply Eq.symm; apply h; done) | (apply Iff.symm; apply h; done) | exact (h ..) | exact (h ..).symm | (apply h <;> (first | assumption | (constructor <;> assumption) | omega | decide)); done))\n"
         "  | (intros; (first | (cases ‹_ ∧ _›; apply h <;> assumption) | sorry); done)\n"
         "  | sorry\n"
         "#print axioms _bwd_rel\n\n"
-        "theorem _ref_triv : _Ref := by\n"
+        f"theorem _ref_triv{base_lvl_suf} : _Ref{base_lvl_suf} := by\n"
         f"  unfold _Ref; {unfold_local_tac}\n"
         "  first | omega | decide | (simp_all; done) | grind | sorry\n"
         "#print axioms _ref_triv\n\n"
-        "theorem _cand_triv : _Cand := by\n"
+        f"theorem _cand_triv{head_lvl_suf} : _Cand{head_lvl_suf} := by\n"
         f"  unfold _Cand; {unfold_local_tac}\n"
         "  first | omega | decide | (simp_all; done) | grind | sorry\n"
         "#print axioms _cand_triv\n\n"
         + "\n".join(extra_probes)
-        + "\nend _LeanFaithDiffEquiv\n"
+        + f"\nend _D{idx}\n"
     )
+    flags = {
+        "shared_vals_ok": bool(shared_vals_ok and not all_lvls),
+        "same_prem": same_prem,
+        "has_prem_str": has_prem_str_probe,
+        "has_concl_weak": has_concl_weak_probe,
+        "has_prem_equiv": has_prem_equiv_probe,
+        "has_concl_rel": has_concl_rel_probe,
+    }
+    return sub, flags
 
-    res = run_lean_snippet(
-        code,
-        cwd=cwd,
-        lake_root=lake_root,
-        timeout_s=timeout_s,
-        allow_meta_exec=allow_meta_exec,
-    )
-    combined = f"{res.stdout}\n{res.stderr}"
-    hits = parse_print_axioms_hits(combined)
-    err_lines = find_lean_error_lines(combined)
 
-    required = ("_defeq", "_fwd", "_bwd", "_sep")
-    missing = [k for k in required if f"_LeanFaithDiffEquiv.{k}" not in hits and k not in hits]
-
-    if res.timed_out or err_lines or missing:
-        # Never fall back to unguarded `check_statement_equivalence` (which suffers from True↔True collapse)!
-        # Fail closed as ERROR so diff never returns exit code 0 when BASE vs HEAD comparison failed.
-        err_line = next((ln.strip() for ln in combined.splitlines() if "error" in ln.lower()), "")
-        return EquivalenceResult(
-            relation="ERROR",
-            elapsed_ms=res.elapsed_ms,
-            note=err_line or "Diff equivalence check failed while comparing BASE vs HEAD namespaces.",
-        )
+def _classify_diff_decl_hits(
+    idx: int,
+    base_decl: DeclIR,
+    head_decl: DeclIR,
+    flags: dict[str, bool],
+    hits: dict[str, bool],
+    elapsed_ms: int,
+) -> EquivalenceResult:
+    ns_prefix = f"_LeanFaithDiffEquiv._D{idx}"
 
     def _hit(k: str) -> bool:
-        return hits.get(f"_LeanFaithDiffEquiv.{k}", hits.get(k, False))
+        return hits.get(f"{ns_prefix}.{k}", hits.get(f"_D{idx}.{k}", False))
+
+    base_props = [b for b in base_decl.binders if b.isProp and not b.isInstance]
+    head_props = [b for b in head_decl.binders if b.isProp and not b.isInstance]
 
     defeq = _hit("_defeq")
     fwd = _hit("_fwd")
@@ -830,10 +951,10 @@ def check_diff_statement_preservation(
     bwd_rel = _hit("_bwd_rel")
     ref_triv = _hit("_ref_triv")
     cand_triv = _hit("_cand_triv")
-    prem_str = _hit("_prem_str") if has_prem_str_probe else False
-    concl_weak = _hit("_concl_weak") if has_concl_weak_probe else False
-    prem_equiv = _hit("_prem_equiv") if has_prem_equiv_probe else (shared_vals_ok and b_prem == h_prem)
-    concl_rel = _hit("_concl_rel") if has_concl_rel_probe else False
+    prem_str = _hit("_prem_str") if flags["has_prem_str"] else False
+    concl_weak = _hit("_concl_weak") if flags["has_concl_weak"] else False
+    prem_equiv = _hit("_prem_equiv") if flags["has_prem_equiv"] else (flags["shared_vals_ok"] and flags["same_prem"])
+    concl_rel = _hit("_concl_rel") if flags["has_concl_rel"] else False
 
     if defeq:
         return EquivalenceResult(
@@ -844,7 +965,7 @@ def check_diff_statement_preservation(
             sa_pass=True,
             sa_pass_soft=1.0,
             shadow_results=[True],
-            elapsed_ms=res.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             note="Kernel proved definitional equality (rfl) between BASE and HEAD statements.",
         )
 
@@ -857,7 +978,7 @@ def check_diff_statement_preservation(
             sa_pass=False,
             sa_pass_soft=0.0,
             shadow_results=[fwd],
-            elapsed_ms=res.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             note="Kernel proved BASE and HEAD statements are NOT logically equivalent (¬ (Head ↔ Base)).",
         )
 
@@ -870,7 +991,7 @@ def check_diff_statement_preservation(
             sa_pass=False,
             sa_pass_soft=0.5 if bwd else 0.0,
             shadow_results=[False],
-            elapsed_ms=res.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             note="Kernel proved PR strengthened hypotheses (∃ vars, Prem_Base ∧ ¬ Prem_Head), weakening the theorem.",
         )
 
@@ -883,11 +1004,11 @@ def check_diff_statement_preservation(
             sa_pass=False,
             sa_pass_soft=0.5 if bwd else 0.0,
             shadow_results=[False],
-            elapsed_ms=res.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             note="Kernel proved PR weakened conclusion (∃ vars, Concl_Head ∧ ¬ Concl_Base).",
         )
 
-    if (fwd_rel and bwd_rel) or (shared_vals_ok and prem_equiv and concl_rel):
+    if (fwd_rel and bwd_rel) or (flags["shared_vals_ok"] and prem_equiv and concl_rel):
         return EquivalenceResult(
             relation="EQUIVALENT",
             forward_proved=True,
@@ -896,13 +1017,36 @@ def check_diff_statement_preservation(
             sa_pass=True,
             sa_pass_soft=1.0,
             shadow_results=[True],
-            elapsed_ms=res.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             note="Kernel proved relevant bidirectional equivalence (Head ↔ Base without re-proving from scratch).",
         )
 
-    # Guard against True ↔ True collapse when BASE and/or HEAD are independently auto-provable:
-    # `omega`/`grind`/`simp_all` can prove `Head → Base` by ignoring `Head` completely, which
-    # would wrongly stamp an unrelated replacement (e.g. `m + n = n + m` -> `n + 0 = n`) EQUIVALENT!
+    if fwd_rel and not bwd_rel:
+        return EquivalenceResult(
+            relation="STRONGER",
+            forward_proved=True,
+            backward_proved=False,
+            separated_proved=False,
+            sa_pass=False,
+            sa_pass_soft=0.5,
+            shadow_results=[True],
+            elapsed_ms=elapsed_ms,
+            note="Kernel proved relevant Head → Base (PR statement is strictly stronger than Base).",
+        )
+
+    if bwd_rel and not fwd_rel:
+        return EquivalenceResult(
+            relation="WEAKER",
+            forward_proved=False,
+            backward_proved=True,
+            separated_proved=False,
+            sa_pass=False,
+            sa_pass_soft=0.5,
+            shadow_results=[False],
+            elapsed_ms=elapsed_ms,
+            note="Kernel proved relevant Base → Head, but NOT Head → Base (statement weakened in PR).",
+        )
+
     if ref_triv and cand_triv:
         if len(head_props) > len(base_props) or _conclusion_relation_weakened(
             base_decl.conclusionPretty, head_decl.conclusionPretty
@@ -915,7 +1059,7 @@ def check_diff_statement_preservation(
                 sa_pass=False,
                 sa_pass_soft=0.5,
                 shadow_results=[False],
-                elapsed_ms=res.elapsed_ms,
+                elapsed_ms=elapsed_ms,
                 note=(
                     "PR weakened a provable theorem (added extra hypothesis or weakened relation operator); "
                     "naive `Head → Base` only succeeded by re-proving `Base` independently of `Head`."
@@ -929,7 +1073,7 @@ def check_diff_statement_preservation(
             sa_pass=False,
             sa_pass_soft=0.0,
             shadow_results=[False],
-            elapsed_ms=res.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             note=(
                 "PR replaced a provable theorem with a structurally unrelated provable statement "
                 "(`True ↔ True` collapse blocked: neither direction could be derived from the other "
@@ -946,7 +1090,7 @@ def check_diff_statement_preservation(
             sa_pass=False,
             sa_pass_soft=0.5,
             shadow_results=[False],
-            elapsed_ms=res.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             note="PR replaced an unproved/stronger theorem with an unrelated trivially provable statement.",
         )
 
@@ -962,7 +1106,7 @@ def check_diff_statement_preservation(
             sa_pass=False,
             sa_pass_soft=0.5,
             shadow_results=[False],
-            elapsed_ms=res.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             note="Kernel proved Base → Head, but NOT Head → Base (statement weakened in PR).",
         )
 
@@ -975,7 +1119,7 @@ def check_diff_statement_preservation(
             sa_pass=True,
             sa_pass_soft=1.0,
             shadow_results=[True],
-            elapsed_ms=res.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             note="Kernel proved bidirectional equivalence (Head ↔ Base).",
         )
 
@@ -988,7 +1132,7 @@ def check_diff_statement_preservation(
             sa_pass=False,
             sa_pass_soft=0.5,
             shadow_results=[True],
-            elapsed_ms=res.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             note="Kernel proved Head → Base (PR statement is at least as strong as Base).",
         )
 
@@ -1000,9 +1144,203 @@ def check_diff_statement_preservation(
         sa_pass=False,
         sa_pass_soft=0.0,
         shadow_results=[False],
-        elapsed_ms=res.elapsed_ms,
+        elapsed_ms=elapsed_ms,
         note="Modified theorem statement is not definitionally equal to Base and equivalence could not be proved.",
     )
+
+
+def check_diff_statement_preservation_batch(
+    pairs: list[tuple[DeclIR, DeclIR]],
+    base_source: str,
+    head_source: str,
+    file_path: Path,
+    timeout_s: float = 20.0,
+    allow_meta_exec: bool = False,
+    base_file_def_names: set[str] | None = None,
+    head_file_def_names: set[str] | None = None,
+) -> dict[str, EquivalenceResult]:
+    """Per-file batched BASE-vs-HEAD semantic preservation check.
+
+    Elaborates `merged_imp + namespace _LFBase + namespace _LFHead` ONCE per file (instead of
+    once per modified declaration), isolating each declaration in its own `_D{i}` sub-namespace
+    with per-declaration line-span error isolation and Mathlib-aware timeout scaling.
+    """
+    if not pairs:
+        return {}
+    target = file_path.resolve()
+    cwd = target.parent
+    lake_root = find_lake_root(target)
+
+    out: dict[str, EquivalenceResult] = {}
+    env_pairs: list[tuple[DeclIR, DeclIR]] = []
+    ns_pairs: list[tuple[DeclIR, DeclIR]] = []
+    for base_decl, head_decl in pairs:
+        if base_decl.kind == "example" or head_decl.kind == "example":
+            out[head_decl.declName] = check_statement_equivalence(
+                candidate_prop=head_decl.probeType or head_decl.prettyType,
+                reference_prop=base_decl.probeType or base_decl.prettyType,
+                context_file=target,
+                timeout_s=timeout_s,
+            )
+            continue
+        refs_infile_base = base_file_def_names is None or any(
+            d.name in base_file_def_names for d in base_decl.localDefs
+        )
+        refs_infile_head = head_file_def_names is None or any(
+            d.name in head_file_def_names for d in head_decl.localDefs
+        )
+        if (
+            not refs_infile_base
+            and not refs_infile_head
+            and base_decl.probeTypeVerified
+            and head_decl.probeTypeVerified
+        ):
+            env_pairs.append((base_decl, head_decl))
+        else:
+            ns_pairs.append((base_decl, head_decl))
+
+    def _run_batch(
+        batch_pairs: list[tuple[DeclIR, DeclIR]],
+        header: str,
+        eff_merged_imp: str,
+        use_file_env: bool,
+    ) -> dict[str, EquivalenceResult]:
+        header_end_line = header.count("\n")
+        cur_line = header_end_line + 1
+        parts = [header]
+        spans: dict[int, tuple[int, int]] = {}
+        flags_by_idx: dict[int, dict[str, bool]] = {}
+        for i, (bd, hd) in enumerate(batch_pairs):
+            sub, flg = _build_diff_decl_subblock(
+                idx=i,
+                base_decl=bd,
+                head_decl=hd,
+                base_file_def_names=base_file_def_names,
+                head_file_def_names=head_file_def_names,
+                use_file_env=use_file_env,
+            )
+            n_lines = sub.count("\n")
+            spans[i] = (cur_line, cur_line + max(n_lines - 1, 0))
+            flags_by_idx[i] = flg
+            parts.append(sub + "\n")
+            cur_line += n_lines + 1
+        parts.append("end _LeanFaithDiffEquiv\n")
+        code = "".join(parts)
+
+        eff_timeout = _diff_equiv_timeout(timeout_s, lake_root, eff_merged_imp, len(batch_pairs))
+        res = run_lean_snippet(
+            code,
+            cwd=cwd,
+            lake_root=lake_root,
+            timeout_s=eff_timeout,
+            probe_file=target if use_file_env else None,
+            allow_meta_exec=allow_meta_exec,
+        )
+        combined = f"{res.stdout}\n{res.stderr}"
+        hits = parse_print_axioms_hits(combined)
+        err_lines = find_lean_error_lines(combined)
+        header_errs = {ln: msg for ln, msg in err_lines.items() if ln <= header_end_line}
+
+        if res.timed_out and len(batch_pairs) > 1:
+            mid = len(batch_pairs) // 2
+            left = _run_batch(batch_pairs[:mid], header, eff_merged_imp, use_file_env)
+            right = _run_batch(batch_pairs[mid:], header, eff_merged_imp, use_file_env)
+            return {**left, **right}
+
+        batch_out: dict[str, EquivalenceResult] = {}
+        per_decl_ms = res.elapsed_ms // max(1, len(batch_pairs))
+        for i, (bd, hd) in enumerate(batch_pairs):
+            s_l, e_l = spans[i]
+            span_errs = [msg for ln, msg in err_lines.items() if s_l <= ln <= e_l]
+            ns_prefix = f"_LeanFaithDiffEquiv._D{i}"
+            required = ("_defeq", "_fwd", "_bwd", "_sep")
+            missing = [
+                k for k in required
+                if f"{ns_prefix}.{k}" not in hits and f"_D{i}.{k}" not in hits
+            ]
+            if res.timed_out or header_errs or span_errs or missing:
+                if res.timed_out:
+                    note = f"Diff equivalence check timed out after {eff_timeout:.0f}s."
+                elif span_errs:
+                    note = span_errs[0]
+                elif header_errs:
+                    first_ln = min(header_errs)
+                    note = f"BASE/HEAD context error (L{first_ln}): {header_errs[first_ln]}"
+                else:
+                    err_line = next((ln.strip() for ln in combined.splitlines() if "error" in ln.lower()), "")
+                    note = err_line or "Diff equivalence check failed while comparing BASE vs HEAD namespaces."
+                batch_out[hd.declName] = EquivalenceResult(
+                    relation="ERROR",
+                    elapsed_ms=per_decl_ms,
+                    note=note,
+                )
+            else:
+                batch_out[hd.declName] = _classify_diff_decl_hits(
+                    idx=i,
+                    base_decl=bd,
+                    head_decl=hd,
+                    flags=flags_by_idx[i],
+                    hits=hits,
+                    elapsed_ms=per_decl_ms,
+                )
+        return batch_out
+
+    # Fast path: declarations referencing zero in-file definitions run directly on the worker's
+    # cached in-RAM `fileEnv` (milliseconds instead of re-elaborating Mathlib files twice!).
+    if env_pairs:
+        env_header = (
+            f"{_EQUIV_PREAMBLE}\n"
+            "namespace _LeanFaithDiffEquiv\n\n"
+            "private abbrev _lf_typeof.{_lf_u} {α : Sort _lf_u} (_ : α) : Sort _lf_u := α\n\n"
+        )
+        out.update(_run_batch(env_pairs, env_header, "", use_file_env=True))
+
+    # Isolated namespace path: declarations referencing in-file definitions wrap BASE and HEAD
+    # in separate `_LFBase`/`_LFHead` namespaces so hollowed-out local definitions are caught!
+    if ns_pairs:
+        imp_b, body_b = _split_imports_and_body(base_source, allow_meta_exec=allow_meta_exec)
+        imp_h, body_h = _split_imports_and_body(head_source, allow_meta_exec=allow_meta_exec)
+        merged_imp = _merge_imports(imp_b, imp_h)
+        ns_header = (
+            f"{merged_imp}"
+            "namespace _LFBase\n"
+            f"{body_b}\n"
+            "end _LFBase\n\n"
+            "namespace _LFHead\n"
+            f"{body_h}\n"
+            "end _LFHead\n\n"
+            f"{_EQUIV_PREAMBLE}\n"
+            "namespace _LeanFaithDiffEquiv\n\n"
+            "private abbrev _lf_typeof.{_lf_u} {α : Sort _lf_u} (_ : α) : Sort _lf_u := α\n\n"
+        )
+        out.update(_run_batch(ns_pairs, ns_header, merged_imp, use_file_env=False))
+
+    return out
+
+
+def check_diff_statement_preservation(
+    base_decl: DeclIR,
+    head_decl: DeclIR,
+    base_source: str,
+    head_source: str,
+    file_path: Path,
+    timeout_s: float = 20.0,
+    allow_meta_exec: bool = False,
+    base_file_def_names: set[str] | None = None,
+    head_file_def_names: set[str] | None = None,
+) -> EquivalenceResult:
+    """Diff-aware semantic preservation check comparing BASE vs HEAD with their OWN local definitions."""
+    res_map = check_diff_statement_preservation_batch(
+        pairs=[(base_decl, head_decl)],
+        base_source=base_source,
+        head_source=head_source,
+        file_path=file_path,
+        timeout_s=timeout_s,
+        allow_meta_exec=allow_meta_exec,
+        base_file_def_names=base_file_def_names,
+        head_file_def_names=head_file_def_names,
+    )
+    return res_map[head_decl.declName]
 
 
 def check_diff_def_preservation(
@@ -1079,11 +1417,12 @@ def check_diff_def_preservation(
         + "\n".join(probe_blocks)
         + "\nend _LeanFaithDiffDefs\n"
     )
+    eff_def_timeout = _diff_equiv_timeout(timeout_s, lake_root, merged_imp, len(changed_candidates))
     res = run_lean_snippet(
         code,
         cwd=cwd,
         lake_root=lake_root,
-        timeout_s=timeout_s,
+        timeout_s=eff_def_timeout,
         allow_meta_exec=allow_meta_exec,
     )
     combined = f"{res.stdout}\n{res.stderr}"

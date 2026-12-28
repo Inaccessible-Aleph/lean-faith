@@ -199,6 +199,8 @@ def evaluate_static_rules(
     if not defer_nat_sub_to_probes or (sig.natSubExprs and not sig.natSubSites):
         if sig.natSubSites:
             for site in sig.natSubSites:
+                if site.fromLocalDef:
+                    continue
                 if _is_nat_sub_syntactically_guarded(site):
                     continue
                 findings.append(
@@ -242,7 +244,8 @@ def evaluate_static_rules(
     unguarded_divs = [
         d
         for d in sig.divExprs
-        if not d.isNonzeroLiteral
+        if not d.fromLocalDef
+        and not d.isNonzeroLiteral
         and not (
             defer_nat_sub_to_probes
             and d.domainType.strip() in _NAT_INT_DOMAINS

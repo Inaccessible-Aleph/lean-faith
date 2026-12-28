@@ -78,6 +78,7 @@ class AstSignals(BaseModel):
     natSubSites: list[NatSubSignal] = Field(default_factory=list)
     divExprs: list[DivSignal] = Field(default_factory=list)
     unboundedSupInf: list[str] = Field(default_factory=list)
+    supCheckedInKernel: bool = False
     hasSupBoundHyp: bool = False
     suspiciousCoercions: list[str] = Field(default_factory=list)
     unusedTypeBinders: list[str] = Field(default_factory=list)

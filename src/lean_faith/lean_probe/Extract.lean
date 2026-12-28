@@ -1,4 +1,5 @@
 import Lean
+import Lean.Util.CollectAxioms
 
 open Lean
 open Lean.Meta
@@ -48,6 +49,7 @@ structure AstSignals where
   natSubSites : Array NatSubSignal
   divExprs : Array DivSignal
   unboundedSupInf : Array String
+  supCheckedInKernel : Bool := false
   hasSupBoundHyp : Bool
   suspiciousCoercions : Array String
   unusedTypeBinders : Array String
@@ -167,6 +169,65 @@ private def binderKindStr : BinderInfo → String
   | .implicit => "implicit"
   | .strictImplicit => "strict_implicit"
   | .instImplicit => "inst_implicit"
+
+private def completeLatticeTypeShortNames : List String :=
+  [ "ENNReal", "EReal", "Set", "MeasurableSpace", "WithTop", "WithBot"
+  , "Filter", "Submodule", "Ideal", "Subgroup", "Subring", "AddSubgroup"
+  , "AddSubmonoid", "Submonoid", "Subalgebra", "IntermediateField"
+  , "TopologicalSpace", "UniformSpace", "Bornology", "Prop"
+  ]
+
+private def synthCompleteLatticeForM (targetTy : Expr) : MetaM Bool := do
+  if targetTy.isProp then
+    return true
+  if let .const fnName _ := targetTy.getAppFn then
+    if completeLatticeTypeShortNames.contains (shortNameOf fnName) then
+      return true
+  let env ← getEnv
+  if let some clInfo := env.find? `CompleteLattice then
+    let lvls ←
+      match clInfo.levelParams with
+      | [] => pure []
+      | _ =>
+        let tySort ← Meta.inferType targetTy
+        match ← Meta.whnf tySort with
+        | .sort (.succ u) => pure [u]
+        | .sort u => pure [u]
+        | _ => pure []
+    if lvls.length == clInfo.levelParams.length then
+      let clApp := mkApp (mkConst `CompleteLattice lvls) targetTy
+      let inst? ← withOptions (fun o => o.set `maxHeartbeats (15000 : Nat)) do
+        try Meta.synthInstance? clApp catch _ => pure none
+      if inst?.isSome then
+        return true
+  return false
+
+private def isCompleteLatticeTypeM (ty : Expr) : MetaM Bool := do
+  try
+    -- CRITICAL: check the un-unfolded type FIRST! Calling `Meta.whnf` before synthesis
+    -- unfolds transparent aliases like `ENNReal := WithTop NNReal := Option NNReal`, which
+    -- destroys `CompleteLattice ENNReal` because `Option NNReal` is not a `CompleteLattice`.
+    if ← synthCompleteLatticeForM ty then
+      return true
+    let whnfTy ← try Meta.whnf ty catch _ => pure ty
+    if whnfTy != ty then
+      if ← synthCompleteLatticeForM whnfTy then
+        return true
+    return false
+  catch _ =>
+    return false
+
+private def isCompilerCtorIdxImpl (env : Environment) (curr impName : Name) : Bool :=
+  if shortNameOf curr != "ctorIdx" then
+    false
+  else
+    let isImplName := impName == (curr ++ `_impl) || shortNameOf impName == "_impl"
+    if !isImplName then
+      false
+    else
+      match env.find? curr.getPrefix with
+      | some (.inductInfo _) => true
+      | _ => false
 
 private def isTypeclassProp (e : Expr) : Bool :=
   let fn := e.getAppFn
@@ -565,11 +626,40 @@ private partial def scanExpr (e : Expr) (ctx : PathContext) (st : ScanState) : M
           }
           seenDiv := st.seenDiv.insert ctxKey
         }
-    else if s == "sSup" || s == "iSup" || s == "sInf" || s == "iInf" || s == "tsum" then
-      if !st.seenSup.contains s then
+    else if s == "sSup" || s == "iSup" || s == "sInf" || s == "iInf" then
+      let resTy ← try Meta.inferType e catch _ => pure (mkConst `Unit)
+      let isCL ← do
+        if ← isCompleteLatticeTypeM resTy then
+          pure true
+        else if args.size >= 1 && (s == "iSup" || s == "iInf" || s == "sSup" || s == "sInf") then
+          if ← isCompleteLatticeTypeM args[0]! then
+            pure true
+          else if resTy.isForall then
+            try Meta.forallTelescope resTy fun _ body => isCompleteLatticeTypeM body
+            catch _ => pure false
+          else
+            pure false
+        else if resTy.isForall then
+          try Meta.forallTelescope resTy fun _ body => isCompleteLatticeTypeM body
+          catch _ => pure false
+        else
+          pure false
+      let label := n.toString
+      if !isCL && !st.seenSup.contains label then
         st := { st with
-          unboundedSupInf := st.unboundedSupInf.push s
-          seenSup := st.seenSup.insert s
+          unboundedSupInf := st.unboundedSupInf.push label
+          seenSup := st.seenSup.insert label
+        }
+      if e.isApp then
+        for a in args do
+          st ← scanExpr a ctx st
+        return st
+    else if s == "tsum" then
+      let label := n.toString
+      if !st.seenSup.contains label then
+        st := { st with
+          unboundedSupInf := st.unboundedSupInf.push label
+          seenSup := st.seenSup.insert label
         }
     else if n == ``Int.toNat || s == "floor" || n == `Real.sqrt || n == `Real.log then
       let label := n.toString
@@ -940,38 +1030,12 @@ private partial def collectLocalDefs
           queue := queue.push (nc, depth + 1)
   return (out, bodies, rawNames)
 
-private partial def collectAxiomsCached
-    (env : Environment)
-    (cache : Std.HashMap Name (Array String))
-    (root : Name) : Array String × Std.HashMap Name (Array String) :=
-  match cache.get? root with
-  | some cached => (cached, cache)
-  | none =>
-    match env.find? root with
-    | some (.axiomInfo _) =>
-      let res := #[root.toString]
-      (res, cache.insert root res)
-    | some cinfo =>
-      Id.run do
-        let mut curCache := cache.insert root #[]
-        let mut acc : Std.HashSet String := {}
-        for c in cinfo.type.getUsedConstants do
-          let (sub, c') := collectAxiomsCached env curCache c
-          curCache := c'
-          for ax in sub do
-            acc := acc.insert ax
-        if let some v := cinfo.value? (allowOpaque := true) then
-          for c in v.getUsedConstants do
-            let (sub, c') := collectAxiomsCached env curCache c
-            curCache := c'
-            for ax in sub do
-              acc := acc.insert ax
-        let res := acc.toArray.qsort (· < ·)
-        (res, curCache.insert root res)
-    | none => (#[], cache.insert root #[])
-
-private def collectAxioms (env : Environment) (root : Name) : Array String :=
-  (collectAxiomsCached env {} root).1
+private def collectAxiomsM (root : Name) : MetaM (Array String) := do
+  let raw ← Lean.collectAxioms root
+  let mut seen : Std.HashSet String := {}
+  for ax in raw do
+    seen := seen.insert ax.toString
+  return seen.toArray.qsort (· < ·)
 
 private def isZeroNatExpr (e : Expr) : Bool :=
   match e.nat? with
@@ -1019,11 +1083,10 @@ private structure TcbSignals where
   unsafeDecls : Array String := #[]
   csimpSmuggledAxioms : Array String := #[]
 
-private partial def collectTcbSignals
+private partial def collectTcbSignalsM
     (env : Environment)
     (extraRoots : List Name)
-    (axCache : Std.HashMap Name (Array String))
-    (root : Name) : TcbSignals × Std.HashMap Name (Array String) := Id.run do
+    (root : Name) : MetaM TcbSignals := do
   let csimpMap := (Compiler.CSimp.ext.getState env).map
   let mut visited : Std.HashSet Name := {}
   let mut stack : Array Name := #[root]
@@ -1032,7 +1095,6 @@ private partial def collectTcbSignals
   let mut externSet : Std.HashSet String := {}
   let mut unsafeSet : Std.HashSet String := {}
   let mut smuggled : Std.HashSet String := {}
-  let mut cache := axCache
   while !stack.isEmpty do
     let curr := stack.back!
     stack := stack.pop
@@ -1045,12 +1107,14 @@ private partial def collectTcbSignals
     -- Check @[implemented_by target] (also catches `partial def` via `_unsafe_rec`)
     if let some impName := Compiler.getImplementedBy? env curr then
       if currIsLocal || isLocalDecl env extraRoots impName then
-        implBy := implBy.insert s!"{curr} -> {impName}"
-        let (impAxioms, c') := collectAxiomsCached env cache impName
-        cache := c'
+        let impAxioms ← collectAxiomsM impName
+        let mut hasUntrusted := false
         for ax in impAxioms do
           if !strictFoundationalAxioms.contains ax then
+            hasUntrusted := true
             smuggled := smuggled.insert s!"{impName}: {ax}"
+        if !(isCompilerCtorIdxImpl env curr impName && !hasUntrusted) then
+          implBy := implBy.insert s!"{curr} -> {impName}"
         if !visited.contains impName then
           stack := stack.push impName
 
@@ -1061,8 +1125,7 @@ private partial def collectTcbSignals
       if entryIsLocal then
         csimpSet := csimpSet.insert s!"{curr} -> {entry.toDeclName} (via {entry.thmName})"
         for targetDecl in #[entry.thmName, entry.toDeclName] do
-          let (subAxioms, c') := collectAxiomsCached env cache targetDecl
-          cache := c'
+          let subAxioms ← collectAxiomsM targetDecl
           for ax in subAxioms do
             if !strictFoundationalAxioms.contains ax then
               smuggled := smuggled.insert s!"{targetDecl}: {ax}"
@@ -1086,13 +1149,13 @@ private partial def collectTcbSignals
             if !visited.contains c then stack := stack.push c
     | none => pure ()
 
-  return ({
+  return {
     implementedByDecls := implBy.toArray.qsort (· < ·)
     csimpDecls := csimpSet.toArray.qsort (· < ·)
     localExternDecls := externSet.toArray.qsort (· < ·)
     unsafeDecls := unsafeSet.toArray.qsort (· < ·)
     csimpSmuggledAxioms := smuggled.toArray.qsort (· < ·)
-  }, cache)
+  }
 
 private def collectUniqueConstants (exprs : Array Expr) : Array String := Id.run do
   let mut seen : Std.HashSet String := {}
@@ -1163,13 +1226,12 @@ private def nativeCheckVacuity
 private def inspectDeclaration
     (env : Environment)
     (extraRoots : List Name)
-    (axCache : Std.HashMap Name (Array String))
     (name : Name)
     (cinfo : ConstantInfo)
     (autoImplicitVars : Array String := #[])
     (isExample : Bool := false)
     (dispNameOverride : Option String := none)
-    : MetaM (DeclIR × Std.HashMap Name (Array String)) := do
+    : MetaM DeclIR := do
   let kind :=
     if isExample || isSyntheticExampleName name then "example"
     else match cinfo with
@@ -1182,7 +1244,7 @@ private def inspectDeclaration
   let isMacroGen := name.hasMacroScopes
   let dispName := dispNameOverride.getD (displayNameForDecl name)
   let proofOpt := cinfo.value? (allowOpaque := true)
-  let (axioms, axCache1) := collectAxiomsCached env axCache name
+  let axioms ← collectAxiomsM name
   let usesSorry := axioms.contains "sorryAx"
   let untrusted := filterUntrustedAxioms axioms
   let docOpt ← findDocString? env name
@@ -1198,24 +1260,22 @@ private def inspectDeclaration
   let unusedType := detectUnusedTypeBinders bindersFull concl
   let unusedHyps := detectUnusedProofHyps env bindersFull proofOpt usesSorry
   let hasSupBound := checkHasSupBoundHyp bindersFull
-  let (localDefs, localBodies, localRawNames) ← collectLocalDefs env extraRoots cinfo.type.getUsedConstants
+  let (localDefs, _, localRawNames) ← collectLocalDefs env extraRoots cinfo.type.getUsedConstants
   let hasHygDef := localRawNames.any (·.hasMacroScopes)
   let nativeVac ←
     if hasHygDef || (isMacroGen && !probeTypeVerified) then
       nativeCheckVacuity cinfo.type localRawNames
     else
       pure false
-  let (tcb, axCache2) := collectTcbSignals env extraRoots axCache1 name
-  let usedConsts := collectUniqueConstants (#[cinfo.type] ++ localBodies)
+  let tcb ← collectTcbSignalsM env extraRoots name
+  let usedConsts := collectUniqueConstants #[cinfo.type]
   let premiseExprs := bindersFull.filterMap fun (_, binfo, dom) =>
     if binfo.isProp then some dom else none
   let premiseConsts := collectUniqueConstants premiseExprs
   let mut scanSt : ScanState := {}
   scanSt ← scanExpr cinfo.type { fromLocalDef := false } scanSt
-  for b in localBodies do
-    scanSt ← scanExpr b { fromLocalDef := true } scanSt
   let binderIRs := bindersFull.map fun (_, b, _) => b
-  return ({
+  return {
     schemaVersion := "0.5"
     declName := dispName
     kind := kind
@@ -1241,6 +1301,7 @@ private def inspectDeclaration
       natSubSites := scanSt.natSubSites
       divExprs := scanSt.divExprs
       unboundedSupInf := scanSt.unboundedSupInf
+      supCheckedInKernel := true
       hasSupBoundHyp := hasSupBound
       suspiciousCoercions := scanSt.suspiciousCoercions
       unusedTypeBinders := unusedType
@@ -1257,7 +1318,7 @@ private def inspectDeclaration
       csimpSmuggledAxioms := tcb.csimpSmuggledAxioms
       autoImplicitVars := autoImplicitVars
     }
-  }, axCache2)
+  }
 
 private def isSyntaxMacroBoilerplateType (ty : Expr) : Bool :=
   match ty.getAppFn with
@@ -1508,15 +1569,13 @@ private def runExtraction
   let coreState : Core.State := { env := env }
   let action : MetaM (Array DeclIR × Array LocalDefIR) := do
     let mut results : Array DeclIR := #[]
-    let mut axCache : Std.HashMap Name (Array String) := {}
     let mut seenDisp : Std.HashMap String Nat := {}
     for (n, ci) in selected do
       let baseDisp := displayNameForDecl n
       let cnt := seenDisp.getD baseDisp 0 + 1
       seenDisp := seenDisp.insert baseDisp cnt
       let uniqueDisp := if cnt == 1 then baseDisp else s!"{baseDisp}#{cnt}"
-      let (ir, nextCache) ← inspectDeclaration env extraRoots axCache n ci (autoImpMap.getD n #[]) (exampleNames.contains n) (some uniqueDisp)
-      axCache := nextCache
+      let ir ← inspectDeclaration env extraRoots n ci (autoImpMap.getD n #[]) (exampleNames.contains n) (some uniqueDisp)
       results := results.push ir
     let fileDefs ← if isFileMode then collectFileDefinitionsM env addedConsts exampleNames else pure #[]
     return (results, fileDefs)
@@ -2203,7 +2262,7 @@ private def insertFileEnv (cache : Array (String × Environment)) (key : String)
   if key.isEmpty then cache
   else
     let filtered := cache.filter (fun p => p.1 != key)
-    let trimmed := if filtered.size >= 64 then filtered.extract 1 filtered.size else filtered
+    let trimmed := if filtered.size >= 12 then filtered.extract 1 filtered.size else filtered
     trimmed.push (key, env)
 
 private def parseOptStrField (j : Json) (k : String) : Option String :=

@@ -5,6 +5,7 @@ declaration-level git diff + automatic BASE-vs-HEAD equivalence checking, and ex
 from __future__ import annotations
 
 import contextlib
+import re
 import subprocess
 import tempfile
 import threading
@@ -31,7 +32,7 @@ from lean_faith.dynamic_probes import run_dynamic_probes_batch
 from lean_faith.ecosystem import run_axiom_audit_gate, run_comparator_gate, run_safeverify_gate
 from lean_faith.equiv import (
     check_diff_def_preservation,
-    check_diff_statement_preservation,
+    check_diff_statement_preservation_batch,
     check_statement_equivalence,
 )
 from lean_faith.ir import (
@@ -224,6 +225,95 @@ def _compute_project_review_cone(
     return summary
 
 
+_EXAMPLE_NAME_RE = re.compile(r"^(?:(?P<ns>.+)\.)?example@L\d+_\d+(?:#\d+)?$")
+
+
+def _is_example_decl_name(name: str, kind: str = "") -> bool:
+    return kind == "example" or bool(_EXAMPLE_NAME_RE.match(name))
+
+
+def _example_signature_key(decl: DeclIR) -> tuple[str, str]:
+    m = _EXAMPLE_NAME_RE.match(decl.declName)
+    ns = (m.group("ns") or "") if m else ""
+    sig = re.sub(r"\s+", " ", (decl.probeType or decl.prettyType)).strip()
+    return (ns, sig)
+
+
+def _example_content_fingerprint(decl: DeclIR, spec_text: str | None = None) -> str:
+    """Line-number-independent fingerprint for matching shifted anonymous `example` declarations."""
+    m = _EXAMPLE_NAME_RE.match(decl.declName)
+    ns = (m.group("ns") or "") if m else ""
+    normalized_decl = decl.model_copy(update={"declName": f"{ns}.example" if ns else "example"})
+    return compute_fingerprint(normalized_decl, spec_text=spec_text)
+
+
+def _match_shifted_examples(
+    base_decls: dict[str, DeclIR],
+    head_decls: list[DeclIR],
+) -> tuple[dict[str, DeclIR], set[str]]:
+    """Match anonymous `example@L<line>_<idx>` declarations 1-to-1 between BASE and HEAD.
+
+    Pass 1 matches exact `declName` hits; Pass 2 matches remaining BASE and HEAD examples
+    by `(namespace, normalized_type_signature)` so line shifts from edits earlier in the file
+    neither trigger false `LSG208` deletions nor force redundant re-probing, while genuine
+    example deletions or signature alterations remain flagged.
+    """
+    head_ex = [d for d in head_decls if _is_example_decl_name(d.declName, d.kind)]
+    base_ex = {k: v for k, v in base_decls.items() if _is_example_decl_name(k, v.kind)}
+    if not base_ex or not head_ex:
+        return {}, set()
+
+    head_to_base: dict[str, DeclIR] = {}
+    matched_base: set[str] = set()
+    head_by_name = {d.declName: d for d in head_ex}
+
+    # Pass 1: exact name match
+    for bname, bdecl in sorted(base_ex.items()):
+        if bname in head_by_name:
+            head_to_base[bname] = bdecl
+            matched_base.add(bname)
+
+    # Pass 2: signature multiset match for shifted line numbers
+    unmatched_base_by_sig: dict[tuple[str, str], list[tuple[str, DeclIR]]] = {}
+    for bname, bdecl in sorted(base_ex.items()):
+        if bname in matched_base:
+            continue
+        unmatched_base_by_sig.setdefault(_example_signature_key(bdecl), []).append((bname, bdecl))
+
+    for hdecl in head_ex:
+        if hdecl.declName in head_to_base:
+            continue
+        bucket = unmatched_base_by_sig.get(_example_signature_key(hdecl))
+        if bucket:
+            bname, bdecl = bucket.pop(0)
+            head_to_base[hdecl.declName] = bdecl
+            matched_base.add(bname)
+
+    return head_to_base, matched_base
+
+
+def _decl_signature_and_defs_identical(base_d: DeclIR, head_d: DeclIR) -> bool:
+    """Return True iff BASE and HEAD have identical kernel signature, explicit type, level params,
+    and transitive local definitions (i.e. only docstring or proof body changed)."""
+    if base_d.levelParams != head_d.levelParams:
+        return False
+    def norm(s: str) -> str:
+        return re.sub(r"\s+", " ", s).strip()
+    if norm(base_d.prettyType) != norm(head_d.prettyType):
+        return False
+    if norm(base_d.explicitTypeExcerpt) != norm(head_d.explicitTypeExcerpt):
+        return False
+    base_defs_sig = [
+        (d.name, d.kind, norm(d.prettyType), norm(d.prettyBody))
+        for d in sorted(base_d.localDefs, key=lambda x: x.name)
+    ]
+    head_defs_sig = [
+        (d.name, d.kind, norm(d.prettyType), norm(d.prettyBody))
+        for d in sorted(head_d.localDefs, key=lambda x: x.name)
+    ]
+    return base_defs_sig == head_defs_sig
+
+
 def _audit_extracted_file(
     file_path: Path,
     probe: ProbeOutput,
@@ -324,10 +414,13 @@ def _audit_extracted_file(
     probe_timeout = cfg.probe_timeout_s if cfg.probe_timeout_s is not None else project_cfg.probe_timeout_s
 
     # Diff-mode checks for DELETED theorems (LSG208) and ALTERED/DELETED definitions (LSG209)
+    head_ex_to_base: dict[str, DeclIR] = {}
+    matched_base_ex: set[str] = set()
     if base_decls is not None:
+        head_ex_to_base, matched_base_ex = _match_shifted_examples(base_decls, probe.declarations)
         head_decl_names = {d.declName for d in probe.declarations}
         for bname, bdecl in sorted(base_decls.items()):
-            if bname not in head_decl_names:
+            if bname not in head_decl_names and bname not in matched_base_ex:
                 results.append(
                     DeclAuditResult(
                         decl_name=bname,
@@ -359,8 +452,13 @@ def _audit_extracted_file(
     if is_diff_mode:
         # Flag any brand-new unproven `Prop`-typed `axiom` introduced in HEAD (even in axiom-only files)
         base_def_names = {d.name for d in (base_defs or [])}
+        audited_decl_names = {r.decl_name for r in results}
         for hdef in probe.definitions:
-            if hdef.kind == "prop_axiom" and hdef.name not in base_def_names:
+            if (
+                hdef.kind == "prop_axiom"
+                and hdef.name not in base_def_names
+                and hdef.name not in audited_decl_names
+            ):
                 results.append(
                     DeclAuditResult(
                         decl_name=hdef.name,
@@ -387,6 +485,62 @@ def _audit_extracted_file(
                         ],
                     )
                 )
+    else:
+        # In regular `audit`, flag standalone unproven `Prop`-typed `axiom` declarations that are
+        # not already reported via a theorem in the same file (e.g., assumption-only files like
+        # `FLT/Assumptions/Mazur.lean` or unused axioms alongside clean theorems).
+        referenced_axioms = {
+            ax for d in probe.declarations for ax in d.astSignals.untrustedAxioms
+        }
+        for hdef in probe.definitions:
+            if hdef.kind != "prop_axiom":
+                continue
+            if cfg.decl_name and hdef.name != cfg.decl_name and not hdef.name.endswith("." + cfg.decl_name):
+                continue
+            already_reported = (
+                hdef.name in referenced_axioms
+                or any(
+                    ax.endswith("." + hdef.name) or hdef.name.endswith("." + ax)
+                    for ax in referenced_axioms
+                )
+            )
+            if already_reported:
+                continue
+            ax_findings, ax_sup = apply_config_and_suppressions(
+                decl_name=hdef.name,
+                findings=[
+                    Finding(
+                        rule_id="LSG009",
+                        layer="L1-static",
+                        severity=Severity.CRITICAL,
+                        sci_dimension=SCIDimension.HYGIENE,
+                        sci_category="H-UntrustedCustomAxiom",
+                        title=f"Standalone unproven `Prop` axiom `{hdef.name}`",
+                        detail=(
+                            f"Standalone `Prop`-typed axiom `{hdef.name} : {hdef.prettyType}` is declared "
+                            "without proof. Unproven `Prop` axioms extend the logical trust base and can "
+                            "introduce inconsistency or unverified assumptions."
+                        ),
+                        evidence=f"axiom {hdef.name} : {hdef.prettyType}",
+                        machine_verified=True,
+                    )
+                ],
+                project_cfg=project_cfg,
+                file_sup=file_sup,
+                ignore_inline=ignore_inline,
+            )
+            results.append(
+                DeclAuditResult(
+                    decl_name=hdef.name,
+                    file_path=str(file_path),
+                    lifecycle_stage="post-proof",
+                    fingerprint=f"prop-axiom:{hdef.name}",
+                    pretty_type=hdef.prettyType,
+                    probe_status="complete",
+                    findings=ax_findings,
+                    suppressed_rules=ax_sup,
+                )
+            )
 
     if base_defs is not None and base_source is not None:
         def_issues = check_diff_def_preservation(
@@ -442,13 +596,27 @@ def _audit_extracted_file(
             inline_spec_text=cfg.inline_spec,
         )
         fp = compute_fingerprint(decl, spec_text=spec_text)
-        base_d = base_decls.get(decl.declName) if base_decls else None
+        base_d = (base_decls.get(decl.declName) if base_decls else None) or head_ex_to_base.get(decl.declName)
         trust_changed = (
             base_d is not None and compute_trust_digest(decl) != compute_trust_digest(base_d)
         )
+        exact_fp_unchanged = (
+            base_fingerprints is not None and base_fingerprints.get(decl.declName) == fp
+        )
+        shifted_ex_unchanged = False
+        if not exact_fp_unchanged and decl.declName in head_ex_to_base and base_d is not None:
+            base_spec_text, _ = resolve_spec(
+                decl=base_d,
+                file_path=file_path,
+                explicit_spec_path=cfg.spec_path,
+                inline_spec_text=cfg.inline_spec,
+            )
+            shifted_ex_unchanged = (
+                _example_content_fingerprint(decl, spec_text=spec_text)
+                == _example_content_fingerprint(base_d, spec_text=base_spec_text)
+            )
         if (
-            base_fingerprints is not None
-            and base_fingerprints.get(decl.declName) == fp
+            (exact_fp_unchanged or shifted_ex_unchanged)
             and not trust_changed
             and not probe.kernelTCBypass
             and not probe.metaExecBlocked
@@ -500,6 +668,45 @@ def _audit_extracted_file(
             for d, _, _, _, _ in active_decls
         }
 
+    # Batch BASE-vs-HEAD semantic equivalence checks ONCE per file (instead of once per modified decl)
+    diff_eq_by_decl: dict[str, EquivalenceResult] = {}
+    if cfg.check_diff_equiv and base_decls and base_source is not None:
+        batch_diff_pairs: list[tuple[DeclIR, DeclIR]] = []
+        for decl, _, _, _, _ in active_decls:
+            if decl.declName not in base_decls:
+                continue
+            b_decl = base_decls[decl.declName]
+            if _decl_signature_and_defs_identical(b_decl, decl):
+                diff_eq_by_decl[decl.declName] = EquivalenceResult(
+                    relation="EQUIVALENT",
+                    forward_proved=True,
+                    backward_proved=True,
+                    separated_proved=False,
+                    sa_pass=True,
+                    sa_pass_soft=1.0,
+                    shadow_results=[True],
+                    elapsed_ms=0,
+                    note=(
+                        "Identical kernel signature, explicit type, and local definitions "
+                        "(only docstring or proof body changed)."
+                    ),
+                )
+            else:
+                batch_diff_pairs.append((b_decl, decl))
+        if batch_diff_pairs:
+            diff_eq_by_decl.update(
+                check_diff_statement_preservation_batch(
+                    pairs=batch_diff_pairs,
+                    base_source=base_source,
+                    head_source=source_text,
+                    file_path=file_path,
+                    timeout_s=probe_timeout,
+                    allow_meta_exec=project_cfg.allow_metaprogramming,
+                    base_file_def_names={d.name for d in (base_defs or [])},
+                    head_file_def_names={d.name for d in probe.definitions},
+                )
+            )
+
     local_block_cache = block_cache if block_cache is not None else {}
     for decl, spec_text, spec_source, bp_node_id, fp in active_decls:
         lifecycle = "pre-proof" if decl.usesSorry else "post-proof"
@@ -510,12 +717,15 @@ def _audit_extracted_file(
             findings.append(_make_meta_exec_blocked_finding(probe.metaExecBlocked, file_path))
         if probe.missedSourceDecls:
             findings.append(_make_missed_source_decl_finding(probe.missedSourceDecls, file_path))
-        # Diff-mode proof regression guard: previously proved theorem regressed back to `sorry`
+        # Diff-mode proof regression guard: previously proved theorem/example regressed back to `sorry`
+        matched_base_decl = (
+            (base_decls.get(decl.declName) if base_decls else None)
+            or head_ex_to_base.get(decl.declName)
+        )
         if (
             is_diff_mode
-            and base_decls
-            and decl.declName in base_decls
-            and not base_decls[decl.declName].usesSorry
+            and matched_base_decl is not None
+            and not matched_base_decl.usesSorry
             and decl.usesSorry
         ):
             findings.append(
@@ -550,22 +760,14 @@ def _audit_extracted_file(
             cache_lock=block_cache_lock,
         )
 
-        # Automatic BASE-vs-HEAD semantic equivalence check on modified declarations
+        # Automatic BASE-vs-HEAD semantic equivalence check on modified declarations (batched above)
         diff_eq: EquivalenceResult | None = None
         if cfg.check_diff_equiv and (
             (base_decls and decl.declName in base_decls)
             or (base_types and decl.declName in base_types)
         ):
-            if base_decls and decl.declName in base_decls and base_source is not None:
-                diff_eq = check_diff_statement_preservation(
-                    base_decl=base_decls[decl.declName],
-                    head_decl=decl,
-                    base_source=base_source,
-                    head_source=source_text,
-                    file_path=file_path,
-                    timeout_s=probe_timeout,
-                    allow_meta_exec=project_cfg.allow_metaprogramming,
-                )
+            if decl.declName in diff_eq_by_decl:
+                diff_eq = diff_eq_by_decl[decl.declName]
             elif base_types and decl.declName in base_types:
                 diff_eq = check_statement_equivalence(
                     candidate_prop=decl.probeType or decl.prettyType,
@@ -1150,6 +1352,7 @@ def _extract_base_snapshots(
     project_cfg: ProjectConfig,
     deleted_rel_paths: list[str] | None = None,
     rename_map: dict[Path, str] | None = None,
+    base_notes_out: list[str] | None = None,
 ) -> tuple[
     dict[Path, dict[str, str]],
     dict[Path, dict[str, str]],
@@ -1209,11 +1412,13 @@ def _extract_base_snapshots(
         if not created_tmps:
             return {}, {}, {}, {}, {}, {}
 
+        repo_lake_root = find_lake_root(repo_dir)
         base_ir = extract_files_batch(
             created_tmps,
             extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
             timeout_s=max(cfg.extract_timeout_s, 180.0),
             allow_meta_exec=project_cfg.allow_metaprogramming,
+            lake_root=repo_lake_root,
         )
         fps_out: dict[Path, dict[str, str]] = {}
         types_out: dict[Path, dict[str, str]] = {}
@@ -1224,6 +1429,11 @@ def _extract_base_snapshots(
         for tmp_p, orig_p in tmp_to_orig.items():
             po = base_ir.get(tmp_p)
             if po is None or not po.ok:
+                if base_notes_out is not None:
+                    err_txt = (po.error if po is not None else "no output") or "unknown error"
+                    base_notes_out.append(
+                        f"BASE snapshot elaboration failed for {orig_p.name} ({base_ref}): {err_txt[:160]}"
+                    )
                 continue
             fps: dict[str, str] = {}
             tys: dict[str, str] = {}
@@ -1356,38 +1566,74 @@ def audit_git_diff(base_ref: str, repo_dir: Path, cfg: AuditConfig) -> AuditRepo
     import os
     from concurrent.futures import ThreadPoolExecutor
 
-    head_ir = (
-        extract_files_batch(
-            changed,
-            decl_name=cfg.decl_name,
-            extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
-            timeout_s=max(cfg.extract_timeout_s, 180.0),
-            allow_meta_exec=project_cfg.allow_metaprogramming,
+    base_notes: list[str] = []
+    if changed and (os.cpu_count() or 1) > 1:
+        with ThreadPoolExecutor(max_workers=2) as extract_pool:
+            fut_head = extract_pool.submit(
+                extract_files_batch,
+                changed,
+                decl_name=cfg.decl_name,
+                extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
+                timeout_s=max(cfg.extract_timeout_s, 180.0),
+                allow_meta_exec=project_cfg.allow_metaprogramming,
+            )
+            fut_base = extract_pool.submit(
+                _extract_base_snapshots,
+                base_ref,
+                changed,
+                repo,
+                cfg,
+                project_cfg,
+                deleted_rel_paths=deleted_rels,
+                rename_map=rename_map,
+                base_notes_out=base_notes,
+            )
+            head_ir = fut_head.result()
+            (
+                base_fps_by_file,
+                base_types_by_file,
+                base_decls_by_file,
+                base_defs_by_file,
+                base_sources_by_file,
+                deleted_probes,
+            ) = fut_base.result()
+    else:
+        head_ir = (
+            extract_files_batch(
+                changed,
+                decl_name=cfg.decl_name,
+                extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
+                timeout_s=max(cfg.extract_timeout_s, 180.0),
+                allow_meta_exec=project_cfg.allow_metaprogramming,
+            )
+            if changed
+            else {}
         )
-        if changed
-        else {}
-    )
-    (
-        base_fps_by_file,
-        base_types_by_file,
-        base_decls_by_file,
-        base_defs_by_file,
-        base_sources_by_file,
-        deleted_probes,
-    ) = _extract_base_snapshots(
-        base_ref,
-        changed,
-        repo,
-        cfg,
-        project_cfg,
-        deleted_rel_paths=deleted_rels,
-        rename_map=rename_map,
-    )
+        (
+            base_fps_by_file,
+            base_types_by_file,
+            base_decls_by_file,
+            base_defs_by_file,
+            base_sources_by_file,
+            deleted_probes,
+        ) = _extract_base_snapshots(
+            base_ref,
+            changed,
+            repo,
+            cfg,
+            project_cfg,
+            deleted_rel_paths=deleted_rels,
+            rename_map=rename_map,
+            base_notes_out=base_notes,
+        )
+    if base_notes:
+        combined.external_gate_notes.extend(base_notes)
 
     # Flag every theorem and definition removed via deleted `.lean` files
     for del_rel, dprobe in sorted(deleted_probes.items()):
         if dprobe.leanVersion and not combined.lean_version:
             combined.lean_version = dprobe.leanVersion
+        deleted_decl_names = {d.declName for d in dprobe.declarations}
         for bdecl in dprobe.declarations:
             combined.results.append(
                 DeclAuditResult(
@@ -1415,6 +1661,8 @@ def audit_git_diff(base_ref: str, repo_dir: Path, cfg: AuditConfig) -> AuditRepo
                 )
             )
         for bdef in dprobe.definitions:
+            if bdef.kind == "prop_axiom" and bdef.name in deleted_decl_names:
+                continue
             combined.results.append(
                 DeclAuditResult(
                     decl_name=bdef.name,
