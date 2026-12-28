@@ -2,6 +2,46 @@
 
 All notable changes to `lean-faith` are documented in this file.
 
+## [1.1.9] - 2026-12-28
+
+### Real-World Mathlib 4 Verification & P0/P1 Fixes (456 Files, 6,686 Declarations)
+- **Cross-toolchain native `extract` binary & DLL crash fallback (`lean_runner.py`)**: Propagates each Lake project's `lean-toolchain` into `probe2-<hash>` cache directories, runs `lean --version`/`--print-prefix` in target `cwd`, and automatically falls back to `lean --run` on native loader/DLL crash exit codes (`0xC0000139` / `3221225785`) — verified out-of-the-box across Lean `4.33.0-rc1`, `4.34.1`, `4.36.0-rc2`, `4.36.0`, and `4.37.0-rc1`.
+- **Lean 4 `module` system support across Layer 0, Layer 2, and `diff` (`Extract.lean`, `dynamic_probes.py`, `equiv.py`)**:
+  - Replaced manual `env.find?` axiom traversal with `Lean.collectAxioms` (`exportedAxiomsExt`), dropping `CRITICAL LSG009` false positives across `brownian-motion` and `FLT` from **3,629 → 9 (-99.8%)** with **9/9 = 100.0% precision**.
+  - Normalized `_private.<Module>.<idx>.` prefixes in `parse_print_axioms_hits` (eliminating `module`-mode `missing_axiom_output` `INCOMPLETE`s; `FLT/FreyCurve/Basic.lean` `10/10 → 0/10`).
+  - Updated `_split_imports_and_body` to skip header `/- ... -/` comment blocks, strip `module`, normalize `public/private/meta import [all]`, balance unclosed `@[expose] public section`s, and only qualify in-file `probe.definitions` with `_LFBase.`/`_LFHead.`.
+- **Lake-context BASE snapshots & per-file batched `diff_eq` (`pipeline.py`, `equiv.py`, `lean_runner.py`)**:
+  - Preserved `lake_root` / `LEAN_PATH` for `diff` BASE temp snapshots (restoring `skipped_unchanged_decls` and `LSG207`/`LSG208`/`LSG209` on Lake/Mathlib repos).
+  - Added 1-to-1 `(namespace, normalized type)` matching for anonymous `example@L<line>_<idx>` declarations so line shifts no longer trigger false `LSG208` while still catching real deletions and `sorry` regressions (`teorth/analysis` PR #745: `600s timeout → exit 0 in 150.9s`).
+  - Added `check_diff_statement_preservation_batch` with an in-RAM `fileEnv` fast path (for declarations referencing zero in-file definitions), identical-signature `rfl` fast path, explicit universe parameter binding `.{u_1, ...}`, one-way `fwd_rel && !bwd_rel → STRONGER` classification, Mathlib-aware timeouts (`65s + 10s * n`), concurrent HEAD/BASE extraction, and Lake multi-file worker sharding (`brownian-motion` PR #529: `exit 0` in `105.2s`, `EQUIVALENT: 3` + `STRONGER: 3`).
+- **Batched, deadline-bounded `Plausible` (`dynamic_probes.py`)**: Merged per-`sorry` `plausible` checks into one deadline-bounded `_run_plausible_batch` call (capped at 12 decls/file) and recorded timeouts as advisory `notes` instead of blocking `INCOMPLETE` (`teorth/analysis` 10-file sample: `7/10` 600s timeouts → `0/10`, wall time `-70.4%`).
+- **Standalone `Prop`-typed `axiom` auditing (`pipeline.py`)**: Regular `audit` now flags standalone unreferenced `Prop` axioms (`FLT/Assumptions/{KnownIn1980s,Mazur,Odlyzko}.lean`: `0/3 → 3/3` caught as `LSG009 CRITICAL`) while keeping non-`Prop` domain axioms excluded.
+- **Static signal precision (`Extract.lean`, `ir.py`, `junk_registry.py`, `static_rules.py`)**:
+  - Stopped merging/scanning helper `localBodies` traps onto referencing theorems (`FLT` `LSG012` `18 → 0`, `teorth/analysis` `LSG007` `446 → 44`).
+  - Exempted Lean 4.36+ compiler-generated `<Inductive>.ctorIdx -> ctorIdx._impl` from `LSG010` when axiom-clean (`teorth/analysis` `LSG010` `269 → 0`).
+  - Checked un-unfolded types (e.g. `ENNReal := WithTop NNReal`) via kernel `Meta.synthInstance?` for `CompleteLattice` before `Meta.whnf` (`brownian-motion` `HIGH LSG003` `107 → 16`, `-85.0%`).
+  - Bound `AuditReport.version` dynamically to `lean_faith.__version__` so report metadata never drifts on release bumps.
+
+## [1.1.8] - 2026-12-27
+
+### Coverage Invariant & Metadata-Driven Declaration Selection
+- **Replaced name-based `isCompilerAuxThmName` filtering (`Extract.lean`)**: Stopped excluding user declarations by name prefixes/suffixes (`eq_*`, `match_*`, `proof_*`, `inj`, `elim`, `mk`, `below`); source-positioned (`declRangeExt`) theorems are always audited, and compiler auxiliaries are identified strictly via `Environment` metadata (`isProjectionFn`, `isConstructor`, `isAuxRecursor`, `isNoConfusion`, `isMatcherCore`, parent provenance).
+- **Excluded-constants reporting & permanent `LSG020` coverage invariant (`Extract.lean`, `pipeline.py`, `ir.py`, `report.py`)**: Surface every excluded constant and its reason in `ProbeOutput.excludedConstants`, and fail closed (`LSG020 CRITICAL`) if any elaborated source `theorem`/`example` fails to enter the audit list.
+
+## [1.1.7] - 2026-12-27
+
+### Macro-Generated Declarations, Native MetaM Vacuity & Meta-IO Hardening
+- **Environment-diff declaration collection (`Extract.lean`)**: Collected audited declarations from newly added `Environment` constants per elaborated command so macro-generated theorems (`macro "mk_main" => ...`) are audited identically in both `audit` and `diff`.
+- **Native kernel `MetaM` vacuity probe (`Extract.lean`, `dynamic_probes.py`)**: Added direct `Meta.deltaExpand` + `Meta.check` vacuity checking for macro-generated / hygienic local definitions without string round-tripping.
+- **Proof-trust digest (`LSG210`) & meta-IO blocking (`Extract.lean`, `ir.py`, `pipeline.py`, `config.py`)**: Added `compute_trust_digest` to catch proof regressions to `sorry` (`LSG210 CRITICAL`) or untrusted axioms without signature changes; blocked `run_elab` / `run_tac` / `elab` / `initialize` with a trusted BASE-branch `allow_metaprogramming` opt-in; recycled workers after security violations.
+
+## [1.1.6] - 2026-12-27
+
+### Diff Anti-Collapse, Worker IPC Isolation & Vacuity Hardening
+- **Blocked `True ↔ True` diff collapse & PR-added inline ignores (`equiv.py`, `pipeline.py`, `config.py`)**: Prevented replacing a provable theorem with an unrelated provable theorem from passing `diff` as `EQUIVALENT`, and ignored PR-added `-- lean-faith: ignore` directives (`LSG017 CRITICAL`).
+- **Authenticated worker IPC & file-affinity routing (`Extract.lean`, `lean_runner.py`)**: Added per-session 256-bit token + 128-bit request ID + byte-length framed `__LF_FRAME__:` IPC with isolated stdout/stdin during untrusted elaboration, Win32 Job Object kill-on-close, optional `bwrap` sandbox, and `fileEnvCache` affinity routing.
+- **Blocked `run_cmd`/`run_meta` & expanded vacuity behind custom `def`/`let`/nested `structure` (`Extract.lean`, `dynamic_probes.py`)**.
+
 ## [1.1.5] - 2026-12-27
 
 ### Performance (Persistent In-RAM Kernel Worker — 25x–150x Multi-File Speedup)

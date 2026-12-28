@@ -10,6 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from lean_faith import __version__
+
 
 class Severity(StrEnum):
     INFO = "info"
@@ -285,7 +287,7 @@ class DeclAuditResult(BaseModel):
 
 class AuditReport(BaseModel):
     tool: str = "lean-faith"
-    version: str = "1.1.8"
+    version: str = __version__
     lean_version: str = ""
     target: str
     results: list[DeclAuditResult] = Field(default_factory=list)
