@@ -431,7 +431,13 @@ def bench(
         bool,
         typer.Option("--prepare-only", help="Download and save stratified mixed sample without running LLM."),
     ] = False,
-    no_llm: Annotated[bool, typer.Option("--no-llm/--llm", help="Run offline layers only on `seed`.")] = True,
+    no_llm: Annotated[
+        bool,
+        typer.Option(
+            "--no-llm/--llm",
+            help="Skip Layer 3 LLM (on `seed` or with `--ablation all`; pass `--llm` to include Layer 3).",
+        ),
+    ] = True,
     model: Annotated[str, typer.Option("--model", "-m", help="LLM model for Layer 3.")] = "gpt-5.4-mini",
     provider: Annotated[str | None, typer.Option("--provider", help="LLM provider: auto, openai, openai-compat, anthropic, gemini, deepseek, openrouter, ollama.")] = None,
     judge_model: Annotated[str | None, typer.Option("--judge-model", help="Optional stronger judge model for Asymmetric 2-Call Hybrid.")] = None,
@@ -471,6 +477,22 @@ def bench(
     from lean_faith.bench import run_leanreviewbench_full, run_mixed_benchmark, run_seed_benchmark
 
     abl_norm = ablation.strip().lower()
+    if abl_norm not in ("auto", "static", "kernel", "llm", "all"):
+        console.print(
+            f"[bold red]Unknown ablation mode:[/bold red] {ablation} "
+            "(use `auto`, `static`, `kernel`, `llm`, or `all`)"
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        flag_sev = Severity(flag_on.strip().lower())
+    except ValueError:
+        console.print(
+            f"[bold red]Unknown --flag-on severity:[/bold red] {flag_on} "
+            "(use `info`, `warn`, `high`, or `critical`)"
+        )
+        raise typer.Exit(code=2) from None
+
     if dataset == "seed":
         seed_dir = _resolve_seed_cases_dir()
         if seed_dir is None:
@@ -487,6 +509,7 @@ def bench(
                     seed_dir=seed_dir,
                     run_llm=(m_name == "llm"),
                     model=model,
+                    flag_threshold=flag_sev,
                     ablation=m_name,  # type: ignore[arg-type]
                     split=split,
                     dev_ratio=dev_ratio,
@@ -503,6 +526,7 @@ def bench(
                 seed_dir=seed_dir,
                 run_llm=not no_llm,
                 model=model,
+                flag_threshold=flag_sev,
                 ablation=abl_arg,  # type: ignore[arg-type]
                 split=split,
                 dev_ratio=dev_ratio,
@@ -516,61 +540,121 @@ def bench(
                     encoding="utf-8",
                 )
     elif dataset == "mixed":
-        flag_sev = Severity(flag_on.strip().lower())
-        abl_arg = "llm" if abl_norm in ("auto", "all") else abl_norm
-        metrics, details = run_mixed_benchmark(
-            sample_path=sample_file,
-            total_limit=limit,
-            seed=seed,
-            prepare_only=prepare_only,
-            model=model,
-            judge_model=judge_model,
-            escalate_model=escalate_model,
-            provider=provider,
-            judge_provider=judge_provider,
-            base_url=base_url,
-            samples=samples,
-            flag_threshold=flag_sev,
-            force_refresh=refresh,
-            ablation=abl_arg,  # type: ignore[arg-type]
-            split=split,
-            dev_ratio=dev_ratio,
-            console=console,
-        )
-        if out is not None and metrics is not None:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(
-                json.dumps({"metrics": metrics.to_dict(), "details": details}, indent=2),
-                encoding="utf-8",
+        if not prepare_only and abl_norm == "all":
+            modes = ["static", "kernel"] + ([] if no_llm else ["llm"])
+            ablation_runs = {}
+            for idx, m_name in enumerate(modes):
+                m_res, d_res = run_mixed_benchmark(
+                    sample_path=sample_file,
+                    total_limit=limit,
+                    seed=seed,
+                    prepare_only=False,
+                    model=model,
+                    judge_model=judge_model,
+                    escalate_model=escalate_model,
+                    provider=provider,
+                    judge_provider=judge_provider,
+                    base_url=base_url,
+                    samples=samples,
+                    flag_threshold=flag_sev,
+                    force_refresh=(refresh if idx == 0 else False),
+                    ablation=m_name,  # type: ignore[arg-type]
+                    split=split,
+                    dev_ratio=dev_ratio,
+                    console=console,
+                )
+                if m_res is not None:
+                    ablation_runs[m_name] = {"metrics": m_res.to_dict(), "details": d_res}
+            if out is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(json.dumps({"ablation": ablation_runs}, indent=2), encoding="utf-8")
+        else:
+            abl_arg = "llm" if abl_norm == "auto" else abl_norm
+            metrics, details = run_mixed_benchmark(
+                sample_path=sample_file,
+                total_limit=limit,
+                seed=seed,
+                prepare_only=prepare_only,
+                model=model,
+                judge_model=judge_model,
+                escalate_model=escalate_model,
+                provider=provider,
+                judge_provider=judge_provider,
+                base_url=base_url,
+                samples=samples,
+                flag_threshold=flag_sev,
+                force_refresh=refresh,
+                ablation=abl_arg,  # type: ignore[arg-type]
+                split=split,
+                dev_ratio=dev_ratio,
+                console=console,
             )
+            if out is not None and metrics is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(
+                    json.dumps({"metrics": metrics.to_dict(), "details": details}, indent=2),
+                    encoding="utf-8",
+                )
     elif dataset == "leanreviewbench":
-        flag_sev = Severity(flag_on.strip().lower())
-        abl_arg = "llm" if abl_norm in ("auto", "all") else abl_norm
-        metrics, details = run_leanreviewbench_full(
-            repo_dir=Path(".lean-faith-cache/LeanReviewBench"),
-            model=model,
-            judge_model=judge_model,
-            escalate_model=escalate_model,
-            provider=provider,
-            judge_provider=judge_provider,
-            base_url=base_url,
-            samples=samples,
-            flag_threshold=flag_sev,
-            checkpoint_path=checkpoint,
-            workers=workers,
-            limit=limit if limit != 30 else None,
-            ablation=abl_arg,  # type: ignore[arg-type]
-            split=split,
-            dev_ratio=dev_ratio,
-            split_seed=seed,
-            console=console,
-        )
-        if out is not None:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(
-                json.dumps({"metrics": metrics.to_dict(), "details": details}, indent=2),
-                encoding="utf-8",
+        if abl_norm == "all":
+            modes = ["static", "kernel"] + ([] if no_llm else ["llm"])
+            ablation_runs = {}
+            for m_name in modes:
+                mode_ckpt = (
+                    checkpoint.with_name(f"{checkpoint.stem}_{m_name}{checkpoint.suffix}")
+                    if checkpoint is not None
+                    else None
+                )
+                m_res, d_res = run_leanreviewbench_full(
+                    repo_dir=Path(".lean-faith-cache/LeanReviewBench"),
+                    model=model,
+                    judge_model=judge_model,
+                    escalate_model=escalate_model,
+                    provider=provider,
+                    judge_provider=judge_provider,
+                    base_url=base_url,
+                    samples=samples,
+                    flag_threshold=flag_sev,
+                    checkpoint_path=mode_ckpt,
+                    workers=workers,
+                    limit=limit if limit != 30 else None,
+                    ablation=m_name,  # type: ignore[arg-type]
+                    split=split,
+                    dev_ratio=dev_ratio,
+                    split_seed=seed,
+                    console=console,
+                )
+                ablation_runs[m_name] = {"metrics": m_res.to_dict(), "details": d_res}
+            if out is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(json.dumps({"ablation": ablation_runs}, indent=2), encoding="utf-8")
+        else:
+            abl_arg = "llm" if abl_norm == "auto" else abl_norm
+            metrics, details = run_leanreviewbench_full(
+                repo_dir=Path(".lean-faith-cache/LeanReviewBench"),
+                model=model,
+                judge_model=judge_model,
+                escalate_model=escalate_model,
+                provider=provider,
+                judge_provider=judge_provider,
+                base_url=base_url,
+                samples=samples,
+                flag_threshold=flag_sev,
+                checkpoint_path=checkpoint,
+                workers=workers,
+                limit=limit if limit != 30 else None,
+                ablation=abl_arg,  # type: ignore[arg-type]
+                split=split,
+                dev_ratio=dev_ratio,
+                split_seed=seed,
+                console=console,
             )
+            if out is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(
+                    json.dumps({"metrics": metrics.to_dict(), "details": details}, indent=2),
+                    encoding="utf-8",
+                )
     else:
         console.print(
             f"[bold red]Unknown dataset:[/bold red] {dataset} (use `seed`, `mixed`, or `leanreviewbench`)"

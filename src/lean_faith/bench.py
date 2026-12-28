@@ -1,5 +1,5 @@
 """Benchmark harness for `lean-faith`:
-  1. `seed`: 20-case zero-Mathlib offline regression suite (12 misformalized + 8 aligned)
+  1. `seed`: 26-case zero-Mathlib offline regression suite (16 misformalized + 10 aligned)
   2. `mixed`: Stratified mixed sampler combining:
      - `MechMath/LeanReviewBench` (project-level dependency context benchmark)
      - `LARK-Lab/FormalRx-Test` (SCI 28-category autoformalization error benchmark)
@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import random
+import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -20,7 +22,7 @@ from lean_faith.config import ProjectConfig
 from lean_faith.ir import DeclIR, Severity, compact_lean_for_llm
 from lean_faith.lean_runner import extract_files_batch
 from lean_faith.llm_auditor import run_llm_audit
-from lean_faith.pipeline import AuditConfig, _audit_extracted_file
+from lean_faith.pipeline import AuditConfig, _audit_extracted_file, audit_file
 from lean_faith.static_rules import evaluate_static_rules
 
 
@@ -804,6 +806,195 @@ def prepare_mixed_sample(
     return items
 
 
+def _find_decl_lean_file(formal_dir: Path | None, root_decl: str) -> Path | None:
+    """Locate the `.lean` file inside `formal_dir` that declares `root_decl`."""
+    if formal_dir is None or not formal_dir.is_dir():
+        return None
+    lean_files = sorted(formal_dir.rglob("*.lean"))
+    if not lean_files:
+        return None
+    if root_decl:
+        short = root_decl.rsplit(".", 1)[-1]
+        decl_pat = re.compile(
+            rf"(?m)^\s*(?:private\s+|protected\s+)?(?:noncomputable\s+)?"
+            rf"(?:theorem|lemma|def|abbrev|instance)\s+(?:[\w'.]*\.)?{re.escape(short)}\b"
+        )
+        for lf in lean_files:
+            try:
+                text = lf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if decl_pat.search(text):
+                return lf
+    for lf in lean_files:
+        if lf.name == "Main.lean":
+            return lf
+    return lean_files[0] if len(lean_files) == 1 else None
+
+
+def _run_offline_lean_ablation_item(
+    *,
+    item: dict[str, Any],
+    ablation: Literal["static", "kernel"],
+    flag_threshold: Severity,
+    root_decl: str,
+    informal_spec: str,
+    formal_code: str,
+    formal_sliced: str,
+    err_cat: str,
+    formal_dir: Path | None = None,
+    extra_fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run real Lean 4 Layer 0-1 (`static`) or Layer 0-2 (`kernel`) audit on an external benchmark item.
+
+    Unlike synthetic text-only `DeclIR` checks, this invokes `audit_file` so `Extract.lean`
+    populates AST signals and `kernel` mode executes Layer 2 dynamic probes (`LSG201`-`LSG206`).
+    If Lean elaboration fails in `kernel` mode, an explicit error is recorded rather than
+    silently reporting `KERNEL_CLEAN`.
+    """
+    gold_mis = item["label"] == "misformalized"
+    base_rec: dict[str, Any] = {
+        "id": item["id"],
+        "source": item.get("source", ""),
+        "project_group": item.get("project_group", ""),
+        "gold": item["label"],
+        "error_category": err_cat,
+    }
+    if extra_fields:
+        base_rec.update(extra_fields)
+
+    def _audit_path(path: Path):
+        cfg = AuditConfig(
+            decl_name=root_decl or None,
+            inline_spec=informal_spec or None,
+            run_probes=(ablation == "kernel"),
+            run_llm=False,
+        )
+        rep = audit_file(path, cfg)
+        if root_decl and not rep.results and not rep.errors:
+            rep = audit_file(
+                path,
+                AuditConfig(
+                    decl_name=None,
+                    inline_spec=informal_spec or None,
+                    run_probes=(ablation == "kernel"),
+                    run_llm=False,
+                ),
+            )
+        return rep
+
+    target_file = _find_decl_lean_file(formal_dir, root_decl)
+    if target_file is not None:
+        report = _audit_path(target_file)
+    else:
+        with tempfile.TemporaryDirectory(prefix="lean_faith_bench_") as tmp_dir:
+            tmp_lean = Path(tmp_dir) / "BenchCase.lean"
+            tmp_lean.write_text(formal_code, encoding="utf-8")
+            report = _audit_path(tmp_lean)
+
+    matched = report.results
+    if root_decl and matched:
+        exact = [
+            r
+            for r in matched
+            if r.decl_name == root_decl or r.decl_name.endswith("." + root_decl)
+        ]
+        if exact:
+            matched = exact
+
+    if matched:
+        all_findings = [f for r in matched for f in r.findings]
+        flagged = any(f.severity.rank() >= flag_threshold.rank() for f in all_findings)
+        rules_triggered = sorted({f.rule_id for f in all_findings})
+        any_incomplete = any(r.probe_status == "incomplete" for r in matched)
+        probe_status = (
+            "incomplete"
+            if any_incomplete
+            else ("complete" if ablation == "kernel" else "skipped")
+        )
+
+        if ablation == "kernel" and any_incomplete and not flagged:
+            reasons: list[str] = []
+            for r in matched:
+                for p, reason in r.incomplete_reasons.items():
+                    reasons.append(f"{p}: {reason}")
+            return {
+                **base_rec,
+                "verdict": "KERNEL_INCOMPLETE",
+                "model_used": f"ablation:{ablation}",
+                "execution_mode": "lean_kernel_incomplete",
+                "probe_status": probe_status,
+                "rules_triggered": rules_triggered,
+                "sci_pred": ",".join(rules_triggered) or "NONE",
+                "summary": "",
+                "witness": "",
+                "error": "Kernel probes incomplete: " + ("; ".join(reasons) or "unknown"),
+                "tokens": 0,
+            }
+
+        outcome = ("TP" if flagged else "FN") if gold_mis else ("FP" if flagged else "TN")
+        verdict_label = (
+            ("KERNEL_FLAGGED" if flagged else "KERNEL_CLEAN")
+            if ablation == "kernel"
+            else ("STATIC_FLAGGED" if flagged else "STATIC_CLEAN")
+        )
+        return {
+            **base_rec,
+            "verdict": verdict_label,
+            "model_used": f"ablation:{ablation}",
+            "execution_mode": "lean_kernel" if ablation == "kernel" else "lean_static",
+            "probe_status": probe_status,
+            "rules_triggered": rules_triggered,
+            "sci_pred": ",".join(rules_triggered) or "NONE",
+            "summary": "",
+            "witness": "",
+            "outcome": outcome,
+            "tokens": 0,
+        }
+
+    # Lean elaboration failed (e.g., missing Mathlib imports in standalone snippet).
+    err_msg = "; ".join(report.errors) if report.errors else "No target declarations extracted"
+    if ablation == "kernel":
+        return {
+            **base_rec,
+            "verdict": "ELAB_ERROR",
+            "model_used": f"ablation:{ablation}",
+            "execution_mode": "lean_kernel_error",
+            "probe_status": "error",
+            "rules_triggered": [],
+            "sci_pred": "NONE",
+            "summary": "",
+            "witness": "",
+            "error": f"Lean kernel elaboration failed: {err_msg}",
+            "tokens": 0,
+        }
+
+    # For `static` ablation on uncompilable snippets, fall back transparently to text-only static rules.
+    fallback_decl = DeclIR(
+        declName=root_decl or item["id"],
+        kind="theorem",
+        prettyType=formal_sliced,
+    )
+    static_findings = evaluate_static_rules(fallback_decl)
+    flagged = any(f.severity.rank() >= flag_threshold.rank() for f in static_findings)
+    rules_triggered = sorted({f.rule_id for f in static_findings})
+    outcome = ("TP" if flagged else "FN") if gold_mis else ("FP" if flagged else "TN")
+    return {
+        **base_rec,
+        "verdict": "STATIC_FLAGGED" if flagged else "STATIC_CLEAN",
+        "model_used": f"ablation:{ablation}",
+        "execution_mode": "static_text_fallback",
+        "probe_status": "skipped",
+        "elab_error": err_msg,
+        "rules_triggered": rules_triggered,
+        "sci_pred": ",".join(rules_triggered) or "NONE",
+        "summary": "",
+        "witness": "",
+        "outcome": outcome,
+        "tokens": 0,
+    }
+
+
 def run_mixed_benchmark(
     sample_path: Path,
     total_limit: int = 30,
@@ -830,7 +1021,7 @@ def run_mixed_benchmark(
         items = prepare_mixed_sample(sample_path, total_limit=total_limit, seed=seed, console=console)
     else:
         items = json.loads(sample_path.read_text(encoding="utf-8"))
-        if len(items) < total_limit:
+        if len(items) < total_limit and sample_path.name == "mixed_sample.json":
             items = prepare_mixed_sample(sample_path, total_limit=total_limit, seed=seed, console=console)
 
     if prepare_only:
@@ -861,27 +1052,18 @@ def run_mixed_benchmark(
         gold_mis = item["label"] == "misformalized"
         err_cat = str(item.get("sci_gold") or item.get("dataset") or ("misaligned" if gold_mis else "aligned"))
         if ablation in ("static", "kernel"):
-            static_findings = evaluate_static_rules(decl)
-            flagged = any(f.severity.rank() >= flag_threshold.rank() for f in static_findings)
-            outcome = (
-                ("TP" if flagged else "FN")
-                if gold_mis
-                else ("FP" if flagged else "TN")
+            formal_dir_raw = item.get("formal_dir")
+            return _run_offline_lean_ablation_item(
+                item=item,
+                ablation=ablation,
+                flag_threshold=flag_threshold,
+                root_decl=root_decl,
+                informal_spec=informal_sliced,
+                formal_code=item["formal_code"],
+                formal_sliced=formal_sliced,
+                err_cat=err_cat,
+                formal_dir=Path(formal_dir_raw) if formal_dir_raw else None,
             )
-            return {
-                "id": item["id"],
-                "source": item["source"],
-                "project_group": item.get("project_group", ""),
-                "gold": item["label"],
-                "error_category": err_cat,
-                "verdict": "STATIC_FLAGGED" if flagged else "STATIC_CLEAN",
-                "model_used": f"ablation:{ablation}",
-                "sci_pred": ",".join(f.rule_id for f in static_findings) or "NONE",
-                "summary": "",
-                "witness": "",
-                "outcome": outcome,
-                "tokens": 0,
-            }
         try:
             verdict, findings = run_llm_audit(
                 decl=decl,
@@ -1077,6 +1259,7 @@ def run_leanreviewbench_full(
                         "label": label,
                         "informal_spec": informal_text,
                         "formal_code": closure_code,
+                        "formal_dir": str(formal_dir) if formal_dir.is_dir() else "",
                     }
                 )
 
@@ -1111,31 +1294,41 @@ def run_leanreviewbench_full(
     def _eval_one(item: dict[str, Any]) -> dict[str, Any]:
         nonlocal completed_count
         root_decl = item.get("decl_root", "")
+        formal_sliced = _slice_formal_around_decl(item["formal_code"], root_decl, max_chars=14500)
         decl = DeclIR(
             declName=root_decl or item["id"],
             kind="theorem",
-            prettyType=_slice_formal_around_decl(item["formal_code"], root_decl, max_chars=14500),
+            prettyType=formal_sliced,
         )
         gold_mis = item["label"] == "misformalized"
         if ablation in ("static", "kernel"):
-            static_findings = evaluate_static_rules(decl)
-            flagged = any(f.severity.rank() >= flag_threshold.rank() for f in static_findings)
-            outcome = ("TP" if flagged else "FN") if gold_mis else ("FP" if flagged else "TN")
-            rec = {
-                "id": item["id"],
-                "dataset": item["dataset"],
-                "project_group": item.get("project_group", item["dataset"]),
-                "source": item["source"],
-                "gold": item["label"],
-                "error_category": item.get("error_category", item["dataset"]),
-                "verdict": "STATIC_FLAGGED" if flagged else "STATIC_CLEAN",
-                "model_used": f"ablation:{ablation}",
-                "sci_pred": ",".join(f.rule_id for f in static_findings) or "NONE",
-                "missing_context": [],
-                "summary": "",
-                "outcome": outcome,
-                "tokens": 0,
-            }
+            formal_dir_raw = item.get("formal_dir")
+            rec = _run_offline_lean_ablation_item(
+                item=item,
+                ablation=ablation,
+                flag_threshold=flag_threshold,
+                root_decl=root_decl,
+                informal_spec=item["informal_spec"],
+                formal_code=item["formal_code"],
+                formal_sliced=formal_sliced,
+                err_cat=item.get("error_category", item["dataset"]),
+                formal_dir=Path(formal_dir_raw) if formal_dir_raw else None,
+                extra_fields={
+                    "dataset": item["dataset"],
+                    "project_group": item.get("project_group", item["dataset"]),
+                    "missing_context": [],
+                },
+            )
+            with write_lock:
+                completed_count += 1
+                if checkpoint_path is not None and "error" not in rec:
+                    with checkpoint_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                if completed_count % 10 == 0 or completed_count == len(items):
+                    console.print(
+                        f"  [dim]Progress: {completed_count}/{len(items)} "
+                        f"(latest: {rec['id']} -> {rec.get('outcome', 'ERR')})[/dim]"
+                    )
             return rec
         try:
             verdict, findings = run_llm_audit(

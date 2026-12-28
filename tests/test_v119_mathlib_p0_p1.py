@@ -315,20 +315,29 @@ def test_p1_1_local_def_traps_do_not_leak_onto_clean_theorems(tmp_path: Path) ->
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
 def test_p1_2_lsg010_exempts_compiler_ctoridx_impl(tmp_path: Path) -> None:
     f = tmp_path / "IndCtorIdx.lean"
-    f.write_text(
+    body_header = (
         "inductive MyInterval\n"
         "  | empty\n"
         "  | closed (a b : Nat)\n\n"
+    )
+    manual_ctor_impl = (
         "def MyInterval.ctorIdx._impl (x : MyInterval) : Nat := MyInterval.ctorIdx x\n"
         "attribute [implemented_by MyInterval.ctorIdx._impl] MyInterval.ctorIdx\n\n"
+    )
+    body_tail = (
         "def manualImpl (n : Nat) : Nat := n\n"
         "@[implemented_by manualImpl]\n"
         "def manualSpec (n : Nat) : Nat := n\n\n"
         "theorem ctoridx_clean : MyInterval.ctorIdx .empty = 0 := rfl\n"
-        "theorem manual_flagged : manualSpec 0 = 0 := rfl\n",
-        encoding="utf-8",
+        "theorem manual_flagged : manualSpec 0 = 0 := rfl\n"
     )
+    f.write_text(body_header + manual_ctor_impl + body_tail, encoding="utf-8")
     report = audit_file(f, AuditConfig(run_probes=False, run_llm=False))
+    if report.errors:
+        # Lean 4.37+ auto-generates `MyInterval.ctorIdx._impl` and attaches `[implemented_by]`
+        # directly, so re-declaring it fails elaboration; test the real compiler-generated one.
+        f.write_text(body_header + body_tail, encoding="utf-8")
+        report = audit_file(f, AuditConfig(run_probes=False, run_llm=False))
     assert not report.errors, report.errors
     by_name = {r.decl_name: {x.rule_id for x in r.findings} for r in report.results}
     assert "LSG010" not in by_name.get("ctoridx_clean", set()), by_name

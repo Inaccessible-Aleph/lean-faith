@@ -1,11 +1,12 @@
 """Read-only MCP Server for Codex CLI / Claude Code / Antigravity integration.
 
-Exposes five token-efficient, strictly read-only tools:
+Exposes six token-efficient, strictly read-only tools:
   1. `audit_declaration` — full Layers 0-2 (+ optional Layer 3) semantic audit on a declaration
   2. `check_vacuity_and_negation` — fast 0-token kernel vacuity, falsifiability, ablation & reachability
   3. `extract_spec_slice` — compact signature + expanded local definitions (proof bodies stripped)
   4. `check_equivalence` — machine-checked `BEq+` / ShadowBench bidirectional equivalence check
   5. `audit_project_diff` — declaration-level incremental git diff audit with BASE-vs-HEAD equivalence
+  6. `audit_paper_coverage` — LeanTrail 5-state Paper/Blueprint coverage matrix + agent task queue
 """
 
 from __future__ import annotations
@@ -26,12 +27,13 @@ from lean_faith.pipeline import AuditConfig, audit_file, audit_git_diff
 from lean_faith.spec_resolver import resolve_spec_with_blueprint
 
 
-def run_mcp_server() -> None:
+def build_mcp_server():
     try:
         from mcp.server.fastmcp import FastMCP
     except ImportError as exc:
         raise RuntimeError(
-            "MCP extra is not installed. Run `uv sync --extra mcp` to enable `lean-faith mcp`."
+            "MCP extra is not installed or incompatible (requires `mcp>=1.2.0,<2`). "
+            "Run `uv sync --extra mcp` to enable `lean-faith mcp`."
         ) from exc
 
     server = FastMCP("lean-faith")
@@ -179,4 +181,9 @@ def run_mcp_server() -> None:
             payload["task_queue"] = json.loads(export_agent_task_queue(cov))
         return json.dumps(payload, indent=2, ensure_ascii=False)
 
+    return server
+
+
+def run_mcp_server() -> None:
+    server = build_mcp_server()
     server.run()

@@ -312,7 +312,7 @@ Every dataset below is reported alongside its **all-misaligned** and **all-align
 
 | Suite | Backend / Mode | Cases (0 Errors) | Accuracy (95% CI) | Precision | Recall | F1 (95% CI) | FP Rate | Trivial Baselines (`all_mis` / `all_ok`) | Avg Tokens |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
-| `seed_v0` _(ablation: static only)_ | Layer 1 static only (**0 tokens**) | **26 / 26** | 80.8% `[65.4, 96.2]` | 86.7% | 81.3% | 83.9% `[69.0, 95.7]` | 20.0% | `all_mis`: 61.5% Acc / 76.2% F1 · `all_ok`: 38.5% Acc | **0** |
+| `seed_v0` _(ablation: static only)_ | Layer 1 static only (**0 tokens**) | **26 / 26** | 88.5% `[76.9, 100.0]` | 100.0% | 81.3% | 89.7% `[75.9, 100.0]` | 0.0% | `all_mis`: 61.5% Acc / 76.2% F1 · `all_ok`: 38.5% Acc | **0** |
 | `seed_v0` _(ablation: static + kernel)_ | Layers 0–2 (**0 tokens**) | **26 / 26** | **100.0%** `[100.0, 100.0]` | **100.0%** | **100.0%** | **100.0%** `[100.0, 100.0]` | **0.0%** | `all_mis`: 61.5% Acc / 76.2% F1 · `all_ok`: 38.5% Acc | **0** |
 | `seed_v0` _(ablation: + LLM)_ | Layers 0–3 | _not run_ | — | — | — | — | — | `all_mis`: 61.5% Acc / 76.2% F1 · `all_ok`: 38.5% Acc | — |
 | **Held-Out Public Suite (`seed=2026`)** | **OpenAI** (`gpt-5.4-mini` + `gpt-5.5`) + Dep Slicer + L3b | **50 / 50** | **98.0%** `[94.0, 100.0]` | **96.3%** | **100.0%** | **98.1%** `[93.3, 100.0]` | **4.2%** | `all_mis`: 52.0% Acc / 68.4% F1 · `all_ok`: 48.0% Acc | 10,386 |
