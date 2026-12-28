@@ -23,12 +23,28 @@ from pathlib import Path
 from lean_faith.config import ProjectConfig
 from lean_faith.dynamic_probes import _extract_module_open_prefix, run_dynamic_probes_batch
 from lean_faith.ir import DeclIR, DivergingWitness, FixRecheckResult, Severity
-from lean_faith.lean_runner import extract_file_ir, find_lake_root, run_lean_snippet
+from lean_faith.lean_runner import (
+    extract_file_ir,
+    find_lake_root,
+    run_lean_snippet,
+    sanitize_lean_source_for_probe,
+    worker_enabled,
+)
 from lean_faith.static_rules import evaluate_static_rules
 
 _FORBIDDEN_SNIPPET_RE = re.compile(r"\b(sorry|admit|axiom|unsafe|implemented_by|extern|csimp)\b")
 _ASSIGN_RE = re.compile(
-    r"([^\W\d][\w'\u2070-\u209f\u00b2\u00b3\u00b9]*)\s*=\s*(-?\d+(?:/\d+)?|true|false|\[\])",
+    r"([^\W\d][\w'\u2070-\u209f\u00b2\u00b3\u00b9]*)\s*=\s*"
+    r"("
+    r"\[[^\]]*\]"
+    r"|\(\s*-?\d+(?:/\d+)?\s*(?:,\s*-?\d+(?:/\d+)?\s*)+\)"
+    r"|some\s+(?:\([^)]+\)|-?\d+(?:/\d+)?|true|false|\[\]|none)"
+    r"|none"
+    r"|∅"
+    r'|"(?:[^"\\]|\\.)*"'
+    r"|-?\d+(?:/\d+)?"
+    r"|true|false"
+    r")",
     re.IGNORECASE,
 )
 _STRICT_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
@@ -50,8 +66,25 @@ def _axioms_are_pure(stdout: str, decl_name: str) -> bool:
     return False
 
 
+def _format_witness_arg(raw_v: str) -> str:
+    val = raw_v.strip()
+    low = val.lower()
+    if low in ("true", "false", "none"):
+        return low
+    if val.startswith("[") or val.startswith("(") or val.startswith('"') or val == "∅":
+        return val
+    if low.startswith("some "):
+        inner = val[5:].strip()
+        if ("-" in inner or "/" in inner) and not inner.startswith("("):
+            inner = f"({inner})"
+        return f"(some {inner})"
+    if "-" in val or "/" in val or " " in val:
+        return f"({val})"
+    return val
+
+
 def _extract_witness_call_args(decl: DeclIR, witness_text: str) -> list[str]:
-    """Match concrete discrete/rational values in `witness_text` against explicit binders (inserting `?_` for Prop slots)."""
+    """Match concrete Lean values (Int/Nat/Rat/Bool/List/Option/Tuple/String/EmptySet) to explicit binders."""
     found = {m.group(1): m.group(2) for m in _ASSIGN_RE.finditer(witness_text or "")}
     if not found:
         return []
@@ -64,8 +97,7 @@ def _extract_witness_call_args(decl: DeclIR, witness_text: str) -> list[str]:
             args.append("?_")
             continue
         if b.name in found:
-            raw_v = found[b.name]
-            args.append(f"({raw_v})" if ("-" in raw_v or "/" in raw_v) else raw_v)
+            args.append(_format_witness_arg(found[b.name]))
             matched_any_val = True
         else:
             return []
@@ -79,17 +111,28 @@ def _run_checked_refutation(
     lake_root: Path | None,
     timeout_s: float,
     refute_name: str | None = None,
+    probe_file: Path | None = None,
 ) -> tuple[bool, str]:
     if _FORBIDDEN_SNIPPET_RE.search(snippet):
         return False, "Rejected candidate refutation containing forbidden keyword."
     check_tail = f"\n#print axioms {refute_name}\n" if refute_name else ""
-    full_code = (
-        f"{source_text.rstrip()}\n\n"
+    body = (
         "set_option maxHeartbeats 50000\n"
         "set_option maxRecDepth 512\n"
         f"{snippet.strip()}{check_tail}\n"
     )
-    res = run_lean_snippet(full_code, cwd=cwd, lake_root=lake_root, timeout_s=timeout_s)
+    if probe_file is not None and worker_enabled():
+        res = run_lean_snippet(
+            body,
+            cwd=cwd,
+            lake_root=lake_root,
+            timeout_s=timeout_s,
+            probe_file=probe_file,
+        )
+    else:
+        sanitized = sanitize_lean_source_for_probe(source_text)
+        full_code = f"{sanitized.rstrip()}\n\n{body}"
+        res = run_lean_snippet(full_code, cwd=cwd, lake_root=lake_root, timeout_s=timeout_s)
     if res.returncode == 0 and not res.timed_out:
         if refute_name and not _axioms_are_pure(res.stdout, refute_name):
             return False, "Refutation compiled but depended on sorryAx or untrusted axioms."
@@ -114,6 +157,7 @@ def lift_witness_to_lean_refutation(
     target = file_path.resolve()
     lake_root = find_lake_root(target)
     source_text = target.read_text(encoding="utf-8", errors="replace")
+    uses_mathlib = "import Mathlib" in source_text
 
     open_prefix = _extract_module_open_prefix(decl.declName)
 
@@ -135,11 +179,12 @@ def lift_witness_to_lean_refutation(
             lake_root,
             timeout_s,
             refute_name=ex_name,
+            probe_file=target,
         )
         if ok:
             return True, note, raw_ex
 
-    # 2. Lift discrete/rational assignments (`n = 0`, `α = 6`, `a = 0, b = 1`, etc.) into a formal `¬ stmt` theorem
+    # 2. Lift concrete assignments (Nat/Int/Rat/Bool/List/Option/Tuple/String/∅) into a formal `¬ stmt` theorem
     prop_expr = (decl.probeType or decl.prettyType).strip()
     if not prop_expr or len(prop_expr) > 2000:
         return False, "Statement unavailable or too large for automatic refutation lifting.", None
@@ -153,8 +198,15 @@ def lift_witness_to_lean_refutation(
             f"{open_prefix}"
             f"theorem {refute_name} : ¬ ({prop_expr}) := by\n"
             f"  intro _lf_h\n"
-            f"  refine absurd (_lf_h {app_args}) ?_ <;> first | decide | omega | (simp; done)"
+            f"  refine absurd (_lf_h {app_args}) ?_ <;> first | decide | omega | (simp_all; done) | grind"
         )
+        if uses_mathlib:
+            candidates.append(
+                f"{open_prefix}"
+                f"theorem {refute_name} : ¬ ({prop_expr}) := by\n"
+                f"  intro _lf_h\n"
+                f"  refine absurd (_lf_h {app_args}) ?_ <;> first | norm_num | linarith | decide | omega | (simp_all; done)"
+            )
     # 3. Direct tactic refutation fallback (catches counterexamples without explicit assignment syntax)
     candidates.append(
         f"{open_prefix}"
@@ -166,7 +218,13 @@ def lift_witness_to_lean_refutation(
     last_note = "Could not lift witness to a Lean 4 kernel refutation."
     for cand in candidates:
         ok, note = _run_checked_refutation(
-            source_text, cand, target.parent, lake_root, timeout_s, refute_name=refute_name
+            source_text,
+            cand,
+            target.parent,
+            lake_root,
+            timeout_s,
+            refute_name=refute_name,
+            probe_file=target,
         )
         if ok:
             return True, note, cand
@@ -233,6 +291,7 @@ def recheck_suggested_fix(
 
     tmp_path: Path | None = None
     try:
+        sanitized_src = sanitize_lean_source_for_probe(source_text, allow_meta_exec=cfg.allow_metaprogramming)
         with tempfile.NamedTemporaryFile(
             mode="w",
             suffix=".lean",
@@ -241,7 +300,7 @@ def recheck_suggested_fix(
             encoding="utf-8",
             delete=False,
         ) as fh:
-            fh.write(f"{source_text.rstrip()}\n\n{sugg_decl_line}\n")
+            fh.write(f"{sanitized_src.rstrip()}\n\n{sugg_decl_line}\n")
             tmp_path = Path(fh.name)
 
         probe = extract_file_ir(
@@ -284,6 +343,34 @@ def recheck_suggested_fix(
             severe.append(
                 f"[INCOMPLETE] Layer 2 probes did not complete: {', '.join(ps.incomplete_probes)}"
             )
+
+        # Kernel definitional-equality check (`rfl`): reject cosmetic no-op fixes (e.g. alpha-renaming
+        # `n -> m` or formatting-only edits) without falsely rejecting genuine fixes between two true Props.
+        orig_prop = (decl.probeType or decl.prettyType).strip()
+        fixed_prop = (fixed_decl.probeType or fixed_decl.prettyType).strip()
+        is_noop = False
+        if orig_prop and fixed_prop:
+            open_prefix = _extract_module_open_prefix(decl.declName)
+            noop_name = "_lean_faith_noop_defeq"
+            noop_snip = (
+                f"{open_prefix}"
+                f"theorem {noop_name} : ({orig_prop}) = ({fixed_prop}) := rfl"
+            )
+            lake_root = find_lake_root(target)
+            is_noop, _ = _run_checked_refutation(
+                source_text,
+                noop_snip,
+                target.parent,
+                lake_root,
+                min(10.0, timeout_s),
+                refute_name=noop_name,
+                probe_file=target,
+            )
+            if is_noop:
+                severe.append(
+                    "[NO-OP] Suggested fix is definitionally identical (`rfl`) to the original defective statement."
+                )
+
         clean = len(severe) == 0 and not incomplete
         return FixRecheckResult(
             ran=True,
@@ -297,7 +384,11 @@ def recheck_suggested_fix(
                 else (
                     "Suggested fix compiled but Layer 2 probes were INCOMPLETE."
                     if incomplete
-                    else f"Suggested fix compiled but triggered {len(severe)} Layer 1-2 finding(s)."
+                    else (
+                        "Suggested fix compiled but is definitionally identical (`rfl`) to the original statement."
+                        if is_noop
+                        else f"Suggested fix compiled but triggered {len(severe)} Layer 1-2 finding(s)."
+                    )
                 )
             ),
         )
