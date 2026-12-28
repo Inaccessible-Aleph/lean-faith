@@ -308,14 +308,16 @@ def run_dynamic_probes_batch(
     used_olean = compiled_mod is not None
     effective_chunk_size = max(1, chunk_size)
 
-    use_worker_env = worker_enabled() and not used_olean
+    use_worker_env = worker_enabled()
     temp_olean_dir: Path | None = None
-    if used_olean and compiled_mod is not None:
-        context_code = f"import {compiled_mod}\n"
-    elif use_worker_env:
+    if use_worker_env:
         # Persistent worker already has `target`'s elaborated `Environment` in RAM (`fileEnvCache`);
-        # no need to re-inline `source_text` or compile a temp `.olean`!
+        # reuse it directly instead of spawning cold `lake env lean` processes per chunk, even
+        # for compiled Lake modules (saves 2-8s of repeated Mathlib `.olean` loading per chunk).
         context_code = ""
+        used_olean = False
+    elif used_olean and compiled_mod is not None:
+        context_code = f"import {compiled_mod}\n"
     elif not has_private_decls and len(decls) > effective_chunk_size:
         compiled = compile_temp_olean(
             target,
@@ -864,8 +866,13 @@ def run_dynamic_probes_batch(
                         summaries[decl.declName].notes.append("plausible_skipped_budget")
                 else:
                     plausible_timeout = min(rem_budget, max(timeout_s, 30.0))
+                    plausible_ctx = (
+                        f"import {compiled_mod}\n"
+                        if compiled_mod is not None
+                        else (sanitized_source.rstrip() + "\n\n" if use_worker_env else context_code)
+                    )
                     ces, ce_ms, p_note = _run_plausible_batch(
-                        context_code=sanitized_source.rstrip() + "\n\n" if use_worker_env else context_code,
+                        context_code=plausible_ctx,
                         decls=batch_decls,
                         cwd=target.parent,
                         lake_root=lake_root,
