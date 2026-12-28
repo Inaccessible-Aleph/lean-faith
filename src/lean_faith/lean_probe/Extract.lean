@@ -1030,8 +1030,16 @@ private partial def collectLocalDefs
           queue := queue.push (nc, depth + 1)
   return (out, bodies, rawNames)
 
+open Lean.Elab.Term in
+elab "collectAxiomsCompat " root:term : term => do
+  let env ← getEnv
+  if env.contains `Lean.collectAxiomsCore then
+    elabTerm (← `(Lean.collectAxioms $root (onUnresolved := .ignore))) none
+  else
+    elabTerm (← `(Lean.collectAxioms $root)) none
+
 private def collectAxiomsM (root : Name) : MetaM (Array String) := do
-  let raw ← Lean.collectAxioms root
+  let raw ← collectAxiomsCompat root
   let mut seen : Std.HashSet String := {}
   for ax in raw do
     seen := seen.insert ax.toString
