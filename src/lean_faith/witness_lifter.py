@@ -159,7 +159,7 @@ def lift_witness_to_lean_refutation(
     source_text = target.read_text(encoding="utf-8", errors="replace")
     uses_mathlib = "import Mathlib" in source_text
 
-    open_prefix = _extract_module_open_prefix(decl.declName)
+    open_prefix = _extract_module_open_prefix(decl)
 
     # 1. Try LLM-supplied optional Lean example directly first (upgrading `example` to a named theorem for axiom purity check)
     if witness.optional_lean_example:
@@ -350,7 +350,7 @@ def recheck_suggested_fix(
         fixed_prop = (fixed_decl.probeType or fixed_decl.prettyType).strip()
         is_noop = False
         if orig_prop and fixed_prop:
-            open_prefix = _extract_module_open_prefix(decl.declName)
+            open_prefix = _extract_module_open_prefix(decl)
             noop_name = "_lean_faith_noop_defeq"
             noop_snip = (
                 f"{open_prefix}"

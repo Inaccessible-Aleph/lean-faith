@@ -175,7 +175,7 @@ def _run_plausible_batch(
     parts = [header]
     line_spans: dict[str, tuple[int, int]] = {}
     for idx, decl in enumerate(decls):
-        open_prefix = _extract_module_open_prefix(decl.declName)
+        open_prefix = _extract_module_open_prefix(decl)
         probe_name = f"_lf_plausible_{idx}_{_sanitize_ident(decl.declName)}"
         block = (
             f"{open_prefix}"
@@ -221,7 +221,7 @@ def _run_plausible_probe(
 
     Returns `(counterexample, elapsed_ms, incomplete_reason)`.
     """
-    open_prefix = _extract_module_open_prefix(decl.declName)
+    open_prefix = _extract_module_open_prefix(decl)
     probe_name = f"_lf_plausible_{_sanitize_ident(decl.declName)}"
     snippet = (
         f"{_prepend_import(context_code, 'import Plausible')}\n"

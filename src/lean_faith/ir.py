@@ -112,6 +112,7 @@ class DeclIR(BaseModel):
     prettyType: str
     probeType: str = ""
     probeTypeVerified: bool = True
+    openNamespace: str | None = None
     levelParams: list[str] = Field(default_factory=list)
     explicitTypeExcerpt: str = ""
     binders: list[BinderInfoIR] = Field(default_factory=list)

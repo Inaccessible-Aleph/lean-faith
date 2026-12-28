@@ -81,6 +81,7 @@ structure DeclIR where
   prettyType : String
   probeType : String
   probeTypeVerified : Bool := true
+  openNamespace : String := ""
   levelParams : Array String := #[]
   explicitTypeExcerpt : String
   binders : Array BinderInfoIR
@@ -305,9 +306,12 @@ private def probePpOpts (o : Options) : Options :=
   ((((o.setBool `pp.match false).setBool `pp.coercions.types true).setBool `pp.numericTypes true).setBool
     `pp.letVarTypes true).setBool `pp.funBinderTypes true
 
+private def noNotationProbePpOpts (o : Options) : Options :=
+  ((probePpOpts o).setBool `pp.notation false).setBool `pp.structureInstances false
+
 private def explicitProbePpOpts (o : Options) : Options :=
-  (((o.setBool `pp.match false).setBool `pp.explicit true).setBool `pp.numericTypes true).setBool
-    `pp.coercions.types true
+  (((((o.setBool `pp.match false).setBool `pp.explicit true).setBool `pp.notation false).setBool
+    `pp.structureInstances false).setBool `pp.numericTypes true).setBool `pp.coercions.types true
 
 private def ppProbeExprStr (e : Expr) (used : Std.HashSet String := {}) : MetaM String := do
   let renamed := alphaRenameShadowed e used
@@ -356,13 +360,16 @@ private def ppVerifiedProbeExprStr
     return (s1, true)
   if ← roundTripIsDefEq e s1 levelParams then
     return (s1, true)
+  let s1b := (← withOptions noNotationProbePpOpts (ppExpr renamed)).pretty
+  if ← roundTripIsDefEq e s1b levelParams then
+    return (s1b, true)
   let s2 := (← withOptions explicitProbePpOpts (ppExpr renamed)).pretty
   if ← roundTripIsDefEq e s2 levelParams then
     return (s2, true)
-  let s3 := (← withOptions (fun o => (o.setBool `pp.all true).setBool `pp.match false) (ppExpr renamed)).pretty
+  let s3 := (← withOptions (fun o => (((o.setBool `pp.all true).setBool `pp.match false).setBool `pp.notation false).setBool `pp.structureInstances false) (ppExpr renamed)).pretty
   if ← roundTripIsDefEq e s3 levelParams then
     return (s3, true)
-  return (s1, false)
+  return (s1b, false)
 
 private def stripWs (s : String) : String :=
   let cs := s.toList.dropWhile Char.isWhitespace
@@ -1283,6 +1290,10 @@ private def inspectDeclaration
   let mut scanSt : ScanState := {}
   scanSt ← scanExpr cinfo.type { fromLocalDef := false } scanSt
   let binderIRs := bindersFull.map fun (_, b, _) => b
+  let mut openNs := name.getPrefix
+  while !openNs.isAnonymous && !env.isNamespace openNs do
+    openNs := openNs.getPrefix
+  let openNsStr := if openNs.isAnonymous then "" else openNs.toString
   return {
     schemaVersion := "0.5"
     declName := dispName
@@ -1297,6 +1308,7 @@ private def inspectDeclaration
     prettyType := prettyType
     probeType := probeType
     probeTypeVerified := probeTypeVerified
+    openNamespace := openNsStr
     levelParams := levelParams
     explicitTypeExcerpt := explicitExcerpt
     binders := binderIRs
@@ -1396,6 +1408,8 @@ private def classifyConstExclusionM
   let parent := name.getPrefix
   if env.isConstructor parent then
     return some "inductive_ctor_aux"
+  if isMatcherCore env parent then
+    return some "compiler_matcher_aux"
   if isAuxRecursor env parent || isNoConfusion env parent || isCasesOnRecursor env parent || isRecCore env parent then
     return some "recursor_derived_aux"
   if isSyntaxMacroBoilerplateType cinfo.type then
@@ -1410,7 +1424,7 @@ private def classifyConstExclusionM
       return some "inductive_type_aux"
     | some (.defnInfo _) | some (.axiomInfo _) | some (.opaqueInfo _) =>
       let s := shortNameOf name
-      if s == "congr_simp" || s == "congr_eq" || s == "eq_def" then
+      if s == "congr_simp" || s == "congr_eq" || s.startsWith "congr_eq_" || s == "eq_def" then
         return some "compiler_eqn_or_congr_aux"
       return none
     | _ =>
@@ -1793,6 +1807,85 @@ private structure AuditedElabResult where
   evalSkippedCount : Nat := 0
   metaExecBlocked : Array String := #[]
 
+private def elabFastPrintAxioms (idStx : Syntax) : Elab.Command.CommandElabM Unit := do
+  let name ← Elab.Command.liftCoreM (Lean.resolveGlobalConstNoOverload idStx)
+  let axioms ← Elab.Command.liftTermElabM (collectAxiomsCompat name)
+  let sorted := axioms.qsort (fun a b => a.toString < b.toString)
+  if sorted.isEmpty then
+    logInfo m!"'{name}' does not depend on any axioms"
+  else
+    let axList := String.intercalate ", " (sorted.toList.map (·.toString))
+    logInfo m!"'{name}' depends on axioms: [{axList}]"
+
+private def nonConstrainingTypeConsts : Std.HashSet Name :=
+  Std.HashSet.emptyWithCapacity 12
+    |>.insert ``Eq
+    |>.insert ``HEq
+    |>.insert ``Ne
+    |>.insert ``Not
+    |>.insert ``And
+    |>.insert ``Or
+    |>.insert ``Iff
+    |>.insert ``Exists
+
+private partial def exprContainsBVar (e : Expr) (idx : Nat) : Bool :=
+  match e with
+  | .bvar i => i == idx
+  | .app f a => exprContainsBVar f idx || exprContainsBVar a idx
+  | .lam _ t b _ => exprContainsBVar t idx || exprContainsBVar b (idx + 1)
+  | .forallE _ t b _ => exprContainsBVar t idx || exprContainsBVar b (idx + 1)
+  | .letE _ t v b _ => exprContainsBVar t idx || exprContainsBVar v idx || exprContainsBVar b (idx + 1)
+  | .mdata _ b => exprContainsBVar b idx
+  | .proj _ _ b => exprContainsBVar b idx
+  | _ => false
+
+private partial def bvarUsedAsDomainTypeArg (e : Expr) (idx : Nat) : Bool :=
+  match e with
+  | .app _ _ =>
+    let fn := e.getAppFn
+    let args := e.getAppArgs
+    let directHit :=
+      match fn with
+      | .const c _ =>
+        !nonConstrainingTypeConsts.contains c && args.any (fun a => exprContainsBVar a idx)
+      | _ => false
+    directHit || bvarUsedAsDomainTypeArg fn idx || args.any (fun a => bvarUsedAsDomainTypeArg a idx)
+  | .lam _ t b _ => bvarUsedAsDomainTypeArg t idx || bvarUsedAsDomainTypeArg b (idx + 1)
+  | .forallE _ t b _ => bvarUsedAsDomainTypeArg t idx || bvarUsedAsDomainTypeArg b (idx + 1)
+  | .letE _ t v b _ =>
+    bvarUsedAsDomainTypeArg t idx || bvarUsedAsDomainTypeArg v idx || bvarUsedAsDomainTypeArg b (idx + 1)
+  | .mdata _ b => bvarUsedAsDomainTypeArg b idx
+  | .proj _ _ b => bvarUsedAsDomainTypeArg b idx
+  | _ => false
+
+/-- Return implicit/strictImplicit binder names of `ty` that could plausibly be `autoImplicit` typos.
+    Excludes idiomatic `Type u` polymorphic parameters used as type arguments to domain type
+    constructors or typeclasses (e.g., `[HasOp α]`, `MyProp Atom`, `TimeM T α`), while retaining
+    all value-level, `Prop`-level, and unconstrained bare-type implicit binders. -/
+private def collectSuspiciousImplicitBinders (ty : Expr) : Std.HashSet String :=
+  let rec go (e : Expr) (acc : Std.HashSet String) : Std.HashSet String :=
+    match e with
+    | .forallE bname btype body bi =>
+      let acc' :=
+        if bi == .implicit || bi == .strictImplicit then
+          let s := bname.toString
+          if bname.isInternal || s.isEmpty || s.startsWith "_" then
+            acc
+          else
+            let isTypeUniverseParam :=
+              match btype with
+              | .sort (.succ _) => true
+              | _ => false
+            if isTypeUniverseParam && bvarUsedAsDomainTypeArg body 0 then
+              acc
+            else
+              acc.insert s
+        else
+          acc
+      go body acc'
+    | _ => acc
+  go ty {}
+
 private def processCommandsAudited
     (_input : String)
     (inputCtx : Parser.InputContext)
@@ -1800,6 +1893,8 @@ private def processCommandsAudited
     (initState : Elab.Command.State)
     (captureExamples : Bool := true)
     (allowMetaExec : Bool := false)
+    (fastPrintAxioms : Bool := false)
+    (disableAutoImplicitRanges : Array (Nat × Nat) := #[])
     : IO AuditedElabResult := do
   let mut pstate := parserState
   let mut cstate := { initState with messages := {} }
@@ -1920,7 +2015,52 @@ private def processCommandsAudited
             | .error _ => pure ()
 
     let mut cmdHadError := false
-    if !elaboratedExample then
+    let mut handledFastPrint := false
+    if fastPrintAxioms && cmdStx.getKind == ``Lean.Parser.Command.printAxioms && cmdStx.getNumArgs >= 3 then
+      handledFastPrint := true
+      match ← (((elabFastPrintAxioms cmdStx[2]).run cmdCtx).run cstate).toBaseIO with
+      | .ok (_, nextState) =>
+        if nextState.messages.hasErrors then
+          cmdHadError := true
+        allMessages := allMessages ++ nextState.messages
+        cstate := { nextState with messages := {} }
+      | .error ex =>
+        cmdHadError := true
+        let msgStr ← ex.toMessageData.toString
+        let errPos :=
+          match cmdStx.getPos? with
+          | some p => inputCtx.fileMap.toPosition p
+          | none => { line := 1, column := 0 }
+        let errMsg : Message := {
+          fileName := inputCtx.fileName
+          pos := errPos
+          data := MessageData.ofFormat msgStr
+          severity := .error
+        }
+        allMessages := allMessages.add errMsg
+
+    if !elaboratedExample && !handledFastPrint then
+      let shouldDisableAutoImplicit :=
+        if disableAutoImplicitRanges.isEmpty then
+          false
+        else
+          match cmdStx.getPos?, cmdStx.getTailPos? with
+          | some pStart, some pEnd =>
+            let cStartL := (inputCtx.fileMap.toPosition pStart).line
+            let cEndL := (inputCtx.fileMap.toPosition pEnd).line
+            disableAutoImplicitRanges.any fun (tStartL, tEndL) =>
+              cStartL <= tEndL && tStartL <= cEndL
+          | _, _ => false
+      let origAutoImplicit :=
+        match cstate.scopes.head? with
+        | some sc => sc.opts.getBool `autoImplicit true
+        | none => true
+      if shouldDisableAutoImplicit then
+        cstate := {
+          cstate with
+          scopes := cstate.scopes.map fun sc =>
+            { sc with opts := sc.opts.setBool `autoImplicit false }
+        }
       match ← (((Elab.Command.elabCommandTopLevel cmdStx).run cmdCtx).run cstate).toBaseIO with
       | .ok (_, nextState) =>
         if nextState.messages.hasErrors then
@@ -1944,6 +2084,12 @@ private def processCommandsAudited
           severity := .error
         }
         allMessages := allMessages.add errMsg
+      if shouldDisableAutoImplicit then
+        cstate := {
+          cstate with
+          scopes := cstate.scopes.map fun sc =>
+            { sc with opts := sc.opts.setBool `autoImplicit origAutoImplicit }
+        }
 
     -- Record every constant newly added to the elaborated Environment by this command
     -- (zero intermediate `.toList` allocation via `PersistentHashMap.foldl`)
@@ -1998,20 +2144,31 @@ private def detectAutoImplicitVars
     (targetDecls : Array (Name × ConstantInfo))
     (allowMetaExec : Bool := false)
     : IO (Std.HashMap Name (Array String)) := do
-  if !(targetDecls.any fun (_, ci) => exprHasImplicitBinder ci.type) then
-    return {}
   -- Fast skip when the file explicitly disables autoImplicit globally without re-enabling it
   if (input.splitOn "set_option autoImplicit false").length > 1 &&
      (input.splitOn "set_option autoImplicit true").length <= 1 then
     return {}
-  let optsNoAuto := Options.empty.setBool `autoImplicit false
-  let s2 ← processCommandsAudited
-    input inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs optsNoAuto) (captureExamples := false) (allowMetaExec := allowMetaExec)
+  -- Collect suspicious implicit binders per target declaration and skip pass 2 if none exist
+  let mut suspByDecl : Std.HashMap Name (Std.HashSet String) := {}
   let mut declRanges : Array (Name × Nat × Nat × Nat × Nat) := #[]
-  for (n, _) in targetDecls do
-    if let some rng := declRangeExt.find? normalEnv n then
-      declRanges := declRanges.push
-        (n, rng.range.pos.line, rng.range.pos.column, rng.range.endPos.line, rng.range.endPos.column)
+  let mut lineRanges : Array (Nat × Nat) := #[]
+  for (n, ci) in targetDecls do
+    let susp := collectSuspiciousImplicitBinders ci.type
+    if !susp.isEmpty then
+      suspByDecl := suspByDecl.insert n susp
+      if let some rng := declRangeExt.find? normalEnv n then
+        declRanges := declRanges.push
+          (n, rng.range.pos.line, rng.range.pos.column, rng.range.endPos.line, rng.range.endPos.column)
+        lineRanges := lineRanges.push (rng.range.pos.line, rng.range.endPos.line)
+  if lineRanges.isEmpty then
+    return {}
+  -- Only disable `autoImplicit` on target theorem/example commands so earlier `inductive`/`structure`/
+  -- `def` declarations keep elaborating cleanly and never cascade into false `Unknown identifier` errors.
+  let s2 ← processCommandsAudited
+    input inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty)
+    (captureExamples := false)
+    (allowMetaExec := allowMetaExec)
+    (disableAutoImplicitRanges := lineRanges)
   let mut out : Std.HashMap Name (Array String) := {}
   for m in s2.commandState.messages.toList do
     if m.severity == .error then
@@ -2023,9 +2180,10 @@ private def detectAutoImplicitVars
           let afterStart := errL > startL || (errL == startL && errC >= startC)
           let beforeEnd := errL < endL || (errL == endL && errC <= endC)
           if afterStart && beforeEnd then
-            let cur := out.getD n #[]
-            if !cur.contains ident then
-              out := out.insert n (cur.push ident)
+            if (suspByDecl.getD n {}).contains ident then
+              let cur := out.getD n #[]
+              if !cur.contains ident then
+                out := out.insert n (cur.push ident)
   return out
 
 private def headerCacheKey (header : Syntax) : String :=
@@ -2206,7 +2364,7 @@ private def runProbeOnEnv
     (cacheHit : Bool := true) : IO SnippetExecOut := do
   let inputCtx := Parser.mkInputContext code fileName
   let initState := Elab.Command.mkState fileEnv {} Options.empty
-  let res ← processCommandsAudited code inputCtx {} initState (captureExamples := false)
+  let res ← processCommandsAudited code inputCtx {} initState (captureExamples := false) (fastPrintAxioms := true)
   let (hasErr, outStr, errStr) ← formatMessageLog res.commandState.messages
   return {
     ok := !hasErr
@@ -2248,7 +2406,7 @@ private def runSnippetWithEnvCache
     return ({ ok := false, returncode := 1, stdout := outStr, stderr := errStr, cacheHit := hit }, nextEnvCache)
   let baseEnv := baseEnv.setMainModule `LeanFaithTarget
   let res ← processCommandsAudited
-    code inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty) (captureExamples := false) (allowMetaExec := allowMetaExec)
+    code inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty) (captureExamples := false) (allowMetaExec := allowMetaExec) (fastPrintAxioms := true)
   let (hasErr, outStr, errStr) ← formatMessageLog res.commandState.messages
   return ({
     ok := !hasErr

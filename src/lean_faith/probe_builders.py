@@ -92,7 +92,14 @@ def _sanitize_ident(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", name)
 
 
-def _extract_module_open_prefix(decl_name: str) -> str:
+def _extract_module_open_prefix(decl_or_name: DeclIR | str) -> str:
+    if isinstance(decl_or_name, DeclIR):
+        if decl_or_name.openNamespace is not None:
+            ns = decl_or_name.openNamespace.strip()
+            return f"open {ns} in\n" if ns else ""
+        decl_name = decl_or_name.declName
+    else:
+        decl_name = decl_or_name
     parts = decl_name.split(".")
     if len(parts) <= 1:
         return ""
@@ -357,7 +364,7 @@ def _make_roundtrip_probes(
     """
     if decl.kind == "example" or decl.isMacroGenerated or not decl.declName or decl.declName.startswith("_"):
         return []
-    open_prefix = _extract_module_open_prefix(decl.declName)
+    open_prefix = _extract_module_open_prefix(decl)
     lvl_suf = _level_params_suffix(decl)
     stmt_type = decl.probeType or decl.prettyType
     specs: list[_ProbeSpec] = []
@@ -590,7 +597,7 @@ def _make_vacuity_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
         return None
     binders_str = " ".join(_format_binder(b.name, b.prettyType, b.binderKind) for b in decl.binders)
     probe_name = f"_lf_vac_{idx}_{_sanitize_ident(decl.declName)}"
-    open_prefix = _extract_module_open_prefix(decl.declName)
+    open_prefix = _extract_module_open_prefix(decl)
     has_open_val = any(not b.isProp and not b.isInstance for b in decl.binders)
     local_branches, has_local = _build_vacuity_local_branches(decl)
     arith_only = (
@@ -843,7 +850,7 @@ def _make_falsifiability_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
     if not decl.usesSorry:
         return None
     probe_name = f"_lf_neg_{idx}_{_sanitize_ident(decl.declName)}"
-    open_prefix = _extract_module_open_prefix(decl.declName)
+    open_prefix = _extract_module_open_prefix(decl)
     stmt_type = decl.probeType or decl.prettyType
 
     literals = _extract_numeric_literals(stmt_type)
@@ -989,7 +996,7 @@ def _make_triviality_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
         else "first | rfl | trivial | omega | decide | (simp; done) | sorry"
     )
     probe_name = f"_lf_triv_{idx}_{_sanitize_ident(decl.declName)}"
-    open_prefix = _extract_module_open_prefix(decl.declName)
+    open_prefix = _extract_module_open_prefix(decl)
     block = (
         f"{open_prefix}"
         f"theorem {probe_name} {binders_str} : {decl.conclusionPretty} := by\n"
@@ -1025,7 +1032,7 @@ def _make_ablation_auto_gate(decl: DeclIR, idx: int) -> _ProbeSpec | None:
         else "first | rfl | trivial | assumption | omega | decide | (simp; done) | sorry"
     )
     binders_str = " ".join(_format_binder(b.name, b.prettyType, b.binderKind) for b in decl.binders)
-    open_prefix = _extract_module_open_prefix(decl.declName)
+    open_prefix = _extract_module_open_prefix(decl)
     probe_name = f"_lf_ag_{idx}_{_sanitize_ident(decl.declName)}"
     block = (
         f"{open_prefix}"
@@ -1057,7 +1064,7 @@ def _make_ablation_probes(decl: DeclIR, idx: int) -> list[_ProbeSpec]:
         if has_open_val
         else "first | rfl | trivial | assumption | omega | decide | (simp; done) | sorry"
     )
-    open_prefix = _extract_module_open_prefix(decl.declName)
+    open_prefix = _extract_module_open_prefix(decl)
     specs: list[_ProbeSpec] = []
     for drop_pos, drop_i in enumerate(prop_indices):
         dropped = decl.binders[drop_i]
@@ -1087,7 +1094,7 @@ def _make_nat_sub_guard_probes(decl: DeclIR, idx: int) -> list[_ProbeSpec]:
     if not decl.astSignals.natSubSites:
         return []
 
-    open_prefix = _extract_module_open_prefix(decl.declName)
+    open_prefix = _extract_module_open_prefix(decl)
     fallback_binders = list(decl.binders)
     specs: list[_ProbeSpec] = []
 
@@ -1148,7 +1155,7 @@ def _make_div_guard_probes(decl: DeclIR, idx: int) -> list[_ProbeSpec]:
     if not decl.astSignals.divExprs:
         return []
 
-    open_prefix = _extract_module_open_prefix(decl.declName)
+    open_prefix = _extract_module_open_prefix(decl)
     fallback_binders = list(decl.binders)
     specs: list[_ProbeSpec] = []
 
@@ -1264,7 +1271,7 @@ def _make_reachability_probes(decl: DeclIR, idx: int) -> list[_ProbeSpec]:
             combos = _select_boundary_combos(choices, max_combos=27)
             combos.sort(key=lambda c: (len(set(c)) == 1, c))
 
-        open_prefix = _extract_module_open_prefix(decl.declName)
+        open_prefix = _extract_module_open_prefix(decl)
         if dep_prop_binders:
             # Preserve exact binder order so dependent Prop terms (`h : n ≥ 2`) are in scope for `trap_cond`
             dep_prop_names = {b.name for b in dep_prop_binders}
