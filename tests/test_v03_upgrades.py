@@ -169,16 +169,19 @@ def test_equiv_engine_and_shadow_alignment(tmp_path: Path) -> None:
         "∀ n : Nat, MyPred n → n ≥ 5",
         context_file=ctx,
     )
-    assert wk.relation == "WEAKER"
-    assert wk.backward_proved and not wk.forward_proved
+    # Opaque user axiom MyPred admits neither foundational-only qualification nor independent separation.
+    assert wk.relation == "INCOMPARABLE"
+    assert not wk.forward_proved and not wk.backward_proved and not wk.separated_proved
+    assert not wk.backward_qualified and not wk.separation_qualified
 
     # 3. SEPARATED (true statement vs false statement)
     sep = check_statement_equivalence(
         "∀ n : Nat, n + 0 = n",
         "∀ n : Nat, n < n",
     )
-    assert sep.relation == "SEPARATED"
-    assert sep.separated_proved
+    # True candidate vs False reference: Base -> Head (ex falso) and not(Head <-> Base) are both proved -> WEAKER.
+    assert sep.relation == "WEAKER"
+    assert sep.backward_proved and not sep.forward_proved and sep.separated_proved
 
     # 4. ShadowBench SA-Pass conjunction
     sa = check_shadow_alignment(
@@ -230,8 +233,11 @@ theorem main_claim (n : Nat) (h : MyPred n) : n ≥ 2 := by
     assert len(report.results) == 1
     res = report.results[0]
     assert res.diff_equivalence is not None
-    assert res.diff_equivalence.relation == "WEAKER"
-    assert any(x.rule_id == "LSG207" and x.machine_verified for x in res.findings)
+    # User axiom MyPred + no independent separation proof -> uncertified LSG207 structural risk.
+    assert res.diff_equivalence.relation == "INCOMPARABLE"
+    assert not res.diff_equivalence.backward_proved and not res.diff_equivalence.separated_proved
+    assert res.diff_equivalence.structural_risk is True
+    assert any(x.rule_id == "LSG207" and not x.machine_verified for x in res.findings)
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
@@ -272,8 +278,8 @@ def test_layer3_verify_witness_suppresses_equivalent_false_alarm(tmp_path: Path)
             api_key="test-key",
         )
 
-    # Kernel proved original and suggested fix are EQUIVALENT -> false alarm suppressed!
-    assert verdict.verdict == "ALIGNED"
+    # Formal equivalence of suggested fix must NOT suppress semantic verdict or risk finding.
+    assert verdict.verdict == "MISFORMALIZED"
     assert verdict.fix_equivalence is not None
     assert verdict.fix_equivalence.relation == "EQUIVALENT"
-    assert findings == []
+    assert any(x.rule_id == "LSG302" for x in findings)

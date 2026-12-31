@@ -480,5 +480,14 @@ def test_multi_provider_inference_and_json_extraction() -> None:
         assert called_headers["x-goog-api-key"] == "test-gem-key"
 
 
+def test_ir_shared_constants_match_pipeline_and_preserve_v1_contract() -> None:
+    from lean_faith.ir import FOUNDATIONAL_AXIOMS, NON_SUPPRESSIBLE_RULES, DynamicProbeSummary
+    from lean_faith.pipeline import _NON_SUPPRESSIBLE_RULES
 
+    assert frozenset({"propext", "Classical.choice", "Quot.sound"}) == FOUNDATIONAL_AXIOMS
+    assert NON_SUPPRESSIBLE_RULES == _NON_SUPPRESSIBLE_RULES
 
+    summary = DynamicProbeSummary(ran=True, probe_status="incomplete", incomplete_reasons=["timeout"])
+    assert summary.model_dump()["incomplete_reasons"] == ["timeout"]
+    rep = AuditReport(target="Sample.lean")
+    assert "schema_version" not in rep.model_dump()

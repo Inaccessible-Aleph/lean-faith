@@ -15,10 +15,17 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from lean_faith.ir import ReviewConeDef, ReviewConeSummary, compact_lean_for_llm
+from lean_faith.audit_result import TargetRef, TargetResolutionStatus
+from lean_faith.ir import DeclIR, ReviewConeDef, ReviewConeSummary, compact_lean_for_llm
+from lean_faith.target_resolution import (
+    TargetIndex,
+    build_target_index_from_blocks,
+    resolve_targets,
+)
 
 # Full Lean 4 identifier character classes: Unicode letters, subscripts/superscripts, primes.
 _ID_CONT = r"[\w'\u2070-\u209f\u00b2\u00b3\u00b9]"
@@ -385,39 +392,70 @@ def _parse_file_blocks(
     return blocks
 
 
-def _match_root_blocks(all_blocks: list[DeclBlock], root_decl: str) -> list[DeclBlock]:
-    """Match target declaration(s) accurately by header name (exact > suffix > short)."""
-    targets = [t.strip() for t in root_decl.split(";") if t.strip()]
+def _match_root_blocks(
+    all_blocks: list[DeclBlock],
+    root_decl: str,
+    *,
+    resolved_target_ids: Sequence[str] | None = None,
+    resolved_targets: Sequence[TargetRef] | None = None,
+    target_index: TargetIndex | None = None,
+) -> list[DeclBlock]:
+    """Select explicit root block(s) strictly by resolved ID or strict target resolution.
+
+    Qualified names require exact ``full_name`` match; short names require uniqueness across
+    ``all_blocks``. Missing or ambiguous targets never fall back to suffix or first-match guesses.
+    """
     matched: list[DeclBlock] = []
-    seen_ids: set[tuple[str, str]] = set()
+    seen_keys: set[tuple[str, str]] = set()
 
-    for target in targets:
-        short = target.split(".")[-1]
-        # Priority 1: exact full_name match
-        hits = [b for b in all_blocks if b.full_name == target]
-        # Priority 2: suffix match (e.g. `KZG.CommitmentScheme.binding`)
-        if not hits:
-            hits = [
-                b
-                for b in all_blocks
-                if b.full_name.endswith("." + target) or target.endswith("." + b.full_name)
-            ]
-        # Priority 3: exact short_name match (prefer Main.lean, then theorem/def)
-        if not hits:
-            hits = [b for b in all_blocks if b.short_name == short]
-            hits.sort(
-                key=lambda b: (
-                    not b.file_rel.endswith("Main.lean"),
-                    b.kind not in ("theorem", "lemma", "def"),
-                )
-            )
-            hits = hits[:2]
+    def _add_block(blk: DeclBlock) -> None:
+        key = (blk.file_rel, blk.full_name)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            matched.append(blk)
 
-        for h in hits:
-            key = (h.file_rel, h.full_name)
-            if key not in seen_ids:
-                seen_ids.add(key)
-                matched.append(h)
+    idx = target_index or build_target_index_from_blocks(all_blocks)
+
+    if resolved_target_ids is not None:
+        for tid in resolved_target_ids:
+            entry = idx.entry_for_id(tid)
+            if entry is not None and isinstance(entry.decl, DeclBlock):
+                _add_block(entry.decl)
+        return matched
+
+    if resolved_targets is not None:
+        for tref in resolved_targets:
+            if tref.path is not None and tref.full_name is not None:
+                hits = [
+                    b
+                    for b in all_blocks
+                    if b.file_rel.replace("\\", "/") == tref.path
+                    and b.full_name == tref.full_name
+                ]
+                if len(hits) == 1:
+                    _add_block(hits[0])
+                    continue
+                if len(hits) > 1:
+                    continue
+            if tref.full_name is not None:
+                resolutions, refs = resolve_targets([tref.full_name], idx)
+                if resolutions and resolutions[0].status == TargetResolutionStatus.RESOLVED and refs:
+                    entry = idx.entry_for_id(refs[0].target_id)
+                    if entry is not None and isinstance(entry.decl, DeclBlock):
+                        _add_block(entry.decl)
+        return matched
+
+    targets = [t.strip() for t in root_decl.split(";") if t.strip()]
+    if not targets:
+        return []
+    resolutions, _ = resolve_targets(targets, idx)
+    for res in resolutions:
+        if res.status != TargetResolutionStatus.RESOLVED:
+            continue
+        for tid in res.matched_ids:
+            entry = idx.entry_for_id(tid)
+            if entry is not None and isinstance(entry.decl, DeclBlock):
+                _add_block(entry.decl)
     return matched
 
 
@@ -723,17 +761,82 @@ def parse_project_blocks(formal_dir: Path, proj_root: Path) -> list[DeclBlock]:
     return all_blocks
 
 
+def build_decl_slice_with_defs(decl: DeclIR, *, strip_docstrings: bool = True) -> str:
+    """Build a single Lean slice combining ``decl.localDefs`` and ``decl.prettyType``.
+
+    Both the numeric falsifier trigger and execution consume this exact text so
+    multi-def chains referenced by ``localDefs`` are never silently dropped.
+    """
+    parts: list[str] = []
+    seen_defs: set[tuple[str, str, str, str]] = set()
+    for ld in decl.localDefs:
+        key = (ld.name, ld.kind, ld.prettyType, ld.prettyBody)
+        if key in seen_defs:
+            continue
+        seen_defs.add(key)
+        kind = (ld.kind or "def").strip()
+        if kind not in _DEF_KINDS:
+            kind = "def"
+        sig = (ld.prettyType or "").strip()
+        body = (ld.prettyBody or "").strip()
+        if kind in ("structure", "inductive", "class"):
+            if body:
+                if body.startswith((kind, "where", "|")):
+                    header = f"{kind} {ld.name}" + (f" : {sig}" if sig else "")
+                    parts.append(f"{header} {body}" if not body.startswith(kind) else body)
+                else:
+                    header = f"{kind} {ld.name}" + (f" : {sig}" if sig else "")
+                    parts.append(f"{header} := {body}")
+            elif sig:
+                parts.append(f"{kind} {ld.name} : {sig}")
+            else:
+                parts.append(f"{kind} {ld.name}")
+        elif body:
+            if sig:
+                parts.append(f"{kind} {ld.name} : {sig} := {body}")
+            else:
+                parts.append(f"{kind} {ld.name} := {body}")
+        elif sig:
+            parts.append(f"{kind} {ld.name} : {sig}")
+        else:
+            parts.append(f"{kind} {ld.name}")
+
+    decl_text = (decl.prettyType or "").strip()
+    if decl_text:
+        decl_kind = (decl.kind or "theorem").strip()
+        if re.match(
+            r"^(?:theorem|lemma|def|abbrev|structure|inductive|class|axiom|opaque|example)\b",
+            decl_text,
+        ) or decl_text.startswith("-- Root declaration"):
+            parts.append(decl_text)
+        else:
+            parts.append(f"{decl_kind} {decl.declName} : {decl_text}")
+
+    combined = "\n\n".join(parts)
+    return compact_lean_for_llm(combined, strip_docstrings=strip_docstrings)
+
+
 def extract_review_cone_from_blocks(
     all_blocks: list[DeclBlock],
     root_decl: str,
     max_chars: int = 14000,
     max_depth: int = 10,
+    *,
+    resolved_target_ids: Sequence[str] | None = None,
+    resolved_targets: Sequence[TargetRef] | None = None,
+    target_index: TargetIndex | None = None,
 ) -> tuple[str | None, ReviewConeSummary | None]:
     """Compute Lean Compass asymmetric review cone + compression metrics from parsed project blocks."""
     if not all_blocks:
         return None, None
 
-    roots = _match_root_blocks(all_blocks, root_decl)
+    roots = _match_root_blocks(
+        all_blocks,
+        root_decl,
+        resolved_target_ids=resolved_target_ids,
+        resolved_targets=resolved_targets,
+        target_index=target_index,
+    )
     if not roots:
         return None, None
 
@@ -809,7 +912,8 @@ def extract_review_cone_from_blocks(
                 queue.append((nb, depth + 1))
 
     deps_blocks = [b for b, _ in deps_blocks_with_depth]
-    rendered_parts: list[str] = [f"-- TARGET DECLARATION UNDER REVIEW: {root_decl}"]
+    effective_root_label = "; ".join(b.full_name for b in root_blocks) if (resolved_targets or resolved_target_ids) else root_decl
+    rendered_parts: list[str] = [f"-- TARGET DECLARATION UNDER REVIEW: {effective_root_label}"]
     emitted_ctx: dict[str, str] = {}
     for label, group in [
         ("TRANSITIVE LOCAL DEFINITIONS", deps_blocks),
@@ -845,7 +949,7 @@ def extract_review_cone_from_blocks(
         for b, d in deps_blocks_with_depth
     ]
     summary = ReviewConeSummary(
-        root_decl=root_decl,
+        root_decl=effective_root_label,
         total_project_decls=total_project_decls,
         total_project_defs=total_defs,
         pruned_theorem_count=pruned_thms,
@@ -862,11 +966,21 @@ def extract_review_cone(
     root_decl: str,
     max_chars: int = 14000,
     max_depth: int = 10,
+    *,
+    resolved_target_ids: Sequence[str] | None = None,
+    resolved_targets: Sequence[TargetRef] | None = None,
+    target_index: TargetIndex | None = None,
 ) -> tuple[str | None, ReviewConeSummary | None]:
     """Build Lean Compass asymmetric review cone + summary metrics across `formal_dir`."""
     all_blocks = parse_project_blocks(formal_dir, proj_root)
     return extract_review_cone_from_blocks(
-        all_blocks, root_decl, max_chars=max_chars, max_depth=max_depth
+        all_blocks,
+        root_decl,
+        max_chars=max_chars,
+        max_depth=max_depth,
+        resolved_target_ids=resolved_target_ids,
+        resolved_targets=resolved_targets,
+        target_index=target_index,
     )
 
 

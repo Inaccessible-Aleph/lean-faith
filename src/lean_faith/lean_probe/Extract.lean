@@ -1610,12 +1610,18 @@ structure CliArgs where
   declFilter : Option String := none
   extraRoots : List Name := []
   allowMetaExec : Bool := false
+  requestFile : Option String := none
 
 private def parseArgs (args : List String) : Except String CliArgs := do
   let rec loop (xs : List String) (st : CliArgs) : Except String CliArgs :=
     match xs with
     | [] =>
-      if st.mode != "worker" && st.targets.isEmpty then
+      if st.mode == "verify-negation" then
+        if st.requestFile.isNone then
+          throw "Missing required --request argument for verify-negation mode"
+        else
+          return st
+      else if st.mode != "worker" && st.targets.isEmpty then
         throw "Missing required --file or --module argument"
       else
         return st
@@ -1626,6 +1632,7 @@ private def parseArgs (args : List String) : Except String CliArgs := do
     | "--module" :: m :: rest =>
       loop rest { st with mode := "olean", targets := st.targets.push m }
     | "--decl" :: d :: rest => loop rest { st with declFilter := some d }
+    | "--request" :: r :: rest => loop rest { st with requestFile := some r }
     | "--allow-meta-exec" :: rest => loop rest { st with allowMetaExec := true }
     | "--extra-stdlib" :: csv :: rest =>
       let names := (csv.splitOn ",").filterMap fun s =>
@@ -1806,6 +1813,7 @@ private structure AuditedElabResult where
   kernelTCBypassLines : Array Nat := #[]
   evalSkippedCount : Nat := 0
   metaExecBlocked : Array String := #[]
+  autoImplicitByConst : Std.HashMap Name Bool := {}
 
 private def elabFastPrintAxioms (idStx : Syntax) : Elab.Command.CommandElabM Unit := do
   let name ← Elab.Command.liftCoreM (Lean.resolveGlobalConstNoOverload idStx)
@@ -1886,6 +1894,72 @@ private def collectSuspiciousImplicitBinders (ty : Expr) : Std.HashSet String :=
     | _ => acc
   go ty {}
 
+private def posLe (l1 c1 l2 c2 : Nat) : Bool :=
+  l1 < l2 || (l1 == l2 && c1 <= c2)
+
+private def posSpanOverlaps (aSL aSC aEL aEC bSL bSC bEL bEC : Nat) : Bool :=
+  posLe aSL aSC bEL bEC && posLe bSL bSC aEL aEC
+
+private def autoImplicitOptVal (opts : Options) : Option Bool :=
+  match opts.find? `autoImplicit with
+  | some (.ofBool b) => some b
+  | _ => none
+
+private def restoreAutoImplicitOpt (opts : Options) (orig : Option Bool) : Options :=
+  match orig with
+  | some b => opts.setBool `autoImplicit b
+  | none => opts.erase `autoImplicit
+
+/-- Restore each surviving scope's `autoImplicit` option from the tail (outermost inward)
+    so nested and parent scopes are never overwritten with the head scope's value. -/
+private def restoreAutoImplicitScopes
+    (origVals : List (Option Bool))
+    (scopes : List Elab.Command.Scope) : List Elab.Command.Scope :=
+  let rec go (os : List (Option Bool)) (cs : List Elab.Command.Scope) : List Elab.Command.Scope :=
+    match os, cs with
+    | o :: os', sc :: cs' =>
+      { sc with opts := restoreAutoImplicitOpt sc.opts o } :: go os' cs'
+    | [], cs' => cs'
+    | _, [] => []
+  (go origVals.reverse scopes.reverse).reverse
+
+private def autoImplicitSetOptionValue? (stx : Syntax) : Option Bool :=
+  if stx.getKind == `Lean.Parser.Command.set_option && stx.getNumArgs >= 4 then
+    match stx.getArg 1 with
+    | .ident _ _ optName _ =>
+      if optName == `autoImplicit then
+        let valStr := stripWs (stx.getArg 3).prettyPrint.pretty
+        if valStr == "true" then some true
+        else if valStr == "false" then some false
+        else none
+      else
+        none
+    | _ => none
+  else
+    none
+
+private partial def effectiveAutoImplicitForCmd (scopeVal : Bool) (stx : Syntax) : Bool :=
+  if stx.getKind == `Lean.Parser.Command.in && stx.getNumArgs >= 3 then
+    let nextVal := (autoImplicitSetOptionValue? (stx.getArg 0)).getD scopeVal
+    effectiveAutoImplicitForCmd nextVal (stx.getArg 2)
+  else
+    scopeVal
+
+private partial def stripAutoImplicitTrueIn (stx : Syntax) : Syntax :=
+  if stx.getKind == `Lean.Parser.Command.in && stx.getNumArgs >= 3 then
+    match autoImplicitSetOptionValue? (stx.getArg 0) with
+    | some true => stripAutoImplicitTrueIn (stx.getArg 2)
+    | _ => stx.setArg 2 (stripAutoImplicitTrueIn (stx.getArg 2))
+  else
+    stx
+
+private def isAutoImplicitScopeMutator (stx : Syntax) : Bool :=
+  let k := stx.getKind
+  k == `Lean.Parser.Command.section ||
+  k == `Lean.Parser.Command.namespace ||
+  k == `Lean.Parser.Command.end ||
+  k == `Lean.Parser.Command.set_option
+
 private def processCommandsAudited
     (_input : String)
     (inputCtx : Parser.InputContext)
@@ -1894,7 +1968,7 @@ private def processCommandsAudited
     (captureExamples : Bool := true)
     (allowMetaExec : Bool := false)
     (fastPrintAxioms : Bool := false)
-    (disableAutoImplicitRanges : Array (Nat × Nat) := #[])
+    (disableAutoImplicitRanges : Array (Nat × Nat × Nat × Nat) := #[])
     : IO AuditedElabResult := do
   let mut pstate := parserState
   let mut cstate := { initState with messages := {} }
@@ -1909,6 +1983,7 @@ private def processCommandsAudited
   let mut evalSkipped : Nat := 0
   let mut metaBlocked : Array String := #[]
   let mut exCounter : Nat := 0
+  let mut autoImplicitByConst : Std.HashMap Name Bool := {}
 
   while true do
     let scope := cstate.scopes.head!
@@ -2039,29 +2114,41 @@ private def processCommandsAudited
         }
         allMessages := allMessages.add errMsg
 
+    let cmdScopeAutoImplicit :=
+      match cstate.scopes.head? with
+      | some sc => sc.opts.getBool `autoImplicit true
+      | none => true
+    let cmdAutoImplicit := effectiveAutoImplicitForCmd cmdScopeAutoImplicit cmdStx
+
     if !elaboratedExample && !handledFastPrint then
-      let shouldDisableAutoImplicit :=
-        if disableAutoImplicitRanges.isEmpty then
+      let overlapsAutoImplicitTarget :=
+        if disableAutoImplicitRanges.isEmpty || isAutoImplicitScopeMutator cmdStx then
           false
         else
           match cmdStx.getPos?, cmdStx.getTailPos? with
           | some pStart, some pEnd =>
-            let cStartL := (inputCtx.fileMap.toPosition pStart).line
-            let cEndL := (inputCtx.fileMap.toPosition pEnd).line
-            disableAutoImplicitRanges.any fun (tStartL, tEndL) =>
-              cStartL <= tEndL && tStartL <= cEndL
+            let cStart := inputCtx.fileMap.toPosition pStart
+            let cEnd := inputCtx.fileMap.toPosition pEnd
+            disableAutoImplicitRanges.any fun (tStartL, tStartC, tEndL, tEndC) =>
+              posSpanOverlaps cStart.line cStart.column cEnd.line cEnd.column tStartL tStartC tEndL tEndC
           | _, _ => false
-      let origAutoImplicit :=
-        match cstate.scopes.head? with
-        | some sc => sc.opts.getBool `autoImplicit true
-        | none => true
+      let shouldDisableAutoImplicit := overlapsAutoImplicitTarget && cmdAutoImplicit
+      let origAutoImplicitScopes :=
+        if shouldDisableAutoImplicit then
+          cstate.scopes.map fun sc => autoImplicitOptVal sc.opts
+        else
+          []
+      let mut effectiveCmdStx := cmdStx
       if shouldDisableAutoImplicit then
+        effectiveCmdStx := stripAutoImplicitTrueIn cmdStx
         cstate := {
           cstate with
-          scopes := cstate.scopes.map fun sc =>
-            { sc with opts := sc.opts.setBool `autoImplicit false }
+          scopes :=
+            match cstate.scopes with
+            | sc :: rest => { sc with opts := sc.opts.setBool `autoImplicit false } :: rest
+            | [] => []
         }
-      match ← (((Elab.Command.elabCommandTopLevel cmdStx).run cmdCtx).run cstate).toBaseIO with
+      match ← (((Elab.Command.elabCommandTopLevel effectiveCmdStx).run cmdCtx).run cstate).toBaseIO with
       | .ok (_, nextState) =>
         if nextState.messages.hasErrors then
           cmdHadError := true
@@ -2087,8 +2174,7 @@ private def processCommandsAudited
       if shouldDisableAutoImplicit then
         cstate := {
           cstate with
-          scopes := cstate.scopes.map fun sc =>
-            { sc with opts := sc.opts.setBool `autoImplicit origAutoImplicit }
+          scopes := restoreAutoImplicitScopes origAutoImplicitScopes cstate.scopes
         }
 
     -- Record every constant newly added to the elaborated Environment by this command
@@ -2099,6 +2185,8 @@ private def processCommandsAudited
         else (sc.insert n, ac.push n, cc.push n)
     seenConsts := seen'
     addedConsts := added'
+    for cn in cmdNewConsts do
+      autoImplicitByConst := autoImplicitByConst.insert cn cmdAutoImplicit
 
     -- Track explicit source `theorem`/`example` commands (excluding uninvoked `macro` definitions)
     -- for the permanent source-declaration coverage invariant
@@ -2132,6 +2220,7 @@ private def processCommandsAudited
     kernelTCBypassLines := skipLines
     evalSkippedCount := evalSkipped
     metaExecBlocked := metaBlocked
+    autoImplicitByConst := autoImplicitByConst
   }
 
 private def detectAutoImplicitVars
@@ -2143,24 +2232,23 @@ private def detectAutoImplicitVars
     (normalEnv : Environment)
     (targetDecls : Array (Name × ConstantInfo))
     (allowMetaExec : Bool := false)
+    (declAutoImplicit : Std.HashMap Name Bool := {})
     : IO (Std.HashMap Name (Array String)) := do
-  -- Fast skip when the file explicitly disables autoImplicit globally without re-enabling it
-  if (input.splitOn "set_option autoImplicit false").length > 1 &&
-     (input.splitOn "set_option autoImplicit true").length <= 1 then
-    return {}
-  -- Collect suspicious implicit binders per target declaration and skip pass 2 if none exist
+  -- Collect suspicious implicit binders only for target declarations elaborated with autoImplicit enabled
   let mut suspByDecl : Std.HashMap Name (Std.HashSet String) := {}
   let mut declRanges : Array (Name × Nat × Nat × Nat × Nat) := #[]
-  let mut lineRanges : Array (Nat × Nat) := #[]
+  let mut posRanges : Array (Nat × Nat × Nat × Nat) := #[]
   for (n, ci) in targetDecls do
-    let susp := collectSuspiciousImplicitBinders ci.type
-    if !susp.isEmpty then
-      suspByDecl := suspByDecl.insert n susp
-      if let some rng := declRangeExt.find? normalEnv n then
-        declRanges := declRanges.push
-          (n, rng.range.pos.line, rng.range.pos.column, rng.range.endPos.line, rng.range.endPos.column)
-        lineRanges := lineRanges.push (rng.range.pos.line, rng.range.endPos.line)
-  if lineRanges.isEmpty then
+    if declAutoImplicit.getD n true then
+      let susp := collectSuspiciousImplicitBinders ci.type
+      if !susp.isEmpty then
+        suspByDecl := suspByDecl.insert n susp
+        if let some rng := declRangeExt.find? normalEnv n then
+          declRanges := declRanges.push
+            (n, rng.range.pos.line, rng.range.pos.column, rng.range.endPos.line, rng.range.endPos.column)
+          posRanges := posRanges.push
+            (rng.range.pos.line, rng.range.pos.column, rng.range.endPos.line, rng.range.endPos.column)
+  if posRanges.isEmpty then
     return {}
   -- Only disable `autoImplicit` on target theorem/example commands so earlier `inductive`/`structure`/
   -- `def` declarations keep elaborating cleanly and never cascade into false `Unknown identifier` errors.
@@ -2168,7 +2256,7 @@ private def detectAutoImplicitVars
     input inputCtx parserState (Elab.Command.mkState baseEnv headerMsgs Options.empty)
     (captureExamples := false)
     (allowMetaExec := allowMetaExec)
-    (disableAutoImplicitRanges := lineRanges)
+    (disableAutoImplicitRanges := posRanges)
   let mut out : Std.HashMap Name (Array String) := {}
   for m in s2.commandState.messages.toList do
     if m.severity == .error then
@@ -2214,19 +2302,24 @@ private def extractSingleFileWithCache
     (envCache : Std.HashMap String Environment)
     (reEnableInit : IO Unit := pure ())
     (allowMetaExec : Bool := false)
+    (sourceOverride : Option String := none)
     : IO (ProbeOutput × Option Environment × Std.HashMap String Environment) := do
-  let path : System.FilePath := ⟨target⟩
-  if !(← path.pathExists) then
-    return ({
-      schemaVersion := "0.2"
-      leanVersion := Lean.versionString
-      mode := "file"
-      target := target
-      ok := false
-      error := some s!"File not found: {target}"
-      declarations := #[]
-    }, none, envCache)
-  let rawInput ← IO.FS.readFile path
+  let rawInput ←
+    match sourceOverride with
+    | some src => pure src
+    | none =>
+      let path : System.FilePath := ⟨target⟩
+      if !(← path.pathExists) then
+        return ({
+          schemaVersion := "0.2"
+          leanVersion := Lean.versionString
+          mode := "file"
+          target := target
+          ok := false
+          error := some s!"File not found: {target}"
+          declarations := #[]
+        }, none, envCache)
+      IO.FS.readFile path
   let input := if rawInput.startsWith "\uFEFF" then (rawInput.drop 1).toString else rawInput
   let inputCtx := Parser.mkInputContext input target
   let (header, parserState, headerMsgs) ← Parser.parseHeader inputCtx
@@ -2306,7 +2399,7 @@ private def extractSingleFileWithCache
         cmdConsts.any fun cn => nonPropExampleNames.contains (displayNameForDecl cn)
       if !coveredBySelected && !isNonPropEx then
         missedSource := missedSource.push s!"L{line}: {label} elaborated without entering audit list"
-  let autoImpMap ← detectAutoImplicitVars input inputCtx parserState baseEnv headerMsgs env selected allowMetaExec
+  let autoImpMap ← detectAutoImplicitVars input inputCtx parserState baseEnv headerMsgs env selected allowMetaExec s1.autoImplicitByConst
   let (irs, fileDefs) ← runExtraction env extraRoots true selected s1.addedConsts autoImpMap s1.exampleNames
   return ({
     schemaVersion := "0.2"
@@ -2465,6 +2558,474 @@ private def writeProtoFrame
   protoOut.putStr s!"\n__LF_FRAME__:{sessionToken}:{reqId}:{byteLen}:{body}\n"
   protoOut.flush
 
+private structure VerifyNegationOut where
+  ok : Bool
+  status : String
+  reasonCode : String := ""
+  detail : String := ""
+  leanVersion : String := ""
+  targetFullName : String := ""
+  targetUniverses : Array String := #[]
+  candidateName : String := ""
+  candidateUniverses : Array String := #[]
+  targetTypePretty : String := ""
+  goalPretty : String := ""
+  candidateTypePretty : String := ""
+  targetTypeRaw : String := ""
+  goalTypeRaw : String := ""
+  candidateTypeRaw : String := ""
+  imports : Array String := #[]
+  axioms : Array String := #[]
+  axiomsComplete : Bool := false
+  defeq : Bool := false
+  closed : Bool := false
+  acyclic : Bool := false
+  replayOk : Bool := false
+  usesForbiddenDecl : Bool := false
+  hasSkipKernelTC : Bool := false
+  metaExecBlocked : Array String := #[]
+  tcbSignals : Array String := #[]
+  targetDeps : Array String := #[]
+  candidateDeps : Array String := #[]
+  witnessCheckStatus : String := ""
+  witnessCheckDetail : String := ""
+  loadedSourceDigest : String := ""
+  loadedSourceLen : Nat := 0
+  cacheHit : Bool := false
+  stdout : String := ""
+  stderr : String := ""
+  deriving ToJson
+
+private def resolveExactTarget (env : Environment) (targetStr : String) : Except String (Name × ConstantInfo) := do
+  let tStr := stripWs targetStr
+  if tStr.isEmpty then
+    throw "target_not_found"
+  let targetName := tStr.toName
+  if let some ci := env.find? targetName then
+    return (targetName, ci)
+  let mut matchesFound : Array (Name × ConstantInfo) := #[]
+  for (n, ci) in env.constants.map₂.toList do
+    if isPrivateName n && privateToUserName n == targetName then
+      matchesFound := matchesFound.push (n, ci)
+  if matchesFound.size == 1 then
+    return matchesFound[0]!
+  else if matchesFound.size > 1 then
+    throw "target_ambiguous"
+  else
+    throw "target_not_found"
+
+private def collectDepsAndAxiomsStrict
+    (env : Environment)
+    (root : Name)
+    (targetName : Name) : (Array String × Bool × Bool × Array String) := Id.run do
+  let mut visited : Std.HashSet Name := {}
+  let mut stack : Array Name := #[root]
+  let mut axiomsSet : Std.HashSet String := {}
+  let mut depsSet : Std.HashSet String := {}
+  let mut missingConst := false
+  let mut usesTarget := false
+  while !stack.isEmpty do
+    let curr := stack.back!
+    stack := stack.pop
+    if visited.contains curr then
+      continue
+    visited := visited.insert curr
+    if curr != root then
+      depsSet := depsSet.insert curr.toString
+      if curr == targetName then
+        usesTarget := true
+    match env.find? curr with
+    | none =>
+      missingConst := true
+    | some cinfo =>
+      match cinfo with
+      | .axiomInfo _ =>
+        axiomsSet := axiomsSet.insert curr.toString
+      | _ => pure ()
+      for c in cinfo.type.getUsedConstants do
+        if !visited.contains c then stack := stack.push c
+      if let some v := cinfo.value? (allowOpaque := true) then
+        for c in v.getUsedConstants do
+          if !visited.contains c then stack := stack.push c
+  let axioms := axiomsSet.toArray.qsort (· < ·)
+  let deps := depsSet.toArray.qsort (· < ·)
+  return (axioms, !missingConst, usesTarget, deps)
+
+private def ppRawExprStr (e : Expr) : MetaM String := do
+  withOptions (fun o => o.setBool `pp.all true) (ppExprStr e)
+
+private def isForbiddenAddedDecl (env : Environment) (n : Name) : Bool :=
+  match env.find? n with
+  | none => false
+  | some ci =>
+    match ci with
+    | .axiomInfo _ | .opaqueInfo _ | .inductInfo _ | .ctorInfo _ | .recInfo _ => true
+    | .defnInfo _ | .thmInfo _ => ci.isUnsafe || isExtern env n
+    | .quotInfo _ => true
+
+private def isSafeCandidateConst (ci : ConstantInfo) : Bool :=
+  match ci with
+  | .thmInfo _ => !ci.isUnsafe
+  | .defnInfo _ => !ci.isUnsafe
+  | _ => false
+
+private def formatTcbArray (tcb : TcbSignals) : Array String := Id.run do
+  let mut out : Array String := #[]
+  for s in tcb.implementedByDecls do out := out.push s!"implemented_by:{s}"
+  for s in tcb.csimpDecls do out := out.push s!"csimp:{s}"
+  for s in tcb.localExternDecls do out := out.push s!"extern:{s}"
+  for s in tcb.unsafeDecls do out := out.push s!"unsafe:{s}"
+  for s in tcb.csimpSmuggledAxioms do out := out.push s!"csimp_axiom:{s}"
+  return out
+
+private def runMetaInEnv {α : Type} (env : Environment) (x : MetaM α) : IO α := do
+  let coreCtx : Core.Context := {
+    fileName := "<lean-faith-verify>"
+    fileMap := FileMap.ofString ""
+    options := Options.empty.setBool `debug.skipKernelTC false
+  }
+  let coreState : Core.State := { env := env }
+  let (res, _) ← (x.run').toIO coreCtx coreState
+  return res
+
+private def verifyNegationOnEnv
+    (fileEnv : Environment)
+    (targetStr : String)
+    (code : String)
+    (candNameOpt : Option String := none)
+    (witnessCheckNameOpt : Option String := none)
+    (allowMetaExec : Bool := false)
+    (cacheHit : Bool := true) : IO VerifyNegationOut := do
+  let importNames := fileEnv.header.moduleNames.map (·.toString)
+  let baseFail (status : String) (reason : String) (detail : String) : VerifyNegationOut := {
+    ok := status != "error"
+    status := status
+    reasonCode := reason
+    detail := detail
+    leanVersion := Lean.versionString
+    imports := importNames
+    cacheHit := cacheHit
+  }
+
+  let (targetName, targetInfo) ←
+    match resolveExactTarget fileEnv targetStr with
+    | .ok p => pure p
+    | .error reason =>
+      return baseFail "incomplete" reason s!"Target declaration '{targetStr}' could not be uniquely resolved ({reason})."
+
+  let targetUnivs := targetInfo.levelParams.toArray.map (·.toString)
+  let targetDisp := displayNameForDecl targetName
+  let targetType := targetInfo.type
+  let (isPropTarget, targetPretty, goalPretty, targetRaw, goalRaw, targetDeps) ←
+    runMetaInEnv fileEnv do
+      let isP ← isProp targetType
+      let tPretty ← ppExprStr targetType
+      let goalExpr := mkApp (mkConst ``Not) targetType
+      let gPretty ← ppExprStr goalExpr
+      let tRaw ← ppRawExprStr targetType
+      let gRaw ← ppRawExprStr goalExpr
+      let (_, _, _, tDeps) := collectDepsAndAxiomsStrict fileEnv targetName Name.anonymous
+      return (isP, tPretty, gPretty, tRaw, gRaw, tDeps)
+
+  if !isPropTarget then
+    return {
+      ok := true
+      status := "incomplete"
+      reasonCode := "target_not_prop"
+      detail := s!"Target declaration '{targetDisp}' does not have a Prop type."
+      leanVersion := Lean.versionString
+      targetFullName := targetDisp
+      targetUniverses := targetUnivs
+      targetTypePretty := targetPretty
+      goalPretty := goalPretty
+      targetTypeRaw := targetRaw
+      goalTypeRaw := goalRaw
+      imports := importNames
+      targetDeps := targetDeps
+      cacheHit := cacheHit
+    }
+
+  let inputCtx := Parser.mkInputContext code "<lean-faith-verify>"
+  let opts := Options.empty.setBool `debug.skipKernelTC false
+  let initState := Elab.Command.mkState fileEnv {} opts
+  let res ← processCommandsAudited code inputCtx {} initState (captureExamples := false) (allowMetaExec := allowMetaExec) (fastPrintAxioms := true)
+  let (hasErr, outStr, errStr) ← formatMessageLog res.commandState.messages
+  let newEnv := res.commandState.env
+
+  if res.kernelTCBypass then
+    return {
+      ok := true
+      status := "rejected"
+      reasonCode := "skip_kernel_tc"
+      detail := "Candidate attempted to enable debug.skipKernelTC."
+      leanVersion := Lean.versionString
+      targetFullName := targetDisp
+      targetUniverses := targetUnivs
+      targetTypePretty := targetPretty
+      goalPretty := goalPretty
+      targetTypeRaw := targetRaw
+      goalTypeRaw := goalRaw
+      imports := importNames
+      hasSkipKernelTC := true
+      targetDeps := targetDeps
+      cacheHit := cacheHit
+      stdout := outStr
+      stderr := errStr
+    }
+
+  if !res.metaExecBlocked.isEmpty then
+    return {
+      ok := true
+      status := "rejected"
+      reasonCode := "meta_exec_blocked"
+      detail := "Candidate contained blocked metaprogramming commands."
+      leanVersion := Lean.versionString
+      targetFullName := targetDisp
+      targetUniverses := targetUnivs
+      targetTypePretty := targetPretty
+      goalPretty := goalPretty
+      targetTypeRaw := targetRaw
+      goalTypeRaw := goalRaw
+      imports := importNames
+      metaExecBlocked := res.metaExecBlocked
+      targetDeps := targetDeps
+      cacheHit := cacheHit
+      stdout := outStr
+      stderr := errStr
+    }
+
+  let mut forbiddenFound : Array String := #[]
+  for cn in res.addedConsts do
+    if isForbiddenAddedDecl newEnv cn then
+      forbiddenFound := forbiddenFound.push cn.toString
+  let usesForbidden := !forbiddenFound.isEmpty
+
+  -- Resolve candidate declaration strictly among NEWLY added constants
+  let candNameRes : Except String (Name × ConstantInfo) :=
+    match candNameOpt with
+    | some cname =>
+      let cn := (stripWs cname).toName
+      if (fileEnv.find? cn).isSome then
+        throw "candidate_not_new"
+      else
+        match newEnv.find? cn with
+        | some ci => pure (cn, ci)
+        | none => throw "candidate_missing"
+    | none =>
+      let newThms := res.addedConsts.filterMap fun n =>
+        if (fileEnv.find? n).isSome then none
+        else
+          match newEnv.find? n with
+          | some ci =>
+            match ci with
+            | .thmInfo _ => some (n, ci)
+            | _ => none
+          | none => none
+      if newThms.size == 1 then pure newThms[0]!
+      else if newThms.size > 1 then throw "candidate_ambiguous"
+      else throw "candidate_missing"
+
+  let (candName, candInfo) ←
+    match candNameRes with
+    | .ok p => pure p
+    | .error reason =>
+      let finalReason :=
+        if usesForbidden then "forbidden_decl_kind"
+        else if hasErr then "elab_error"
+        else reason
+      let detail :=
+        if usesForbidden then s!"Candidate introduced forbidden declarations: {String.intercalate ", " forbiddenFound.toList}"
+        else if hasErr then s!"Candidate elaboration failed: {(errStr.take 400)}"
+        else s!"Candidate declaration resolution failed ({reason})."
+      return {
+        ok := true
+        status := "rejected"
+        reasonCode := finalReason
+        detail := detail
+        leanVersion := Lean.versionString
+        targetFullName := targetDisp
+        targetUniverses := targetUnivs
+        targetTypePretty := targetPretty
+        goalPretty := goalPretty
+        targetTypeRaw := targetRaw
+        goalTypeRaw := goalRaw
+        imports := importNames
+        usesForbiddenDecl := usesForbidden
+        targetDeps := targetDeps
+        cacheHit := cacheHit
+        stdout := outStr
+        stderr := errStr
+      }
+
+  let candSafeKind := isSafeCandidateConst candInfo
+  let candLevels := candInfo.levelParams
+  let candUnivs := candLevels.toArray.map (·.toString)
+  let candType := candInfo.type
+  let candVal? : Option Expr :=
+    match candInfo with
+    | .thmInfo v => some v.value
+    | .defnInfo v => some v.value
+    | _ => none
+  let hasVal := candVal?.isSome
+  let hasTypeMVar := candType.hasExprMVar || candType.hasLevelMVar || candType.hasFVar || candType.hasLooseBVars
+  let hasValMVar :=
+    match candVal? with
+    | some v => v.hasExprMVar || v.hasLevelMVar || v.hasFVar || v.hasLooseBVars
+    | none => true
+  let closed := hasVal && !hasTypeMVar && !hasValMVar
+
+  let (candPretty, candRaw, defeqOk, replayTargetType, tcbArr, builtInAxiomsOpt) ←
+    runMetaInEnv newEnv do
+      let cPretty ← ppExprStr candType
+      let cRaw ← ppRawExprStr candType
+      let expectedBase := mkApp (mkConst ``Not) targetType
+      let (isEq, replayTy) ←
+        if targetInfo.levelParams.length == candLevels.length then
+          let instTarget := expectedBase.instantiateLevelParams targetInfo.levelParams (candLevels.map Level.param)
+          let eq ← withTransparency .default (isDefEq candType instTarget)
+          pure (eq, instTarget)
+        else if !targetInfo.levelParams.isEmpty then
+          let freshLvls ← targetInfo.levelParams.mapM fun _ => mkFreshLevelMVar
+          let instTarget := expectedBase.instantiateLevelParams targetInfo.levelParams freshLvls
+          let eq ← withTransparency .default (isDefEq candType instTarget)
+          let instTy ← instantiateMVars instTarget
+          let fullyClosed := !instTy.hasLevelMVar && !instTy.hasExprMVar
+          pure (eq && fullyClosed, instTy)
+        else
+          let eq ← withTransparency .default (isDefEq candType expectedBase)
+          pure (eq, expectedBase)
+      let tcb ← collectTcbSignalsM newEnv [] candName
+      let axOpt ←
+        try
+          let xs ← collectAxioms candName
+          pure (some (xs.map (·.toString)))
+        catch _ =>
+          pure none
+      return (cPretty, cRaw, isEq, replayTy, formatTcbArray tcb, axOpt)
+
+  let (walkAxioms, walkComplete, usesTarget, candDeps) := collectDepsAndAxiomsStrict newEnv candName targetName
+  let acyclic := !usesTarget
+  let mut mergedAxiomsSet : Std.HashSet String := {}
+  for ax in walkAxioms do mergedAxiomsSet := mergedAxiomsSet.insert ax
+  let builtinOk :=
+    match builtInAxiomsOpt with
+    | some _ => true
+    | none => false
+  if let some xs := builtInAxiomsOpt then
+    for ax in xs do mergedAxiomsSet := mergedAxiomsSet.insert ax
+  let axioms := mergedAxiomsSet.toArray.qsort (· < ·)
+  let axiomsComplete := walkComplete && builtinOk
+
+  let hasSorry := axioms.contains "sorryAx"
+  let disallowedAxioms := axioms.filter fun ax => !strictFoundationalAxioms.contains ax
+  let axiomsAllowed := disallowedAxioms.isEmpty
+
+  let (replayOk, replayErr) ←
+    if !closed || !defeqOk || !candSafeKind || replayTargetType.hasLevelMVar || replayTargetType.hasExprMVar then
+      pure (false, "")
+    else
+      match candVal? with
+      | none => pure (false, "missing proof value")
+      | some v =>
+        let replayDecl := Declaration.thmDecl {
+          name := `_lf_kernel_replay
+          levelParams := candLevels
+          type := replayTargetType
+          value := v
+        }
+        match newEnv.addDeclCore 0 0 replayDecl none true with
+        | .ok _ => pure (true, "")
+        | .error ex => do
+          let msg ← (ex.toMessageData Options.empty).toString
+          pure (false, msg)
+
+  let mut witnessStatus := ""
+  let mut witnessDetail := ""
+  if let some wcNameStr := witnessCheckNameOpt then
+    let wcName := (stripWs wcNameStr).toName
+    match newEnv.find? wcName with
+    | none =>
+      witnessStatus := "rejected"
+      witnessDetail := s!"Witness check theorem '{wcNameStr}' missing."
+    | some wcInfo =>
+      if (fileEnv.find? wcName).isSome || !isSafeCandidateConst wcInfo then
+        witnessStatus := "rejected"
+        witnessDetail := s!"Witness check theorem '{wcNameStr}' is invalid."
+      else
+        let (wcAxioms, wcComplete, wcUsesTarget, _) := collectDepsAndAxiomsStrict newEnv wcName targetName
+        let wcDisallowed := wcAxioms.filter fun ax => !strictFoundationalAxioms.contains ax
+        let wcClosed :=
+          match (match wcInfo with | .thmInfo v => some v.value | .defnInfo v => some v.value | _ => none) with
+          | some wv => !wcInfo.type.hasExprMVar && !wcInfo.type.hasLevelMVar && !wcInfo.type.hasFVar &&
+                       !wv.hasExprMVar && !wv.hasLevelMVar && !wv.hasFVar &&
+                       !wcInfo.type.hasLooseBVars && !wv.hasLooseBVars
+          | none => false
+        if wcClosed && wcComplete && !wcUsesTarget && wcDisallowed.isEmpty && !hasErr then
+          witnessStatus := "verified"
+          witnessDetail := "Concrete witness assignment and premises verified in Lean kernel."
+        else
+          witnessStatus := "rejected"
+          witnessDetail := s!"Witness check failed (closed={wcClosed}, axiomsComplete={wcComplete}, acyclic={!wcUsesTarget}, disallowed={wcDisallowed})."
+
+  let (status, reasonCode, detail) :=
+    if usesForbidden || !candSafeKind then
+      ("rejected", "forbidden_decl_kind", s!"Candidate introduced or used forbidden declaration kind: {String.intercalate ", " forbiddenFound.toList}")
+    else if !tcbArr.isEmpty then
+      ("rejected", "tcb_signal", s!"Candidate depends on disallowed TCB mechanisms: {String.intercalate ", " tcbArr.toList}")
+    else if !acyclic then
+      ("rejected", "cyclic_target_dep", s!"Candidate transitively depends on target declaration '{targetDisp}'.")
+    else if !axiomsComplete then
+      ("incomplete", "axiom_collection_failed", "Transitive axiom collection was incomplete or failed.")
+    else if hasSorry then
+      ("rejected", "sorry_axiom", "Candidate proof depends on sorryAx.")
+    else if !axiomsAllowed then
+      ("rejected", "forbidden_axiom", s!"Candidate proof uses disallowed axioms: {String.intercalate ", " disallowedAxioms.toList}")
+    else if !closed then
+      ("rejected", "has_mvar", "Candidate proof term or type is not closed or contains unsolved metavariables.")
+    else if !defeqOk then
+      ("rejected", "type_mismatch", s!"Candidate type '{candPretty}' is not definitionally equal to expected negation '{goalPretty}'.")
+    else if hasErr then
+      ("rejected", "elab_error", s!"Candidate elaboration reported errors: {(errStr.take 400)}")
+    else if !replayOk then
+      ("rejected", "replay_failed", s!"Independent Lean kernel replay failed: {replayErr}")
+    else
+      ("verified", "", s!"Verified negation of '{targetDisp}' in Lean kernel (defeq, closed, acyclic, replay ok, pure axioms).")
+
+  return {
+    ok := true
+    status := status
+    reasonCode := reasonCode
+    detail := detail
+    leanVersion := Lean.versionString
+    targetFullName := targetDisp
+    targetUniverses := targetUnivs
+    candidateName := candName.toString
+    candidateUniverses := candUnivs
+    targetTypePretty := targetPretty
+    goalPretty := goalPretty
+    candidateTypePretty := candPretty
+    targetTypeRaw := targetRaw
+    goalTypeRaw := goalRaw
+    candidateTypeRaw := candRaw
+    imports := importNames
+    axioms := axioms
+    axiomsComplete := axiomsComplete
+    defeq := defeqOk
+    closed := closed
+    acyclic := acyclic
+    replayOk := replayOk
+    usesForbiddenDecl := usesForbidden
+    hasSkipKernelTC := false
+    tcbSignals := tcbArr
+    targetDeps := targetDeps
+    candidateDeps := candDeps
+    witnessCheckStatus := witnessStatus
+    witnessCheckDetail := witnessDetail
+    cacheHit := cacheHit
+    stdout := outStr
+    stderr := errStr
+  }
+
 private def runWorkerLoop (reEnableInit : IO Unit := pure ()) : IO UInt32 := do
   let protoIn ← IO.getStdin
   let protoOut ← IO.getStdout
@@ -2568,6 +3129,67 @@ private def runWorkerLoop (reEnableInit : IO Unit := pure ()) : IO UInt32 := do
                   cacheHit := false
                 }
                 pure (toJson res)
+          else if op == "verify_negation" then
+            let targetFile := (parseOptStrField req "file").getD ""
+            let targetDecl := (parseOptStrField req "target").getD ""
+            let code := (parseOptStrField req "code").getD ""
+            let candName := parseOptStrField req "candidateName"
+            let witnessCheckName := parseOptStrField req "witnessCheckName"
+            let allowMeta := parseBoolField req "allowMetaExec" false
+            let srcOpt := parseOptStrField req "sourceContent"
+            let expDigOpt := parseOptStrField req "expectedSourceDigest"
+            match (srcOpt, expDigOpt) with
+            | (some srcContent, some expDig) =>
+              if expDig.isEmpty then
+                let res : VerifyNegationOut := {
+                  ok := false
+                  status := "incomplete"
+                  reasonCode := "missing_source_snapshot"
+                  detail := "verify_negation requires non-empty expectedSourceDigest."
+                  leanVersion := Lean.versionString
+                }
+                pure (toJson res)
+              else
+                let srcLen := srcContent.toUTF8.size
+                let effKey := taggedFileKey s!"{targetFile}|{expDig}" allowMeta
+                match lookupFileEnv fileEnvCache effKey with
+                | some fenv =>
+                  let res ← withIsolatedIO do
+                    verifyNegationOnEnv fenv targetDecl code candName witnessCheckName allowMeta true
+                  pure (toJson { res with loadedSourceDigest := expDig, loadedSourceLen := srcLen })
+                | none =>
+                  let (out, envOpt, nextEnvCache) ← withIsolatedIO do
+                    extractSingleFileWithCache targetFile none [] envCache reEnableInit allowMeta (some srcContent)
+                  envCache := nextEnvCache
+                  match envOpt with
+                  | some fenv =>
+                    if !out.kernelTCBypass && out.metaExecBlocked.isEmpty then
+                      fileEnvCache := insertFileEnv fileEnvCache effKey fenv
+                    let res ← withIsolatedIO do
+                      verifyNegationOnEnv fenv targetDecl code candName witnessCheckName allowMeta false
+                    pure (toJson { res with loadedSourceDigest := expDig, loadedSourceLen := srcLen })
+                  | none =>
+                    let errMsg := out.error.getD "Failed to elaborate target file for negation verification"
+                    let res : VerifyNegationOut := {
+                      ok := false
+                      status := "incomplete"
+                      reasonCode := "file_elab_failed"
+                      detail := errMsg
+                      leanVersion := Lean.versionString
+                      loadedSourceDigest := expDig
+                      loadedSourceLen := srcLen
+                      cacheHit := false
+                    }
+                    pure (toJson res)
+            | _ =>
+              let res : VerifyNegationOut := {
+                ok := false
+                status := "incomplete"
+                reasonCode := "missing_source_snapshot"
+                detail := "verify_negation requires immutable sourceContent and expectedSourceDigest."
+                leanVersion := Lean.versionString
+              }
+              pure (toJson res)
           else if op == "snippet" then
             let code := (parseOptStrField req "code").getD ""
             let allowMeta := parseBoolField req "allowMetaExec" false
@@ -2629,6 +3251,78 @@ def main (args : List String) : IO UInt32 := do
         protoOut.putStrLn (toJson res).compress
         protoOut.flush
         return if res.ok then 0 else 2
+      else if cfg.mode == "verify-negation" then
+        let reqPath := cfg.requestFile.getD ""
+        let rawReq ← IO.FS.readFile reqPath
+        match Json.parse rawReq with
+        | .error err =>
+          let res : VerifyNegationOut := {
+            ok := false
+            status := "error"
+            reasonCode := "invalid_request_json"
+            detail := s!"Invalid verify-negation request JSON: {err}"
+            leanVersion := Lean.versionString
+          }
+          protoOut.putStrLn (toJson res).compress
+          protoOut.flush
+          return 1
+        | .ok req =>
+          let targetFile := (parseOptStrField req "file").getD ""
+          let targetDecl := (parseOptStrField req "target").getD ""
+          let code := (parseOptStrField req "code").getD ""
+          let candName := parseOptStrField req "candidateName"
+          let witnessCheckName := parseOptStrField req "witnessCheckName"
+          let allowMeta := parseBoolField req "allowMetaExec" cfg.allowMetaExec
+          let srcOpt := parseOptStrField req "sourceContent"
+          let expDigOpt := parseOptStrField req "expectedSourceDigest"
+          match (srcOpt, expDigOpt) with
+          | (some srcContent, some expDig) =>
+            if expDig.isEmpty then
+              let res : VerifyNegationOut := {
+                ok := false
+                status := "incomplete"
+                reasonCode := "missing_source_snapshot"
+                detail := "verify-negation requires non-empty expectedSourceDigest."
+                leanVersion := Lean.versionString
+              }
+              protoOut.putStrLn (toJson res).compress
+              protoOut.flush
+              return 0
+            let srcLen := srcContent.toUTF8.size
+            let (out, envOpt, _) ← withIsolatedIO do
+              extractSingleFileWithCache targetFile none [] {} (pure ()) allowMeta (some srcContent)
+            match envOpt with
+            | some fenv =>
+              let res ← withIsolatedIO do
+                verifyNegationOnEnv fenv targetDecl code candName witnessCheckName allowMeta false
+              protoOut.putStrLn (toJson { res with loadedSourceDigest := expDig, loadedSourceLen := srcLen }).compress
+              protoOut.flush
+              return 0
+            | none =>
+              let errMsg := out.error.getD "Failed to elaborate target file for negation verification"
+              let res : VerifyNegationOut := {
+                ok := false
+                status := "incomplete"
+                reasonCode := "file_elab_failed"
+                detail := errMsg
+                leanVersion := Lean.versionString
+                loadedSourceDigest := expDig
+                loadedSourceLen := srcLen
+              }
+              protoOut.putStrLn (toJson res).compress
+              protoOut.flush
+              return 0
+          | _ =>
+            let res : VerifyNegationOut := {
+              ok := false
+              status := "incomplete"
+              reasonCode := "missing_source_snapshot"
+              detail := "verify-negation requires immutable sourceContent and expectedSourceDigest."
+              leanVersion := Lean.versionString
+            }
+            protoOut.putStrLn (toJson res).compress
+            protoOut.flush
+            return 0
       else if cfg.mode == "olean" then
         let target := cfg.targets[0]!
         let modName := target.toName

@@ -101,9 +101,12 @@ def _fetch_formalrx_sample(limit: int, seed: int = 42) -> list[dict[str, Any]]:
 
         if not informal or not formal_stmt:
             continue
+        case_id = str(r.get("idx") or f"formalrx_{idx}")
         item = {
-            "id": str(r.get("idx") or f"formalrx_{idx}"),
+            "id": case_id,
             "source": "LARK-Lab/FormalRx-Test",
+            "dataset": "formalrx",
+            "project_group": f"formalrx:{case_id}",
             "label": "aligned" if is_aligned else "misformalized",
             "informal_spec": str(informal),
             "formal_code": formal,
@@ -287,9 +290,12 @@ def _fetch_leanreviewbench_local(repo_dir: Path, limit: int, seed: int = 42) -> 
             continue
 
         rel_proj = proj_dir.relative_to(repo_dir).as_posix()
+        ds_name = proj_dir.parent.parent.name
         entry = {
             "id": f"lrb_{case_id}",
             "source": f"MechMath/LeanReviewBench/{rel_proj}",
+            "dataset": ds_name,
+            "project_group": ds_name,
             "decl_root": root_decl,
             "label": label,
             "informal_spec": informal_text,
@@ -413,9 +419,13 @@ def _fetch_leanreviewbench_sample(limit: int, seed: int = 42) -> list[dict[str, 
         if not formal_code:
             continue
 
+        ds_parts = proj_prefix.split("/")
+        ds_name = ds_parts[1] if len(ds_parts) > 1 else "leanreviewbench"
         entry = {
             "id": f"lrb_{case_id}",
             "source": f"MechMath/LeanReviewBench/{proj_prefix}",
+            "dataset": ds_name,
+            "project_group": ds_name,
             "decl_root": root_decl,
             "label": label,
             "informal_spec": informal_text,
@@ -456,3 +466,71 @@ def prepare_mixed_sample(
     out_path.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
     console.print(f"[bold]Saved {len(items)} mixed benchmark items to {out_path}[/bold]")
     return items
+
+
+def describe_sample_source(
+    sample_path: Path,
+    items: list[dict[str, Any]],
+    *,
+    effective_limit: int | None = None,
+    was_refreshed: bool = False,
+    limit_explicit: bool = False,
+) -> dict[str, Any]:
+    """Describe sample provenance and subsample boundaries without leaking temp paths."""
+    from lean_faith.audit_result import canonical_digest
+
+    sanitized_items = []
+    for it in items:
+        sanitized_items.append(
+            {
+                "id": str(it.get("id") or ""),
+                "source": str(it.get("source") or "").replace("\\", "/"),
+                "dataset": str(it.get("dataset") or ""),
+                "project_group": str(it.get("project_group") or ""),
+                "decl_root": str(it.get("decl_root") or it.get("decl") or ""),
+                "label": str(it.get("label") or ""),
+                "sci_gold": str(it.get("sci_gold") or ""),
+                "error_category": str(it.get("error_category") or ""),
+            }
+        )
+    sanitized_items.sort(key=lambda r: (r["project_group"], r["id"], r["decl_root"]))
+    snapshot_digest = canonical_digest(sanitized_items, namespace="bench_sample_source")
+
+    is_default_cache = sample_path.name == "mixed_sample.json"
+    is_subsample = bool(
+        effective_limit is not None and len(items) < effective_limit
+    ) or (not was_refreshed and is_default_cache)
+
+    note: str | None = None
+    if was_refreshed:
+        source_kind = "prepared_sample"
+        if effective_limit is not None and len(items) < effective_limit:
+            note = (
+                f"prepared sample contains {len(items)} item(s) (< requested limit {effective_limit}); "
+                "treat as partial subsample, not full corpus"
+            )
+    elif is_subsample:
+        source_kind = "cached_subsample"
+        if effective_limit is not None and len(items) < effective_limit:
+            note = (
+                f"loaded existing cached sample with {len(items)} item(s) "
+                f"(limit={effective_limit}, explicit={limit_explicit}); "
+                "recorded as subsample, not full corpus"
+            )
+        else:
+            note = (
+                f"reused existing cached sample ({len(items)} item(s)); "
+                "source boundary reflects cached snapshot rather than full corpus"
+            )
+    else:
+        source_kind = "sample_file"
+
+    return {
+        "dataset_kind": "mixed",
+        "source_kind": source_kind,
+        "sample_filename": sample_path.name,
+        "entry_count": len(items),
+        "is_subsample": is_subsample,
+        "snapshot_digest": snapshot_digest,
+        "note": note,
+    }

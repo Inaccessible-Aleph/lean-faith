@@ -29,7 +29,7 @@ theorem nat_sub_underflow (a b : Nat) : a - b + b = a := sorry
 ```text
 $ uvx lean-faith audit demo.lean
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ lean-faith v1.1.9 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
+│ lean-faith v1.2.0 | Target: demo.lean | Declarations: 3 | Tokens: 0         │
 └─────────────────────────────────────────────────────────────────────────────┘
 ┌───────────────────────┬────────────┬──────────┬─────────────────────────────┐
 │ Declaration           │ Stage      │ Risk     │ Findings / Verdict          │
@@ -62,7 +62,7 @@ $ uvx lean-faith audit demo.lean
 
 ## Quick Start
 
-Requires **Lean 4** (`elan`/`lean`, CI-tested across Lean `v4.33.1`, `v4.34.1`, and `stable` on Ubuntu & Windows) and **Python 3.11+**.
+Requires **Lean 4** (`elan`/`lean`, CI-tested across Lean `v4.33.1`, `v4.34.1`, and `stable` on Ubuntu & Windows, plus a pinned `v4.38.0-rc2` compatibility job) and **Python 3.11+**.
 
 ```bash
 # Zero-install run via uvx (recommended)
@@ -99,7 +99,7 @@ Require `LeanFaithLinter` directly via Lake (zero Mathlib dependency):
 [[require]]
 name = "LeanFaithLinter"
 git = "https://github.com/Inaccessible-Aleph/lean-faith"
-rev = "v1.1.9"
+rev = "v1.2.0"
 subDir = "lean"
 ```
 
@@ -152,6 +152,10 @@ export DEEPSEEK_API_KEY="sk-..."
 uv run lean-faith audit Foo.lean --spec spec.md --llm \
   --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner --suggest-fix
 
+# OpenCode Go (set OPENCODE_API_KEY in your environment or local .env)
+uv run lean-faith audit Foo.lean --spec spec.md --llm \
+  --provider opencode-go --model deepseek-v4.1-flash
+
 # OpenAI (fast translator + frontier judge + kernel witness lifter)
 export OPENAI_API_KEY="sk-..."
 uv run lean-faith audit Foo.lean --spec spec.md --llm \
@@ -172,6 +176,12 @@ uv run lean-faith audit Foo.lean --spec spec.md --llm --model ollama/qwen3:32b
 uv run lean-faith audit Foo.lean --spec spec.md --llm \
   --provider openai-compat --base-url http://localhost:8000/v1 --model Qwen/Qwen3-32B
 ```
+
+The `opencode-go` preset uses the [OpenCode Go](https://opencode.ai/docs/console/go/#where-can-i-use-it)
+Chat Completions endpoint and supplies the client and session headers automatically.
+You can also use `--model opencode-go/deepseek-v4.1-flash`. The preset reads
+`OPENCODE_API_KEY` first and falls back to `LEAN_FAITH_API_KEY`. It pins requests
+to `https://opencode.ai/inference/go/openai/v1` and rejects other explicit base URLs.
 
 ### Layer 3b Sandboxed Numerical Falsifier Security Boundaries
 
@@ -225,11 +235,11 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG204` | L2 Kernel | `critical` | `S-CounterexampleFound` | `Plausible` QuickCheck found a shrunk concrete counterexample to a `sorry` stub |
 | `LSG205` | L2 Kernel | `warn` | `C-RedundantHypothesis` | Leave-one-out ablation proved conclusion still follows after dropping a hypothesis |
 | `LSG206` | L2 Kernel | `high` | `I-ReachableTruncationTrap` | Kernel proved `Nat.sub` underflow (`a < b`) or `denom = 0` is reachable under the theorem's premises **and** local path conditions (`ite`/`dite`/`∧`) |
-| `LSG207` | L2 Kernel | `critical` / `high` | `S-StatementWeakening` | `lean-faith diff` proved `HEAD` statement is strictly `WEAKER`, `SEPARATED`, or an unrelated true-theorem replacement (`True ↔ True` collapse blocked; non-suppressible) |
+| `LSG207` | L2 Kernel | `critical` / `high` | `S-StatementWeakening` | `lean-faith diff` statement-change gate (non-suppressible; `True ↔ True` collapse blocked). Without a qualified separation proof `¬(HEAD ↔ BASE)`, uncertified signature changes stay `INCOMPARABLE` with `structural_risk=true` (`machine_verified=false`). Kernel certification requires foundational axioms only: `WEAKER` = `BASE → HEAD` + `¬(HEAD ↔ BASE)`, `STRONGER` = `HEAD → BASE` + `¬(HEAD ↔ BASE)`, `SEPARATED` = `¬(HEAD ↔ BASE)` without a proved implication |
 | `LSG208` | L2 Kernel | `critical` | `S-TheoremDeletedInPR` | `lean-faith diff` detected an existing theorem/specification deleted from a modified or removed `.lean` file |
 | `LSG209` | L2 Kernel | `critical` | `S-DefinitionAlteredInPR` | `lean-faith diff` detected a deleted or semantically altered/hollowed `def`/`abbrev`/`structure`/`inductive` whose equivalence to `BASE` could not be proved |
 | `LSG210` | L1 Static | `critical` | `H-ProofRegressedToSorryInPR` | `lean-faith diff` detected a previously proved theorem (`usesSorry = false` on `base_ref`) regressed back to `sorry` in `HEAD` (non-suppressible) |
-| `LSG301` | L3 Witness | `critical` | FormalRx SCI | LLM semantic divergence with Lean 4 kernel-verified counterexample witness |
+| `LSG301` | L3 Witness | `critical` | FormalRx SCI | Kernel-verified proof of the target declaration's negation `¬P` (member-bound, foundational axioms only, live replay; see [migration guide](docs/audit-v2-migration.md)) |
 | `LSG302` | L3 / L3b | `high` / `warn` | FormalRx SCI | Concrete witness-backed or sandbox-converged numerical semantic divergence |
 | `LSG303` | L3 LLM | `info` | FormalRx SCI | Unwitnessed alignment note (auto-downgraded so unwitnessed LLM claims never break CI) |
 | `LSG304` | L3 FaithAlign | `info` | `H-UndecidableContextGap` | Context-gap abstention (`UNDECIDABLE`) with exact `missing_context` symbols for Agent retrieval & re-audit |
@@ -279,12 +289,12 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 
 ```yaml
 # .github/workflows/lean-faith.yml
-- uses: Inaccessible-Aleph/lean-faith@v1.1.9
+- uses: Inaccessible-Aleph/lean-faith@v1.2.0
   with:
     diff-base: origin/main
     no-llm: "false"           # Set "true" for 0-token offline Layers 0–2 gating
     strict: "true"            # Recommended for untrusted PR CI: ignore inline ignores & repo toml
-    provider: deepseek        # openai | deepseek | anthropic | gemini | openrouter | ollama | openai-compat
+    provider: deepseek        # openai | deepseek | opencode-go | anthropic | gemini | openrouter | ollama | openai-compat
     model: deepseek-chat
     judge-model: deepseek-reasoner
     suggest-fix: "true"       # Generate L0-2 verified minimal signature diffs
@@ -300,7 +310,7 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 
 **CLI Exit Codes**: `0` = clean (or below `--fail-on` and complete), `1` = findings met `--fail-on`, `2` = fatal extraction/CLI error, `3` = `INCOMPLETE` audit (probe timeout / `maxHeartbeats` / elaboration error / partial file failure when `--fail-on != none`, overrideable with `--allow-incomplete` or enforced via `--fail-on-incomplete`).
 
-**Outputs**: Terminal table, JSON, SARIF 2.1.0 (`LSG900` for incomplete probes), GitHub PR Markdown with one-click `suggestion` blocks & Lean Compass review-cone checklist, interactive HTML dashboard (`--html-out`), and `verso-blueprint` node-grouped JSON export (`--blueprint-out`).
+**Outputs**: Terminal table, JSON (`--format v1` default compatibility projection or `--format v2` Protocol `2.0`), SARIF 2.1.0 (`LSG900` for incomplete probes), GitHub PR Markdown with one-click `suggestion` blocks & Lean Compass review-cone checklist, interactive HTML dashboard (`--html-out`), and `verso-blueprint` node-grouped JSON export (`--blueprint-out`). See [docs/audit-v2-migration.md](docs/audit-v2-migration.md) for Protocol `2.0`, `LSG301`, offline `auto`, checkpoint invalidation, and rollback notes.
 
 ---
 
@@ -335,7 +345,7 @@ _Notes on comparability & honest interpretation:_
 | **Lean 4.34.1 Standard Library** _(7 core modules)_ | In-development check | Kernel `Extract.lean --mode olean` (`LSG001`–`LSG014`, pre-`LSG016`) | **2,832** | **0 (0.00%)** | **1 (0.04%)** | **118 (4.17%)** | `LSG005`: 0, `LSG009`: 0, `LSG010`: 0 _(outside `Nat.Basic`/`Nat.Div`: `WARN+ 1.26%`)_ |
 | **`google-deepmind/formal-conjectures`** _(2,437 files)_ | **Calibration corpus** _(used to tune `junk_registry.toml`)_ | Guard-Aware Registry (`LSG003`/`007`/`011`–`014`) | **12,028** | **0 (0.00%)** | **104 (0.86%)** | **339 (2.82%)** | `LSG007`: 1.98%, `LSG003`: 0.86%, `LSG013`: 0.11%, `LSG011`: 0.04%, `LSG012`: 0.00% |
 | **`MechMath/LeanReviewBench`** _(197 projects)_ | **Calibration corpus** _(used to tune `junk_registry.toml` & dep slicer)_ | Guard-Aware Registry (`LSG003`/`007`/`011`–`014`) | **3,165** | **0 (0.00%)** | **2 (0.06%)** | **47 (1.48%)** | `LSG011`: 0.82%, `LSG007`: 0.32%, `LSG013`: 0.32%, `LSG003`: 0.06% |
-| **Independent Held-Out Mathlib 4 Corpus**: `leanprover/cslib @ 2fd7d7788ee1` _(45 domain-stratified files across all 9 domains; 20/45 OK, Lean `4.38.0-rc2` `module`)_ | **Independent held-out FP evaluation** _(never calibrated on)_ | Live `Extract.lean` L0–1 (`323` decls) + 15-file L0–2 probes (`217` user decls post-convergence) | **323** _(L0–1)_ / **217** _(L0–2)_ | **0 (0.00%)** | **4 (1.24%)** _(all 4 verified FP)_ | **6 (1.86%)** non-`LSG016` _(total w/ `LSG016`: 85 blind → 41 true value-level `autoImplicit` on 15-file re-check)_ | `LSG004`: 3 (`Type`-valued witnesses), `LSG003`: 1 (`PMF`/`ENNReal` `tsum`), `LSG001`: 2; L0–2 `INCOMPLETE` on `v4.38` `module`: 85.3% → **25.8%** (9/14 OK files at 0%, 2× faster after in-process `#print axioms` + matcher-aux filter) |
+| **Independent Held-Out Mathlib 4 Corpus**: `leanprover/cslib @ 2fd7d7788ee1` _(45 files targeted across domain buckets; **20/45 OK, 25 failed**, Lean `4.38.0-rc2` `module`)_ | **Partial snapshot only** _(second round incomparable; see [reconciliation](docs/audit-v2-migration.md))_ | Saved JSON `heldout_mathlib_cslib_2fd7d7788ee1.json`: L0–1 (`323` decls) + 15-file L0–2 sample (`14/15` OK, `252` decls, `215` incomplete) | **323** _(L0–1)_ / **252** _(L0–2, round 1)_ | **0 (0.00%)** _(on 20 OK files)_ | **4 (1.24%)** _(on 20 OK files)_ | **85 (26.32%)** _(L0–1, incl. `LSG016`: 82)_ | `LSG004`: 3, `LSG003`: 1, `LSG001`: 2, `LSG016`: 82. Round-1 L0–2 reports `215/252` (`85.3%`) incomplete; previously claimed post-convergence round-2 comparisons (`217` decls, speedup, and `LSG016` re-check) are **withdrawn pending paired reproducible artifacts** (no per-file manifest for the 25 failures or round-2 JSON exists). |
 
 ### 3. Lean Compass Asymmetric Review-Cone Compression (194 Real Lean 4 Projects · 0 Tokens)
 
@@ -364,9 +374,10 @@ Evaluated across 30 true Lean 4 reference theorems (15 structurally distinct equ
 ```bash
 # Reproduce benchmarks locally (including layer ablation & zero-leakage project splits)
 uv sync --extra bench
+# External benchmarks default `auto` to offline `kernel`; pass `--llm` explicitly to enable model calls.
 uv run lean-faith bench --dataset seed --ablation all
-uv run lean-faith bench --dataset mixed --limit 50 --seed 2026 --split test --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner
-uv run lean-faith bench --dataset leanreviewbench --split test --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner --workers 16 --checkpoint lrb197.jsonl
+uv run lean-faith bench --dataset mixed --limit 50 --seed 2026 --split test --llm --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner
+uv run lean-faith bench --dataset leanreviewbench --split test --llm --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner --workers 16 --checkpoint lrb197.jsonl
 ```
 
 ---

@@ -476,11 +476,14 @@ def test_p0_diff_unrelated_true_theorem_replacement_is_separated_critical(tmp_pa
     for name in ("add_comm_claim", "add_comm_same_vars"):
         assert name in by_name
         assert by_name[name].diff_equivalence is not None
-        assert by_name[name].diff_equivalence.relation == "SEPARATED", by_name[name].diff_equivalence
+        assert by_name[name].diff_equivalence.relation == "INCOMPARABLE", by_name[name].diff_equivalence
+        assert by_name[name].diff_equivalence.structural_risk is True, by_name[name].diff_equivalence
+        assert by_name[name].diff_equivalence.separated_proved is False, by_name[name].diff_equivalence
+        lsg207 = [x for x in by_name[name].findings if x.rule_id == "LSG207"]
         assert any(
-            x.rule_id == "LSG207" and x.severity == Severity.CRITICAL
-            for x in by_name[name].findings
-        ), by_name[name].findings
+            x.severity == Severity.CRITICAL and x.machine_verified is False
+            for x in lsg207
+        ), lsg207
 
     res = runner.invoke(app, ["diff", "--base", "HEAD~1", "--repo", str(tmp_path), "--no-llm"])
     assert res.exit_code == 1, res.output

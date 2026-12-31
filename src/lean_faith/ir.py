@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -194,6 +194,19 @@ class EquivalenceResult(BaseModel):
     shadow_results: list[bool] = Field(default_factory=list)
     elapsed_ms: int = 0
     note: str = ""
+    structural_risk: bool = False
+    evidence_conflict: bool = False
+    direction_receipts: dict[str, list[str]] = Field(default_factory=dict)
+    forward_axioms: list[str] | None = None
+    backward_axioms: list[str] | None = None
+    separation_axioms: list[str] | None = None
+    forward_qualified: bool = False
+    backward_qualified: bool = False
+    separation_qualified: bool = False
+    direction_proof_receipts: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    environment_digest: str | None = None
+    proof_artifacts: dict[str, str] = Field(default_factory=dict, exclude=True)
+    receipt_incomplete_reason: str | None = Field(default=None, exclude=True)
 
 
 class DivergingWitness(BaseModel):
@@ -257,6 +270,19 @@ class LLMVerdict(BaseModel):
     diverging_witness: DivergingWitness | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    historical_prompt_tokens: int | None = None
+    historical_completion_tokens: int | None = None
+    request_digest: str | None = None
+    cache_stage_digests: dict[str, str] = Field(default_factory=dict)
+    stage_status: Literal["completed", "abstained", "error", "skipped"] = "skipped"
+    error_reason: str | None = None
+    abstain_reason: str | None = None
+    model_calls: int = 0
+    numeric_checks_run: int = 0
+    numeric_not_run_reason: str | None = None
+    numeric_outcome: dict[str, object] | None = None
+    candidate_member: str | None = None
+    candidate_ids: list[str] = Field(default_factory=list)
 
 
 class DeclAuditResult(BaseModel):
@@ -324,7 +350,12 @@ def _normalize_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-_FOUNDATIONAL_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+FOUNDATIONAL_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+_FOUNDATIONAL_AXIOMS = FOUNDATIONAL_AXIOMS
+
+NON_SUPPRESSIBLE_RULES = frozenset(
+    {"LSG017", "LSG018", "LSG019", "LSG020", "LSG207", "LSG208", "LSG209", "LSG210"}
+)
 
 
 def compute_trust_digest(decl: DeclIR) -> str:

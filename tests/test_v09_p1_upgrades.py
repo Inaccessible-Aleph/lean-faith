@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import re
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -204,7 +206,42 @@ def test_witness_lifter_and_suggest_fix_recheck_end_to_end(tmp_path: Path) -> No
     w = DivergingWitness(object_description="Counterexample: take a = 0, b = 1.")
     ok, note, lifted = lift_witness_to_lean_refutation(decl, f, w)
     assert ok is True, note
-    assert lifted is not None and "_lean_faith_lifted_refute" in lifted
+    assert lifted is not None, f"Expected lifted Lean proof, got None ({note})"
+    assert not re.search(r"\bsorry\b", lifted), f"Lifted proof must not contain sorry:\n{lifted}"
+    thm_match = re.search(r"^\s*(?:private\s+)?theorem\s+([A-Za-z_][A-Za-z0-9_']*)\s*:", lifted, re.MULTILINE)
+    assert thm_match is not None, f"Could not find theorem declaration in lifted proof:\n{lifted}"
+    thm_name = thm_match.group(1)
+
+    # Re-verify the lifted proof directly in Lean against the exact negated target and check axioms.
+    verify_dir = tmp_path / "_verify_lifted"
+    verify_dir.mkdir(exist_ok=True)
+    verify_file = verify_dir / "CheckLifted.lean"
+    verify_file.write_text(
+        "set_option debug.skipKernelTC false\n"
+        + lifted
+        + f"\ntheorem _lf_exact_neg_check : ¬ (∀ (a b : Nat), a - b + b = a) := @{thm_name}\n"
+        + f"#print axioms {thm_name}\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        ["lean", str(verify_file)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    out_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    assert proc.returncode == 0, f"Lean failed verifying lifted proof:\n{out_text}"
+    assert "sorryAx" not in out_text, f"Lifted proof depends on sorryAx:\n{out_text}"
+    allowed_axioms = {"propext", "Classical.choice", "Quot.sound"}
+    ax_no = f"'{thm_name}' does not depend on any axioms"
+    ax_match = re.search(rf"'{re.escape(thm_name)}' depends on axioms: \[([^\]]*)\]", out_text)
+    if ax_no not in out_text:
+        assert ax_match is not None, f"Missing #print axioms output for {thm_name}:\n{out_text}"
+        used_axioms = {tok.strip() for tok in ax_match.group(1).split(",") if tok.strip()}
+        assert used_axioms.issubset(allowed_axioms), f"Unexpected axioms: {used_axioms}\n{out_text}"
+
 
     # 2. End-to-end Layer 3 mock verifying LSG302 upgrades to LSG301 + --suggest-fix rechecks cleanly
     mock_responses = [

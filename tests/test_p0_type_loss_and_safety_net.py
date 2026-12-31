@@ -5,8 +5,9 @@ Verifies:
      are NEVER falsely flagged vacuous (`LSG201`).
   2. False statements `(2 : Int) - 3 = 0`, `(2 : UInt8) - 3 = 0`, `(2 : Fin 5) - 3 = 0`, and
      `(x : UInt8) : x + 1 > x` ARE caught with kernel-verified `LSG202`.
-  3. `audit_git_diff` changing `(2 : Int) - 3 ≠ 0` -> `(2 : Nat) - 3 ≠ 0` reports `SEPARATED`
-     (`CRITICAL LSG207`), NEVER `EQUIVALENT`.
+  3. `audit_git_diff` changing `(2 : Int) - 3 ≠ 0` (TRUE) -> `(2 : Nat) - 3 ≠ 0` (FALSE)
+     proves `HEAD → BASE` (ex falso) and `¬(HEAD ↔ BASE)`, so it reports certified `STRONGER`
+     (`LSG207` + `LSG202`), NEVER `EQUIVALENT`.
   4. Non-numeric type-loss cases (`([] : List Int) = []`, `(none : Option UInt8) = none`) are
      automatically rescued via `Extract.lean` `roundTripIsDefEq` + `pp.explicit` fallback.
   5. Layer B kernel `rfl` safety net (`_lf_rt` / `_lf_rtp`): fault-injecting a drifted `probeType`
@@ -101,7 +102,7 @@ def test_p0_numeric_and_non_numeric_type_preservation(tmp_path: Path) -> None:
 
 
 def test_p0_diff_int_to_nat_is_separated_never_equivalent(tmp_path: Path) -> None:
-    """Changing `(2 : Int) - 3 ≠ 0` (TRUE) to `(2 : Nat) - 3 ≠ 0` (FALSE) MUST report SEPARATED."""
+    """Changing `(2 : Int) - 3 ≠ 0` (TRUE) to `(2 : Nat) - 3 ≠ 0` (FALSE) proves `HEAD → BASE` and `¬(HEAD ↔ BASE)` (`STRONGER`, never `EQUIVALENT`)."""
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
@@ -122,13 +123,32 @@ def test_p0_diff_int_to_nat_is_separated_never_equivalent(tmp_path: Path) -> Non
     assert not rep.errors, rep.errors
     assert len(rep.results) == 1
     res = rep.results[0]
-    assert res.diff_equivalence is not None
-    assert res.diff_equivalence.relation == "SEPARATED", (
-        f"Expected SEPARATED, got {res.diff_equivalence}"
-    )
-    rules = {f.rule_id for f in res.findings}
-    assert "LSG207" in rules, res.findings
-    assert "LSG202" in rules, res.findings
+    eq = res.diff_equivalence
+    assert eq is not None
+    # BASE `(2 : Int) - 3 ≠ 0` is TRUE and HEAD `(2 : Nat) - 3 ≠ 0` is FALSE:
+    # Lean kernel proves HEAD → BASE and independently proves ¬(HEAD ↔ BASE),
+    # yielding certified STRONGER (never EQUIVALENT).
+    assert eq.relation == "STRONGER", f"Expected STRONGER, got {eq}"
+    assert eq.relation != "EQUIVALENT"
+    assert eq.forward_proved is True and eq.forward_qualified is True
+    assert eq.backward_proved is False and eq.backward_qualified is False
+    assert eq.separated_proved is True and eq.separation_qualified is True
+    assert eq.sa_pass is False
+    assert eq.evidence_conflict is False
+    assert eq.structural_risk is False
+    for key in ("HEAD_TO_BASE", "SEPARATION"):
+        assert key in eq.direction_proof_receipts, eq.direction_proof_receipts
+        rec = eq.direction_proof_receipts[key]
+        assert rec["defeq"] is True
+        assert rec["closed"] is True
+        assert rec["acyclic"] is True
+        assert rec["axioms_complete"] is True
+        assert rec["replay_ok"] is True
+        assert set(rec["axioms"]).issubset({"propext", "Classical.choice", "Quot.sound"})
+    f207 = [f for f in res.findings if f.rule_id == "LSG207"]
+    f202 = [f for f in res.findings if f.rule_id == "LSG202"]
+    assert f207 and all(f.machine_verified is True for f in f207), res.findings
+    assert f202 and all(f.machine_verified is True for f in f202), res.findings
 
 
 def test_p0_kernel_roundtrip_safety_net_blocks_drifted_probes(tmp_path: Path) -> None:

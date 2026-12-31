@@ -1,7 +1,7 @@
 """Provider-agnostic LLM client for Layer 3 / Layer 3b JSON calls.
 
 Supports OpenAI (Responses API + Chat Completions), Anthropic (native Messages API),
-Google Gemini (native REST `generateContent` with JSON mode), DeepSeek, OpenRouter,
+Google Gemini (native REST `generateContent` with JSON mode), DeepSeek, OpenCode Go, OpenRouter,
 Ollama, and any OpenAI-compatible endpoint (vLLM, SGLang, LM Studio, LiteLLM, Azure,
 Together, Qwen/DashScope, Moonshot/Kimi) — with ZERO mandatory third-party SDK dependencies
 (uses `openai` SDK when installed for OpenAI Responses API, and pure stdlib `urllib`
@@ -16,9 +16,14 @@ import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+
+from lean_faith import __version__
+
+_OPENCODE_GO_BASE = "https://opencode.ai/inference/go/openai/v1"
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,12 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         env_keys=("DEEPSEEK_API_KEY", "LEAN_FAITH_API_KEY"),
         default_base_url="https://api.deepseek.com/v1",
     ),
+    "opencode-go": ProviderPreset(
+        name="opencode-go",
+        protocol="openai-compat",
+        env_keys=("OPENCODE_API_KEY", "LEAN_FAITH_API_KEY"),
+        default_base_url=_OPENCODE_GO_BASE,
+    ),
     "openrouter": ProviderPreset(
         name="openrouter",
         protocol="openai-compat",
@@ -88,8 +99,18 @@ def infer_provider(
 ) -> tuple[str, str]:
     """Resolve `(provider_name, normalized_model_name)` from explicit flags, model prefix, or URL."""
     clean_model = model.strip()
-    if explicit_provider and explicit_provider.strip().lower() not in ("", "auto"):
-        prov = explicit_provider.strip().lower()
+    # The Go catalogue uses upstream names such as deepseek-*. Route its exact
+    # endpoint before inferring an upstream provider or selecting the OpenAI SDK.
+    prov = (explicit_provider or "").strip().lower()
+    resolved_base = base_url or _base_url_override() or os.environ.get("OPENAI_BASE_URL")
+    if (
+        prov in ("", "auto", "openai", "openai-compat")
+        and (resolved_base or "").rstrip("/") == _OPENCODE_GO_BASE
+    ) or (
+        prov in ("", "auto") and clean_model.lower().startswith(("opencode-go/", "opencode-go:"))
+    ):
+        prov = "opencode-go"
+    if prov not in ("", "auto"):
         if prov not in PROVIDER_PRESETS:
             supported = ", ".join(sorted(PROVIDER_PRESETS))
             raise ValueError(f"Unsupported LLM provider '{prov}'. Choose from: {supported}")
@@ -110,7 +131,6 @@ def infer_provider(
     if low.startswith("deepseek-"):
         return "deepseek", clean_model
 
-    resolved_base = base_url or os.environ.get("LEAN_FAITH_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
     if resolved_base:
         low_base = resolved_base.lower()
         if "11434" in low_base or "ollama" in low_base:
@@ -153,6 +173,10 @@ def _read_dotenv_value(env_name: str) -> str | None:
     return None
 
 
+def _base_url_override() -> str | None:
+    return os.environ.get("LEAN_FAITH_BASE_URL") or _read_dotenv_value("LEAN_FAITH_BASE_URL")
+
+
 def resolve_credentials(
     provider: str,
     api_key: str | None = None,
@@ -160,6 +184,11 @@ def resolve_credentials(
 ) -> tuple[str, str]:
     """Resolve `(api_key, base_url)` for the selected provider without leaking secrets."""
     preset = PROVIDER_PRESETS[provider]
+    if provider == "opencode-go":
+        # Never forward a subscription key to a generic base URL from the environment.
+        if base_url and base_url.rstrip("/") != _OPENCODE_GO_BASE:
+            raise ValueError("opencode-go requires the official OpenCode Go endpoint")
+        base_url = _OPENCODE_GO_BASE
     resolved_key = api_key
     if not resolved_key:
         for env_name in preset.env_keys:
@@ -179,8 +208,7 @@ def resolve_credentials(
 
     resolved_base = (
         base_url
-        or os.environ.get("LEAN_FAITH_BASE_URL")
-        or _read_dotenv_value("LEAN_FAITH_BASE_URL")
+        or _base_url_override()
         or (os.environ.get("OPENAI_BASE_URL") if provider in ("openai", "openai-compat") else None)
         or preset.default_base_url
     ).rstrip("/")
@@ -236,7 +264,14 @@ def _http_post_json(
     timeout_s: float = 90.0,
 ) -> dict[str, Any]:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    req = urllib.request.Request(url, data=body, method="POST")
+    # Keep Go subscription credentials and conversation metadata on the initial request.
+    is_go = url == f"{_OPENCODE_GO_BASE}/chat/completions"
+    for name, value in headers.items():
+        if is_go and name.lower() in {"authorization", "x-opencode-session"}:
+            req.add_unredirected_header(name, value)
+        else:
+            req.add_header(name, value)
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -254,6 +289,8 @@ def _call_anthropic_json(
     base_url: str,
     timeout_s: float,
     retries: int,
+    attempt_counter: list[int] | None = None,
+    usage_acc: list[int] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
     url = f"{base_url}/messages"
     headers = {
@@ -273,7 +310,9 @@ def _call_anthropic_json(
         "messages": [{"role": "user", "content": prompt_with_json}],
     }
     last_exc: Exception | None = None
-    for attempt in range(retries):
+    for attempt in range(max(1, int(retries))):
+        if attempt_counter is not None:
+            attempt_counter[0] += 1
         try:
             data = _http_post_json(url, headers, payload, timeout_s=timeout_s)
             blocks = data.get("content") or []
@@ -283,8 +322,11 @@ def _call_anthropic_json(
                 if isinstance(b, dict) and b.get("type") == "text"
             )
             usage = data.get("usage") or {}
-            in_tok = int(usage.get("input_tokens", 0) or 0)
-            out_tok = int(usage.get("output_tokens", 0) or 0)
+            in_tok = max(0, int(usage.get("input_tokens", 0) or 0))
+            out_tok = max(0, int(usage.get("output_tokens", 0) or 0))
+            if usage_acc is not None:
+                usage_acc[0] += in_tok
+                usage_acc[1] += out_tok
             return extract_json_object(text), in_tok, out_tok
         except Exception as exc:
             last_exc = exc
@@ -302,6 +344,8 @@ def _call_gemini_json(
     base_url: str,
     timeout_s: float,
     retries: int,
+    attempt_counter: list[int] | None = None,
+    usage_acc: list[int] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
     # Pass API key strictly via header (never URL query parameter)
     url = f"{base_url}/models/{model}:generateContent"
@@ -315,7 +359,9 @@ def _call_gemini_json(
         "generationConfig": {"responseMimeType": "application/json"},
     }
     last_exc: Exception | None = None
-    for attempt in range(retries):
+    for attempt in range(max(1, int(retries))):
+        if attempt_counter is not None:
+            attempt_counter[0] += 1
         try:
             data = _http_post_json(url, headers, payload, timeout_s=timeout_s)
             cands = data.get("candidates") or []
@@ -326,10 +372,13 @@ def _call_gemini_json(
                 if isinstance(p, dict) and "text" in p and not p.get("thought")
             )
             usage = data.get("usageMetadata") or {}
-            in_tok = int(usage.get("promptTokenCount", 0) or 0)
-            out_tok = int(usage.get("candidatesTokenCount", 0) or 0) + int(
+            in_tok = max(0, int(usage.get("promptTokenCount", 0) or 0))
+            out_tok = max(0, int(usage.get("candidatesTokenCount", 0) or 0) + int(
                 usage.get("thoughtsTokenCount", 0) or 0
-            )
+            ))
+            if usage_acc is not None:
+                usage_acc[0] += in_tok
+                usage_acc[1] += out_tok
             return extract_json_object(text), in_tok, out_tok
         except Exception as exc:
             last_exc = exc
@@ -347,12 +396,18 @@ def _call_openai_compat_http_json(
     base_url: str,
     timeout_s: float,
     retries: int,
+    attempt_counter: list[int] | None = None,
+    usage_acc: list[int] | None = None,
+    session_id: str | None = None,
 ) -> tuple[dict[str, Any], int, int]:
     url = f"{base_url}/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+    if base_url == _OPENCODE_GO_BASE:
+        headers["User-Agent"] = f"lean-faith/{__version__} (Lean 4 semantic code audit)"
+        headers["x-opencode-session"] = session_id or str(uuid4())
     prompt_with_json = (
         user_prompt
         if "json" in user_prompt.lower()
@@ -362,7 +417,7 @@ def _call_openai_compat_http_json(
     is_reasoning_model = "reasoner" in model.lower() or "r1" in model.lower()
     effective_timeout = max(timeout_s, 300.0) if is_reasoning_model else timeout_s
     last_exc: Exception | None = None
-    for attempt in range(retries):
+    for attempt in range(max(1, int(retries))):
         payload: dict[str, Any] = {
             "model": model,
             "messages": [
@@ -375,8 +430,16 @@ def _call_openai_compat_http_json(
             payload["max_tokens"] = 65536
         if use_json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if attempt_counter is not None:
+            attempt_counter[0] += 1
         try:
             data = _http_post_json(url, headers, payload, timeout_s=effective_timeout)
+            usage = data.get("usage") or {}
+            in_tok = max(0, int(usage.get("prompt_tokens", 0) or 0))
+            out_tok = max(0, int(usage.get("completion_tokens", 0) or 0))
+            if usage_acc is not None:
+                usage_acc[0] += in_tok
+                usage_acc[1] += out_tok
             choices = data.get("choices") or []
             msg = choices[0].get("message") if choices else {}
             raw_content = str((msg or {}).get("content") or "").strip()
@@ -386,9 +449,6 @@ def _call_openai_compat_http_json(
                 if use_json_mode:
                     use_json_mode = False
                 raise ValueError("Model returned empty content (possible reasoning truncation)")
-            usage = data.get("usage") or {}
-            in_tok = int(usage.get("prompt_tokens", 0) or 0)
-            out_tok = int(usage.get("completion_tokens", 0) or 0)
             return extract_json_object(raw_content), in_tok, out_tok
         except Exception as exc:
             last_exc = exc
@@ -410,6 +470,8 @@ class ProviderLLMClient:
     api_key: str
     base_url: str
     openai_client: Any | None = None
+    # One conversation spans translation, judging, and any transport retries.
+    session_id: str = field(default_factory=lambda: str(uuid4()), repr=False, compare=False)
 
     @classmethod
     def create(
@@ -419,6 +481,7 @@ class ProviderLLMClient:
         api_key: str | None = None,
         base_url: str | None = None,
         timeout_s: float = 90.0,
+        max_retries: int | None = None,
     ) -> tuple[ProviderLLMClient, str]:
         resolved_provider, normalized_model = infer_provider(
             model, explicit_provider=provider, base_url=base_url
@@ -434,7 +497,7 @@ class ProviderLLMClient:
                 oa_kwargs: dict[str, Any] = {
                     "api_key": resolved_key,
                     "timeout": timeout_s,
-                    "max_retries": 3,
+                    "max_retries": 3 if max_retries is None else max(0, int(max_retries)),
                 }
                 if resolved_base != PROVIDER_PRESETS["openai"].default_base_url:
                     oa_kwargs["base_url"] = resolved_base
@@ -460,8 +523,16 @@ def call_provider_json(
     retries: int = 3,
     timeout_s: float = 90.0,
     reasoning_effort: str | None = None,
+    *,
+    transport_mode: str = "auto",
+    attempt_counter: list[int] | None = None,
+    usage_acc: list[int] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
-    """Dispatch a structured JSON LLM call through any configured provider."""
+    """Dispatch a structured JSON LLM call through any configured provider.
+
+    ``retries`` bounds the total number of actual transport requests attempted
+    (including any Responses API -> Chat Completions fallback).
+    """
     if isinstance(client, ProviderLLMClient):
         proto = PROVIDER_PRESETS[client.provider].protocol
         if proto == "anthropic":
@@ -473,6 +544,8 @@ def call_provider_json(
                 base_url=client.base_url,
                 timeout_s=timeout_s,
                 retries=retries,
+                attempt_counter=attempt_counter,
+                usage_acc=usage_acc,
             )
         if proto == "gemini":
             return _call_gemini_json(
@@ -483,6 +556,8 @@ def call_provider_json(
                 base_url=client.base_url,
                 timeout_s=timeout_s,
                 retries=retries,
+                attempt_counter=attempt_counter,
+                usage_acc=usage_acc,
             )
         if proto == "openai-compat" or client.openai_client is None:
             return _call_openai_compat_http_json(
@@ -493,24 +568,44 @@ def call_provider_json(
                 base_url=client.base_url,
                 timeout_s=timeout_s,
                 retries=retries,
+                attempt_counter=attempt_counter,
+                usage_acc=usage_acc,
+                session_id=client.session_id,
             )
         sdk_client = client.openai_client
     else:
         sdk_client = client
 
-    # Native OpenAI SDK path (Responses API with Chat Completions fallback)
+    # Native OpenAI SDK path: share a single request budget across Responses API & Chat fallback.
     responses_input = (
         user_prompt
         if "json" in user_prompt.lower()
         else f"{user_prompt}\n\nReturn your answer as strict JSON."
     )
-    use_responses = hasattr(sdk_client, "responses") and not os.environ.get(
+    has_responses = hasattr(sdk_client, "responses") and not os.environ.get(
         "LEAN_FAITH_USE_CHAT_API"
     )
+    has_chat = hasattr(sdk_client, "chat")
+    if transport_mode == "responses":
+        try_order = ["responses"]
+    elif transport_mode == "chat":
+        try_order = ["chat"]
+    elif has_responses and has_chat:
+        try_order = ["responses", "chat"]
+    elif has_responses:
+        try_order = ["responses"]
+    else:
+        try_order = ["chat"]
+
+    budget = max(1, int(retries))
     last_exc: Exception | None = None
-    for attempt in range(retries):
-        if use_responses:
-            try:
+    prev_mode: str | None = None
+    for attempt in range(budget):
+        mode = try_order[min(attempt, len(try_order) - 1)]
+        if attempt_counter is not None:
+            attempt_counter[0] += 1
+        try:
+            if mode == "responses":
                 req_kwargs: dict[str, Any] = {
                     "model": model,
                     "instructions": system_prompt,
@@ -522,30 +617,35 @@ def call_provider_json(
                 resp = sdk_client.responses.create(**req_kwargs)
                 raw_text = resp.output_text
                 usage = getattr(resp, "usage", None)
-                in_tok = int(getattr(usage, "input_tokens", 0) or 0)
-                out_tok = int(getattr(usage, "output_tokens", 0) or 0)
-                return extract_json_object(raw_text), in_tok, out_tok
-            except Exception as exc:
-                last_exc = exc
-
-        try:
-            resp = sdk_client.chat.completions.create(
-                model=model,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": responses_input},
-                ],
-            )
-            raw_text = resp.choices[0].message.content or "{}"
-            usage = getattr(resp, "usage", None)
-            in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
-            out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+                in_tok = max(0, int(getattr(usage, "input_tokens", 0) or 0))
+                out_tok = max(0, int(getattr(usage, "output_tokens", 0) or 0))
+            else:
+                resp = sdk_client.chat.completions.create(
+                    model=model,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": responses_input},
+                    ],
+                )
+                raw_text = resp.choices[0].message.content or "{}"
+                usage = getattr(resp, "usage", None)
+                in_tok = max(0, int(getattr(usage, "prompt_tokens", 0) or 0))
+                out_tok = max(0, int(getattr(usage, "completion_tokens", 0) or 0))
+            if usage_acc is not None:
+                usage_acc[0] += in_tok
+                usage_acc[1] += out_tok
             return extract_json_object(raw_text), in_tok, out_tok
         except Exception as exc:
             last_exc = exc
-            if attempt + 1 < retries:
+            if attempt + 1 < budget:
+                next_mode = try_order[min(attempt + 1, len(try_order) - 1)]
+                if prev_mode is None and next_mode != mode:
+                    # Immediate fallback from Responses API to Chat Completions without backoff sleep.
+                    prev_mode = mode
+                    continue
                 time.sleep(2.0 * (attempt + 1))
+            prev_mode = mode
 
     assert last_exc is not None
     raise last_exc

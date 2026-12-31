@@ -87,13 +87,18 @@ def test_batched_diff_equiv_runs_single_lean_invocation_for_multiple_decls(tmp_p
     )
     by_name = {r.decl_name: r for r in rep.results}
     assert by_name["eq_rewritten"].diff_equivalence.relation == "EQUIVALENT"
-    assert by_name["weakened_thm"].diff_equivalence.relation == "WEAKER"
-    assert by_name["strengthened_thm"].diff_equivalence.relation == "STRONGER"
-    assert by_name["swapped_unrelated"].diff_equivalence.relation == "SEPARATED"
+    assert by_name["weakened_thm"].diff_equivalence.relation == "INCOMPARABLE"
+    assert by_name["weakened_thm"].diff_equivalence.structural_risk is True
+    assert by_name["weakened_thm"].diff_equivalence.separated_proved is False
+    assert by_name["strengthened_thm"].diff_equivalence.relation == "INCOMPARABLE"
+    assert by_name["strengthened_thm"].diff_equivalence.forward_proved is True
+    assert by_name["strengthened_thm"].diff_equivalence.structural_risk is True
+    assert by_name["swapped_unrelated"].diff_equivalence.relation == "INCOMPARABLE"
+    assert by_name["swapped_unrelated"].diff_equivalence.structural_risk is True
     assert "LSG207" not in {x.rule_id for x in by_name["eq_rewritten"].findings}
-    assert "LSG207" not in {x.rule_id for x in by_name["strengthened_thm"].findings}
-    assert "LSG207" in {x.rule_id for x in by_name["weakened_thm"].findings}
-    assert "LSG207" in {x.rule_id for x in by_name["swapped_unrelated"].findings}
+    assert any(x.rule_id == "LSG207" and not x.machine_verified for x in by_name["strengthened_thm"].findings)
+    assert any(x.rule_id == "LSG207" and not x.machine_verified for x in by_name["weakened_thm"].findings)
+    assert any(x.rule_id == "LSG207" and not x.machine_verified for x in by_name["swapped_unrelated"].findings)
 
 
 @pytest.mark.skipif(
@@ -154,8 +159,11 @@ def test_universe_poly_binder_reorder_and_typeclass_strengthening_pr529_pattern(
     assert by_name["reorder_thm"].diff_equivalence.relation == "EQUIVALENT", (
         f"Expected EQUIVALENT for binder reorder, got: {by_name['reorder_thm'].diff_equivalence}"
     )
-    assert by_name["strengthen_tc"].diff_equivalence.relation == "STRONGER", (
-        f"Expected STRONGER for PartialOrder->Preorder, got: {by_name['strengthen_tc'].diff_equivalence}"
+    assert by_name["strengthen_tc"].diff_equivalence.relation == "INCOMPARABLE", (
+        f"Expected INCOMPARABLE structural risk without _sep, got: {by_name['strengthen_tc'].diff_equivalence}"
     )
+    assert by_name["strengthen_tc"].diff_equivalence.forward_proved is True
+    assert by_name["strengthen_tc"].diff_equivalence.separated_proved is False
+    assert by_name["strengthen_tc"].diff_equivalence.structural_risk is True
     assert not [x for x in by_name["reorder_thm"].findings if x.rule_id == "LSG207"]
-    assert not [x for x in by_name["strengthen_tc"].findings if x.rule_id == "LSG207"]
+    assert any(x.rule_id == "LSG207" and not x.machine_verified for x in by_name["strengthen_tc"].findings)

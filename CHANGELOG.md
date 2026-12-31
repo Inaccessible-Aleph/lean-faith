@@ -2,6 +2,20 @@
 
 All notable changes to `lean-faith` are documented in this file.
 
+## [1.2.0] - 2026-12-31
+
+Version `1.2.0` introduces Audit Protocol `2.0` and keeps the default v1 output compatible. See the [migration guide](docs/audit-v2-migration.md) for CLI and MCP changes, verification results, and comparisons with the `bf8f641` baseline.
+
+### Added & Changed
+- Windows MCP diff audits now run Git with a separate standard input so an open client connection cannot block repository discovery.
+- Added the `opencode-go` provider with subscription key lookup, client identification, and stable session headers for translation, judging, and retries.
+- **Unified Audit Protocol `2.0` & Single Decision Point (`audit_result.py`, `audit_policy.py`, `report_compat.py`)**: Added canonical `AuditReportV2` with `TargetResolution`, `TargetRef`, `CheckRun`, `Evidence`, `ProofReceipt`, `FindingV2`, `Policy`, and `Decision`. CLI, Markdown, SARIF, HTML, Blueprint, MCP, coverage, and benchmarks consume the same decision. Default output remains compatible `v1`; explicit `--format v2` selects Protocol `2.0`.
+- **Target-Bound Negation Verification (`LSG301`) & Strict Diff Classification (`LSG207`)**: Refutations must prove `¬P` against the exact target declaration/member with foundational-only axioms (`propext`, `Classical.choice`, `Quot.sound`) and live replay. Unrelated examples, `sorryAx`, cycles, and stale snapshots are rejected. Diff equivalence separates `forward` (`Head → Base`), `backward` (`Base → Head`), and independent `separation` (`¬(Head ↔ Base)`); structural risk never fabricates `separated_proved`.
+- **Cache Replay & Retention Hardening (`cache.py`, `llm_auditor.py`, `joint_roots.py`)**: Default retention is `digest_only` (no raw model prompts/outputs persisted). Explicit `replay_allowed` replays validated model artifacts with zero new model calls/tokens while re-running proof verification live on every hit. Stage response validation enforces strict majority voting, shared retry budget, and abstention (`UNDECIDABLE` / `LSG304`) vs invalid-response errors.
+- **Unified Target Resolution, Git Diff Scope & Scoped `autoImplicit` (`target_resolution.py`, `git_diff.py`, `Extract.lean`)**: Exact qualified-name matching across files, directories, joint roots, spec resolver, dep slicer, external gates, coverage, and benchmarks. Git diff uses `merge-base`, NUL-delimited `--name-status -z`, snapshot verification, and config-only `LSG017` checks. `LSG016` tracks command-local `set_option autoImplicit` scope.
+- **Reproducible Benchmarks & Resume (`bench_manifest.py`, `bench_checkpoint.py`, `bench_metrics.py`)**: External benchmark `auto` defaults offline to `kernel`; pass `--llm` explicitly to enable model calls. Frozen manifests, content-bound checkpoint keys, atomic append-only attempt logs, explicit retry isolation, five mutually exclusive canonical states (`error`, `fallback`, `incomplete`, `abstain`, `scored`), and paired project-bootstrap comparisons.
+- **CI, Release Verification & Historical Reconciliation (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `README.md`, `docs/audit-v2-migration.md`)**: Preserved Ubuntu/Windows CI matrix, added pinned `leanprover/lean4:v4.38.0-rc2` compatibility job with offline stubs, upgraded `verify-wheel` to test bundled `Extract.lean`, 6 MCP tools, 26 seed cases, CLI exit codes (`0`/`1`/`2`), and SARIF 2.1.0 from an empty isolated directory, and withdrew unbacked round-2 `cslib` comparative claims pending paired reproducible artifacts.
+
 ## [1.1.9] - 2026-12-28
 
 ### Real-World Mathlib 4 Verification & P0/P1 Fixes (456 Files, 6,686 Declarations)

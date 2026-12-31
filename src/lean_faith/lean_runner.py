@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib import resources
 from pathlib import Path
@@ -625,12 +625,12 @@ def is_plausible_available(lake_root_str: str | None) -> bool:
 
 
 def file_cache_key(file_path: Path) -> str:
-    """Return a content-addressed key `(path|mtime_ns|size|sha256[:16])` for in-RAM worker `fileEnvCache`."""
+    """Return a content-addressed key `(path|mtime_ns|size|sha256)` for in-RAM worker `fileEnvCache`."""
     resolved = file_path.resolve()
     try:
         raw = resolved.read_bytes()
         st = resolved.stat()
-        digest = hashlib.sha256(raw).hexdigest()[:16]
+        digest = hashlib.sha256(raw).hexdigest()
         return f"{resolved}|{st.st_mtime_ns}|{st.st_size}|{digest}"
     except OSError:
         return ""
@@ -1476,3 +1476,362 @@ def run_lean_snippet(
         if tmp_path is not None and tmp_path.exists():
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
+
+
+@dataclass
+class VerifyNegationResult:
+    ok: bool
+    status: str  # "verified" | "rejected" | "incomplete" | "error"
+    reason_code: str = ""
+    detail: str = ""
+    lean_version: str = ""
+    target_full_name: str = ""
+    target_universes: list[str] = field(default_factory=list)
+    candidate_name: str = ""
+    candidate_universes: list[str] = field(default_factory=list)
+    target_type_pretty: str = ""
+    goal_pretty: str = ""
+    candidate_type_pretty: str = ""
+    target_type_raw: str = ""
+    goal_type_raw: str = ""
+    candidate_type_raw: str = ""
+    imports: list[str] = field(default_factory=list)
+    axioms: list[str] | None = None
+    axioms_complete: bool = False
+    defeq: bool = False
+    closed: bool = False
+    acyclic: bool = False
+    replay_ok: bool = False
+    uses_forbidden_decl: bool = False
+    has_skip_kernel_tc: bool = False
+    meta_exec_blocked: list[str] = field(default_factory=list)
+    tcb_signals: list[str] = field(default_factory=list)
+    target_deps: list[str] = field(default_factory=list)
+    candidate_deps: list[str] = field(default_factory=list)
+    witness_check_status: str = ""
+    witness_check_detail: str = ""
+    loaded_source_digest: str = ""
+    loaded_source_len: int = 0
+    execution_source: str = "live"
+    elapsed_ms: int = 0
+    timed_out: bool = False
+    cache_hit: bool = False
+    stdout: str = ""
+    stderr: str = ""
+
+
+_REQUIRED_VERIFY_BOOL_FIELDS = (
+    "ok",
+    "defeq",
+    "closed",
+    "acyclic",
+    "axiomsComplete",
+    "replayOk",
+    "usesForbiddenDecl",
+    "hasSkipKernelTC",
+)
+
+
+def _extract_verify_json_payload(stdout: str) -> dict | None:
+    """Find the last JSON object emitted by Extract.lean verify-negation mode."""
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                data = json.loads(ln)
+                if isinstance(data, dict) and "status" in data and "ok" in data:
+                    return data
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def _is_str_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
+def _parse_verify_negation_payload(
+    payload: dict,
+    *,
+    execution_source: str,
+    elapsed_ms: int,
+) -> VerifyNegationResult:
+    """Strictly parse and validate a verify_negation response (fail closed on corrupt readback)."""
+    status = payload.get("status")
+    if status not in ("verified", "rejected", "incomplete", "error"):
+        return VerifyNegationResult(
+            ok=False,
+            status="incomplete",
+            reason_code="readback_corrupt",
+            detail=f"Invalid verify_negation status: {status!r}",
+            execution_source=execution_source,
+            elapsed_ms=elapsed_ms,
+        )
+
+    for key in _REQUIRED_VERIFY_BOOL_FIELDS:
+        if key not in payload or not isinstance(payload.get(key), bool):
+            return VerifyNegationResult(
+                ok=False,
+                status="incomplete",
+                reason_code="readback_corrupt",
+                detail=f"Missing or non-boolean verify_negation field: {key!r}",
+                lean_version=str(payload.get("leanVersion") or ""),
+                target_full_name=str(payload.get("targetFullName") or ""),
+                execution_source=execution_source,
+                elapsed_ms=elapsed_ms,
+            )
+
+    raw_axioms = payload.get("axioms")
+    if not _is_str_list(raw_axioms):
+        return VerifyNegationResult(
+            ok=False,
+            status="incomplete",
+            reason_code="axiom_readback_missing",
+            detail="Missing or invalid axioms list in verify_negation response.",
+            lean_version=str(payload.get("leanVersion") or ""),
+            target_full_name=str(payload.get("targetFullName") or ""),
+            execution_source=execution_source,
+            elapsed_ms=elapsed_ms,
+        )
+
+    for list_key in ("targetUniverses", "candidateUniverses", "imports", "metaExecBlocked", "tcbSignals", "targetDeps", "candidateDeps"):
+        val = payload.get(list_key)
+        if val is not None and not _is_str_list(val):
+            return VerifyNegationResult(
+                ok=False,
+                status="incomplete",
+                reason_code="readback_corrupt",
+                detail=f"Invalid list field in verify_negation response: {list_key!r}",
+                lean_version=str(payload.get("leanVersion") or ""),
+                target_full_name=str(payload.get("targetFullName") or ""),
+                execution_source=execution_source,
+                elapsed_ms=elapsed_ms,
+            )
+
+    return VerifyNegationResult(
+        ok=payload["ok"],
+        status=status,
+        reason_code=str(payload.get("reasonCode") or ""),
+        detail=str(payload.get("detail") or ""),
+        lean_version=str(payload.get("leanVersion") or ""),
+        target_full_name=str(payload.get("targetFullName") or ""),
+        target_universes=list(payload.get("targetUniverses") or []),
+        candidate_name=str(payload.get("candidateName") or ""),
+        candidate_universes=list(payload.get("candidateUniverses") or []),
+        target_type_pretty=str(payload.get("targetTypePretty") or ""),
+        goal_pretty=str(payload.get("goalPretty") or ""),
+        candidate_type_pretty=str(payload.get("candidateTypePretty") or ""),
+        target_type_raw=str(payload.get("targetTypeRaw") or ""),
+        goal_type_raw=str(payload.get("goalTypeRaw") or ""),
+        candidate_type_raw=str(payload.get("candidateTypeRaw") or ""),
+        imports=list(payload.get("imports") or []),
+        axioms=list(raw_axioms),
+        axioms_complete=payload["axiomsComplete"],
+        defeq=payload["defeq"],
+        closed=payload["closed"],
+        acyclic=payload["acyclic"],
+        replay_ok=payload["replayOk"],
+        uses_forbidden_decl=payload["usesForbiddenDecl"],
+        has_skip_kernel_tc=payload["hasSkipKernelTC"],
+        meta_exec_blocked=list(payload.get("metaExecBlocked") or []),
+        tcb_signals=list(payload.get("tcbSignals") or []),
+        target_deps=list(payload.get("targetDeps") or []),
+        candidate_deps=list(payload.get("candidateDeps") or []),
+        witness_check_status=str(payload.get("witnessCheckStatus") or ""),
+        witness_check_detail=str(payload.get("witnessCheckDetail") or ""),
+        loaded_source_digest=str(payload.get("loadedSourceDigest") or ""),
+        loaded_source_len=(
+            payload["loadedSourceLen"]
+            if isinstance(payload.get("loadedSourceLen"), int)
+            and not isinstance(payload.get("loadedSourceLen"), bool)
+            else 0
+        ),
+        execution_source=execution_source,
+        elapsed_ms=elapsed_ms,
+        timed_out=False,
+        cache_hit=bool(payload.get("cacheHit", False)),
+        stdout=str(payload.get("stdout") or ""),
+        stderr=str(payload.get("stderr") or ""),
+    )
+
+
+def _verify_loaded_source_receipt(
+    parsed: VerifyNegationResult,
+    expected_digest: str,
+    expected_len: int,
+) -> VerifyNegationResult:
+    if parsed.loaded_source_digest != expected_digest or parsed.loaded_source_len != expected_len:
+        return VerifyNegationResult(
+            ok=False,
+            status="incomplete",
+            reason_code="loaded_source_mismatch",
+            detail=(
+                f"Lean loaded source receipt mismatch: got digest={parsed.loaded_source_digest!r} "
+                f"len={parsed.loaded_source_len}, expected digest={expected_digest!r} len={expected_len}."
+            ),
+            lean_version=parsed.lean_version,
+            target_full_name=parsed.target_full_name,
+            execution_source=parsed.execution_source,
+            elapsed_ms=parsed.elapsed_ms,
+            cache_hit=parsed.cache_hit,
+        )
+    return parsed
+
+
+def verify_negation_in_lean(
+    file_path: Path,
+    target_name: str,
+    code: str,
+    *,
+    candidate_name: str | None = None,
+    witness_check_name: str | None = None,
+    lake_root: Path | None = None,
+    timeout_s: float = 15.0,
+    allow_meta_exec: bool = False,
+    use_worker: bool | None = None,
+    source_bytes: bytes | None = None,
+    expected_source_digest: str | None = None,
+) -> VerifyNegationResult:
+    """Verify a candidate negation proof directly against the target declaration in Extract.lean.
+
+    Both persistent worker mode (`op="verify_negation"`) and non-worker subprocess fallback
+    (`--mode verify-negation --request <json>`) elaborate the exact immutable `sourceContent`
+    bytes, key worker caches by full SHA-256 digest, and verify the echoed loaded-source receipt.
+    """
+    target = file_path.resolve()
+    eff_lake_root = lake_root.resolve() if lake_root is not None else find_lake_root(target)
+    eff_use_worker = worker_enabled() if use_worker is None else use_worker
+
+    try:
+        raw_bytes = source_bytes if source_bytes is not None else target.read_bytes()
+    except OSError as exc:
+        return VerifyNegationResult(
+            ok=False,
+            status="incomplete",
+            reason_code="source_read_error",
+            detail=f"Could not read source file bytes: {exc}",
+            execution_source="live" if eff_use_worker else "fallback",
+        )
+    loaded_digest = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
+    loaded_len = len(raw_bytes)
+    if expected_source_digest is not None and loaded_digest != expected_source_digest:
+        return VerifyNegationResult(
+            ok=False,
+            status="incomplete",
+            reason_code="source_snapshot_mismatch",
+            detail=(
+                f"Source bytes digest {loaded_digest!r} does not match expected "
+                f"snapshot digest {expected_source_digest!r}."
+            ),
+            execution_source="live" if eff_use_worker else "fallback",
+        )
+    try:
+        source_content = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return VerifyNegationResult(
+            ok=False,
+            status="incomplete",
+            reason_code="source_decode_error",
+            detail=f"Source file is not valid UTF-8: {exc}",
+            execution_source="live" if eff_use_worker else "fallback",
+        )
+
+    req_body: dict[str, object] = {
+        "file": str(target),
+        "target": target_name,
+        "code": code,
+        "allowMetaExec": bool(allow_meta_exec),
+        "sourceContent": source_content,
+        "expectedSourceDigest": loaded_digest,
+    }
+    if candidate_name:
+        req_body["candidateName"] = candidate_name
+    if witness_check_name:
+        req_body["witnessCheckName"] = witness_check_name
+
+    if eff_use_worker:
+        fkey = f"{target}|{loaded_digest}"
+        aff_key = f"{fkey}|meta={1 if allow_meta_exec else 0}"
+        wire_req = {"op": "verify_negation", "fileKey": fkey, **req_body}
+        with _checkout_worker(eff_lake_root, affinity_key=aff_key) as w:
+            resp, elapsed_ms, timed_out = w.request(wire_req, timeout_s=timeout_s)
+            if not timed_out and resp is not None and "status" in resp:
+                if resp.get("hasSkipKernelTC") or resp.get("metaExecBlocked"):
+                    w.shutdown()
+                elif (
+                    resp.get("loadedSourceDigest") == loaded_digest
+                    and resp.get("loadedSourceLen") == loaded_len
+                ):
+                    _record_file_affinity([aff_key], w)
+        if timed_out:
+            return VerifyNegationResult(
+                ok=False,
+                status="incomplete",
+                reason_code="timeout",
+                detail=f"verify_negation timed out after {timeout_s}s",
+                execution_source="live",
+                elapsed_ms=elapsed_ms,
+                timed_out=True,
+            )
+        if resp is not None and "status" in resp:
+            parsed = _parse_verify_negation_payload(
+                resp,
+                execution_source="live",
+                elapsed_ms=elapsed_ms,
+            )
+            return _verify_loaded_source_receipt(parsed, loaded_digest, loaded_len)
+        # Worker unavailable / crashed / corrupt frame -> fall through to subprocess fallback.
+
+    req_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".json",
+            prefix="lean_faith_verify_",
+            encoding="utf-8",
+            delete=False,
+        ) as fh:
+            json.dump(req_body, fh, ensure_ascii=False)
+            req_path = Path(fh.name)
+        res = _run_extract_probe(
+            ["--mode", "verify-negation", "--request", str(req_path)],
+            cwd=target.parent,
+            lake_root=eff_lake_root,
+            timeout_s=timeout_s,
+        )
+    finally:
+        if req_path is not None and req_path.exists():
+            with contextlib.suppress(OSError):
+                req_path.unlink()
+
+    if res.timed_out:
+        return VerifyNegationResult(
+            ok=False,
+            status="incomplete",
+            reason_code="timeout",
+            detail=f"verify_negation timed out after {timeout_s}s",
+            execution_source="fallback",
+            elapsed_ms=res.elapsed_ms,
+            timed_out=True,
+            stdout=res.stdout,
+            stderr=res.stderr,
+        )
+    payload = _extract_verify_json_payload(res.stdout)
+    if payload is None:
+        excerpt = (res.stderr or res.stdout).strip()[:600]
+        return VerifyNegationResult(
+            ok=False,
+            status="incomplete",
+            reason_code="readback_corrupt",
+            detail=f"verify_negation produced no valid JSON payload (exit {res.returncode}): {excerpt}",
+            execution_source="fallback",
+            elapsed_ms=res.elapsed_ms,
+            stdout=res.stdout,
+            stderr=res.stderr,
+        )
+    parsed = _parse_verify_negation_payload(
+        payload,
+        execution_source="fallback",
+        elapsed_ms=res.elapsed_ms,
+    )
+    return _verify_loaded_source_receipt(parsed, loaded_digest, loaded_len)

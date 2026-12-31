@@ -26,6 +26,15 @@ jobs:
 
     runs-on: ${{ matrix.os }}
 
+    env:
+      # Default CI runs strictly offline with local model stubs; never pass paid API keys.
+      OPENAI_API_KEY: ""
+      DEEPSEEK_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      GEMINI_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+      OPENCODE_API_KEY: ""
+
     steps:
       - uses: actions/checkout@v7
 
@@ -58,13 +67,73 @@ jobs:
           lake --version
 
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --frozen --extra dev
 
       - name: Lint with ruff
-        run: uv run ruff check src tests benchmarks
+        run: uv run --frozen ruff check src tests benchmarks
 
-      - name: Run pytest (unit + Lean 4 integration)
-        run: uv run pytest -v
+      - name: Run pytest (unit + Lean 4 integration, offline stubs only)
+        run: uv run --frozen pytest -ra
+
+  lean-438-compat:
+    name: Compatibility check (Lean 4.38.0-rc2)
+    runs-on: ubuntu-latest
+
+    env:
+      # Pin Lean 4.38.0-rc2 compatibility job to offline local stubs only.
+      ELAN_TOOLCHAIN: "leanprover/lean4:v4.38.0-rc2"
+      OPENAI_API_KEY: ""
+      DEEPSEEK_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      GEMINI_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+      OPENCODE_API_KEY: ""
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Cache elan toolchain
+        uses: actions/cache@v6
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-leanprover/lean4:v4.38.0-rc2
+
+      - name: Install elan & Lean 4.38.0-rc2
+        shell: bash
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          fi
+          export PATH="$HOME/.elan/bin:$PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          elan toolchain install "leanprover/lean4:v4.38.0-rc2"
+          lean --version
+          lake --version
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Lint with ruff
+        run: uv run --frozen ruff check src tests benchmarks
+
+      - name: Run Lean 4.38.0-rc2 compatibility suite (offline stubs only)
+        run: |
+          uv run --frozen pytest -ra \
+            tests/test_release_contract.py \
+            tests/test_lean4_integration.py \
+            tests/test_stage1_mcp_and_bench.py \
+            tests/test_stage6_cslib_convergence.py \
+            tests/test_witness_binding.py \
+            tests/test_autoimplicit_scope.py \
+            tests/test_task4_autoimplicit.py \
+            tests/test_diff_scope.py \
+            tests/test_judgement_evidence.py \
+            tests/test_report_parity.py
 
   action-smoke:
     name: Smoke-test composite action.yml
@@ -96,15 +165,19 @@ jobs:
           no-llm: "true"
           post-pr-comment: "false"
           fail-on: warn
+          format: v2
+          json-output: action-smoke-clean-v2.json
           sarif-output: action-smoke-clean.sarif
           markdown-output: action-smoke-clean.md
 
       - name: Verify clean action outputs
         shell: bash
         run: |
+          test -s action-smoke-clean-v2.json
           test -s action-smoke-clean.sarif
           test -s action-smoke-clean.md
           grep -q "PASS" action-smoke-clean.md
+          python3 -c 'import json; d=json.load(open("action-smoke-clean-v2.json", encoding="utf-8")); assert d["schema_version"] == "2.0" and d["decision"]["exit_code"] == 0'
 
       - name: Run composite action on vacuous theorem (expects non-zero exit)
         id: vac_check

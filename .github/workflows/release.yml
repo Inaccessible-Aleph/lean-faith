@@ -40,6 +40,14 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      # Offline verification only: never inject paid LLM credentials.
+      OPENAI_API_KEY: ""
+      DEEPSEEK_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      GEMINI_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+      OPENCODE_API_KEY: ""
     steps:
       - uses: actions/checkout@v7
 
@@ -72,24 +80,275 @@ jobs:
           name: dist
           path: /tmp/dist
 
-      - name: Install wheel into clean isolated venv & verify bundled Extract.lean + seed suite
+      - name: Install wheel into clean isolated venv & verify bundled Extract.lean, 6 MCP tools, 26 seed cases, D3 summary, exit codes, and SARIF
         shell: bash
         run: |
+          set -euo pipefail
+          WORKTREE="$(pwd)"
+          ISOLATED="/tmp/lean-faith-isolated-check"
+          rm -rf /tmp/verify-venv "$ISOLATED"
+          mkdir -p "$ISOLATED"
           uv venv /tmp/verify-venv --python 3.12
           uv pip install --python /tmp/verify-venv/bin/python /tmp/dist/lean_faith-*.whl
-          # Copy seed fixtures outside repo so `src/` cannot be accidentally imported
-          cp -r benchmarks/seed_cases /tmp/seed_cases
-          cd /tmp
+          # Run strictly from an empty isolated directory without copying src/ or benchmarks/seed_cases/.
+          cd "$ISOLATED"
           /tmp/verify-venv/bin/lean-faith version
-          # Verify bundled Extract.lean inside installed wheel works end-to-end
-          /tmp/verify-venv/bin/lean-faith audit /tmp/seed_cases/01_vacuous_contradictory_bounds.lean --no-llm --fail-on critical && exit 1 || true
-          /tmp/verify-venv/bin/lean-faith audit /tmp/seed_cases/13_aligned_negation_theorem.lean --no-llm --fail-on warn
-          # Run full 26-case offline seed benchmark from installed wheel
-          mkdir -p /tmp/bench_check/benchmarks
-          cp -r /tmp/seed_cases /tmp/bench_check/benchmarks/seed_cases
-          cd /tmp/bench_check
-          /tmp/verify-venv/bin/lean-faith bench --dataset seed --out /tmp/seed_verify.json
-          /tmp/verify-venv/bin/python -c "import json; m=json.load(open('/tmp/seed_verify.json'))['metrics']; print(m); assert m['total']==26 and m['tp']==16 and m['tn']==10 and m['fp']==0 and m['fn']==0 and m['errors']==0"
+          /tmp/verify-venv/bin/python -I - "$WORKTREE" "$ISOLATED" << 'PYEOF'
+          import json
+          import ntpath
+          import os
+          import pathlib
+          import posixpath
+          import subprocess
+          import sys
+          from importlib import resources
+
+          # BEGIN_VENV_CLI_RESOLVER
+          def resolve_venv_cli(
+              venv_prefix: str | os.PathLike[str],
+              executable: str | os.PathLike[str],
+              *,
+              exists_fn=os.path.isfile,
+              is_windows: bool | None = None,
+          ) -> str:
+              """Locate `lean-faith` inside the active venv without dereferencing Python symlinks."""
+              win = (sys.platform == "win32") if is_windows is None else is_windows
+              pathmod = ntpath if win else posixpath
+              raw_prefix = str(venv_prefix)
+              raw_exec = str(executable)
+              if os.name == ("nt" if win else "posix"):
+                  raw_prefix = pathmod.abspath(raw_prefix)
+                  raw_exec = pathmod.abspath(raw_exec)
+              norm_prefix = pathmod.normpath(raw_prefix)
+              exec_parent = pathmod.dirname(pathmod.normpath(raw_exec))
+
+              def _inside_venv(candidate: str) -> bool:
+                  try:
+                      return pathmod.commonpath([norm_prefix, candidate]) == norm_prefix
+                  except ValueError:
+                      return False
+
+              # Prefer the venv's own bin/ (POSIX) or Scripts/ (Windows) derived from sys.prefix,
+              # then the un-resolved executable directory only if it stays inside venv_prefix.
+              sub_order = ("Scripts", "bin") if win else ("bin", "Scripts")
+              candidate_dirs: list[str] = []
+              for d in (*(pathmod.join(norm_prefix, sub) for sub in sub_order), exec_parent):
+                  if _inside_venv(d) and d not in candidate_dirs:
+                      candidate_dirs.append(d)
+
+              cli_names = ("lean-faith.exe", "lean-faith") if win else ("lean-faith", "lean-faith.exe")
+              for d in candidate_dirs:
+                  for name in cli_names:
+                      cand = pathmod.join(d, name)
+                      if _inside_venv(cand) and exists_fn(cand):
+                          return cand
+              raise FileNotFoundError(
+                  f"lean-faith console script not found inside venv {norm_prefix!r} "
+                  f"(checked: {candidate_dirs})"
+              )
+          # END_VENV_CLI_RESOLVER
+
+          # BEGIN_SEED_PAYLOAD_ASSERT
+          def assert_isolated_seed_payload(payload: dict) -> None:
+              """Verify D3 canonical main_table eligibility, 26-case counts, zero model calls, and legacy projection."""
+              assert payload.get("protocol_version") == "2.0", payload.get("protocol_version")
+              cs = payload["canonical_summary"]
+              assert cs["summary_allowed"] is True, cs.get("rejection_reasons")
+              assert cs["is_preview"] is False, cs
+              assert cs["rejection_reasons"] == [], cs["rejection_reasons"]
+
+              mt = cs["main_table"]
+              assert mt["n"] == 26, mt
+              assert mt["state_counts"] == {
+                  "fallback": 0,
+                  "incomplete": 0,
+                  "abstain": 0,
+                  "scored": 26,
+                  "error": 0,
+              }, mt["state_counts"]
+              assert mt["state_sum_ok"] is True, mt
+              assert mt["scored"] == 26, mt
+              assert mt["confusion_matrix"] == {"tp": 16, "fp": 0, "tn": 10, "fn": 0}, mt["confusion_matrix"]
+              assert mt["confusion_sum_ok"] is True, mt
+
+              usage = mt["usage"]
+              assert usage["model_calls"] == 0, usage
+              assert usage["total_new_tokens"] == 0, usage
+              assert usage["new_input"] == 0 and usage["new_output"] == 0, usage
+
+              # Preserve legacy compatibility projection checks.
+              m = payload["metrics"]
+              assert (
+                  m["total"] == 26
+                  and m["tp"] == 16
+                  and m["tn"] == 10
+                  and m["fp"] == 0
+                  and m["fn"] == 0
+                  and m["errors"] == 0
+              ), m
+              assert m["total_tokens"] == 0, m
+          # END_SEED_PAYLOAD_ASSERT
+
+          # BEGIN_VENV_PATH_ASSERT
+          def assert_isolated_venv_paths(
+              venv_prefix: str | os.PathLike[str],
+              worktree: str | os.PathLike[str],
+              *,
+              cli: str | os.PathLike[str],
+              pkg_path: str | os.PathLike[str],
+              extract_path: str | os.PathLike[str],
+              seed_dir: str | os.PathLike[str],
+              venv_resolved: str | os.PathLike[str] | None = None,
+              is_windows: bool | None = None,
+          ) -> None:
+              """Ensure CLI, package, Extract.lean, and _seed_cases all live inside the venv and outside worktree."""
+              win = (sys.platform == "win32") if is_windows is None else is_windows
+              pathmod = ntpath if win else posixpath
+
+              def _norm(p: str | os.PathLike[str]) -> str:
+                  raw = str(p)
+                  if os.name == ("nt" if win else "posix"):
+                      raw = pathmod.abspath(raw)
+                  normed = pathmod.normpath(raw)
+                  return normed.lower() if win else normed
+
+              def _within(root: str, target: str) -> bool:
+                  try:
+                      return pathmod.commonpath([root, target]) == root
+                  except ValueError:
+                      return False
+
+              venv_norm = _norm(venv_prefix)
+              venv_res_norm = _norm(venv_prefix if venv_resolved is None else venv_resolved)
+              worktree_norm = _norm(worktree)
+
+              cli_norm = _norm(cli)
+              assert _within(venv_norm, cli_norm), f"CLI script is outside venv {venv_prefix}: {cli}"
+              assert not _within(worktree_norm, cli_norm), f"CLI script is inside worktree {worktree}: {cli}"
+
+              for label, target in (
+                  ("package", pkg_path),
+                  ("Extract.lean", extract_path),
+                  ("_seed_cases", seed_dir),
+              ):
+                  target_norm = _norm(target)
+                  assert _within(venv_res_norm, target_norm), (
+                      f"{label} is outside venv {venv_resolved or venv_prefix}: {target}"
+                  )
+                  assert not _within(worktree_norm, target_norm), (
+                      f"{label} resolved inside worktree {worktree}: {target}"
+                  )
+          # END_VENV_PATH_ASSERT
+
+          worktree = pathlib.Path(sys.argv[1]).resolve()
+          isolated = pathlib.Path(sys.argv[2]).resolve()
+          venv_root = pathlib.Path(sys.prefix).resolve()
+          cli = resolve_venv_cli(sys.prefix, sys.executable)
+
+          import lean_faith
+          pkg_path = pathlib.Path(lean_faith.__file__).resolve()
+          extract_path = pathlib.Path(str(resources.files("lean_faith").joinpath("lean_probe/Extract.lean"))).resolve()
+          seed_dir = pathlib.Path(str(resources.files("lean_faith").joinpath("_seed_cases"))).resolve()
+          assert extract_path.is_file(), f"Missing bundled Extract.lean: {extract_path}"
+          assert seed_dir.is_dir(), f"Missing bundled _seed_cases: {seed_dir}"
+          assert_isolated_venv_paths(
+              sys.prefix,
+              worktree,
+              cli=cli,
+              pkg_path=pkg_path,
+              extract_path=extract_path,
+              seed_dir=seed_dir,
+              venv_resolved=venv_root,
+          )
+
+          # 1. Verify all 6 MCP tools over stdio JSON-RPC handshake
+          expected_tools = {
+              "audit_declaration",
+              "check_vacuity_and_negation",
+              "extract_spec_slice",
+              "check_equivalence",
+              "audit_project_diff",
+              "audit_paper_coverage",
+          }
+          proc = subprocess.Popen(
+              [sys.executable, "-I", "-c", "from lean_faith.cli import app; app()", "mcp"],
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+              cwd=isolated,
+          )
+          try:
+              proc.stdin.write(json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "initialize",
+                  "params": {
+                      "protocolVersion": "2024-11-05",
+                      "capabilities": {},
+                      "clientInfo": {"name": "release-verify", "version": "1.0.0"},
+                  },
+              }) + "\n")
+              proc.stdin.flush()
+              init_resp = json.loads(proc.stdout.readline())
+              assert init_resp.get("id") == 1 and "result" in init_resp, init_resp
+              proc.stdin.write(
+                  json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+                  + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n"
+              )
+              proc.stdin.flush()
+              list_resp = json.loads(proc.stdout.readline())
+              names = {t["name"] for t in list_resp["result"]["tools"]}
+              assert names == expected_tools, names
+          finally:
+              proc.terminate()
+              proc.wait(timeout=5)
+
+          # 2. Verify CLI exit codes (0 clean, 1 threshold hit, 2 fatal missing target) and SARIF 2.1.0 + v2 JSON
+          clean_v2 = isolated / "clean_v2.json"
+          clean_sarif = isolated / "clean.sarif"
+          r0 = subprocess.run(
+              [cli, "audit", str(seed_dir / "13_aligned_negation_theorem.lean"),
+               "--no-llm", "--fail-on", "warn", "--format", "v2",
+               "--json-out", str(clean_v2), "--sarif-out", str(clean_sarif)],
+              cwd=isolated, capture_output=True, text=True, encoding="utf-8", errors="replace",
+          )
+          assert r0.returncode == 0, f"clean exit={r0.returncode}: {r0.stdout}\n{r0.stderr}"
+          v2_data = json.loads(clean_v2.read_text(encoding="utf-8"))
+          assert v2_data["schema_version"] == "2.0" and v2_data["decision"]["exit_code"] == 0
+          assert json.loads(clean_sarif.read_text(encoding="utf-8"))["version"] == "2.1.0"
+
+          vac_sarif = isolated / "vac.sarif"
+          r1 = subprocess.run(
+              [cli, "audit", str(seed_dir / "01_vacuous_contradictory_bounds.lean"),
+               "--no-llm", "--fail-on", "critical", "--sarif-out", str(vac_sarif)],
+              cwd=isolated, capture_output=True, text=True, encoding="utf-8", errors="replace",
+          )
+          assert r1.returncode == 1, f"vac exit={r1.returncode}: {r1.stdout}\n{r1.stderr}"
+          sarif_vac = json.loads(vac_sarif.read_text(encoding="utf-8"))
+          assert sarif_vac["version"] == "2.1.0"
+          rule_ids = {res["ruleId"] for run in sarif_vac["runs"] for res in run.get("results", [])}
+          assert "LSG201" in rule_ids, rule_ids
+
+          r2 = subprocess.run(
+              [cli, "audit", str(isolated / "does_not_exist.lean"), "--no-llm"],
+              cwd=isolated, capture_output=True, text=True, encoding="utf-8", errors="replace",
+          )
+          assert r2.returncode == 2, f"missing exit={r2.returncode}: {r2.stdout}\n{r2.stderr}"
+
+          # 3. Verify full 26-case offline seed benchmark from bundled wheel resources only
+          seed_out = isolated / "seed_verify.json"
+          rb = subprocess.run(
+              [cli, "bench", "--dataset", "seed", "--ablation", "kernel", "--flag-on", "warn", "--out", str(seed_out)],
+              cwd=isolated, capture_output=True, text=True, encoding="utf-8", errors="replace",
+          )
+          assert rb.returncode == 0, f"bench exit={rb.returncode}: {rb.stdout}\n{rb.stderr}"
+          payload = json.loads(seed_out.read_text(encoding="utf-8"))
+          assert_isolated_seed_payload(payload)
+          print("ISOLATED WHEEL VERIFICATION PASSED:", cli, payload["metrics"])
+          PYEOF
 
   github-release:
     name: Create GitHub Release

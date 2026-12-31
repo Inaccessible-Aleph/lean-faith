@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Any
 
 from lean_faith.ir import DeclIR
 from lean_faith.lean_runner import find_lake_root
+from lean_faith.target_resolution import is_qualified_name, match_decl_name_strict
 
 
 @dataclass(frozen=True)
@@ -33,13 +35,27 @@ class BlueprintNode:
     uses: tuple[str, ...] = ()
     source: str = "blueprint"
 
-    def matches_decl(self, decl_name: str) -> bool:
-        short = decl_name.split(".")[-1]
-        return any(
-            r in (decl_name, short) or r.endswith("." + short) or decl_name.endswith("." + r)
-            for r in self.lean_decls
-            if r
-        )
+    def matches_decl(
+        self,
+        decl_name: str,
+        *,
+        scope_decls: Sequence[str] | None = None,
+    ) -> bool:
+        for r in self.lean_decls:
+            ref = r.strip()
+            if not ref:
+                continue
+            if is_qualified_name(ref):
+                if ref == decl_name:
+                    return True
+                continue
+            if scope_decls is not None:
+                matched, _, _ = match_decl_name_strict(ref, scope_decls)
+                if matched == decl_name:
+                    return True
+            elif ref == decl_name or decl_name.rsplit(".", 1)[-1] == ref:
+                return True
+        return False
 
 
 def parse_verso_blueprint_nodes(content: str, source: str = "vbp") -> list[BlueprintNode]:
@@ -238,16 +254,37 @@ def collect_project_blueprint_nodes(start_path: Path) -> list[BlueprintNode]:
     return nodes
 
 
-def _match_verso_blueprint_json(content: str, decl_name: str) -> str | None:
+def _match_verso_blueprint_json(
+    content: str,
+    decl_name: str,
+    *,
+    scope_decls: Sequence[str] | None = None,
+) -> str | None:
     for node in parse_verso_blueprint_nodes(content):
-        if node.matches_decl(decl_name) and node.informal_text:
+        if node.matches_decl(decl_name, scope_decls=scope_decls) and node.informal_text:
             return node.informal_text
     return None
 
 
-def _match_markdown_section(content: str, decl_name: str) -> str | None:
-    short = decl_name.split(".")[-1]
-    candidates = [decl_name, short]
+def _match_markdown_section(
+    content: str,
+    decl_name: str,
+    *,
+    scope_decls: Sequence[str] | None = None,
+) -> str | None:
+    if is_qualified_name(decl_name):
+        short = decl_name.rsplit(".", 1)[-1]
+        if scope_decls is not None:
+            matched, _, _ = match_decl_name_strict(short, scope_decls)
+            candidates = [decl_name, short] if matched == decl_name else [decl_name]
+        else:
+            candidates = [decl_name, short]
+    else:
+        if scope_decls is not None:
+            matched, _, _ = match_decl_name_strict(decl_name, scope_decls)
+            if matched != decl_name:
+                return None
+        candidates = [decl_name]
     lines = content.splitlines()
     for idx, line in enumerate(lines):
         m = re.match(r"^(#{1,6})\s+(.*)$", line.strip())
@@ -255,7 +292,10 @@ def _match_markdown_section(content: str, decl_name: str) -> str | None:
             continue
         level = len(m.group(1))
         heading = m.group(2).strip("` ")
-        if any(c == heading or re.search(rf"\b{re.escape(c)}\b", heading) for c in candidates):
+        if any(
+            c == heading or re.search(rf"(?<![\w'.]){re.escape(c)}(?![\w'.])", heading)
+            for c in candidates
+        ):
             body_lines: list[str] = []
             for j in range(idx + 1, len(lines)):
                 m2 = re.match(r"^(#{1,6})\s+", lines[j].strip())
@@ -268,18 +308,28 @@ def _match_markdown_section(content: str, decl_name: str) -> str | None:
     return None
 
 
-def _match_latex_blueprint_block(content: str, decl_name: str) -> str | None:
+def _match_latex_blueprint_block(
+    content: str,
+    decl_name: str,
+    *,
+    scope_decls: Sequence[str] | None = None,
+) -> str | None:
     for node in _parse_latex_blueprint_nodes(content, source="latex"):
-        if node.matches_decl(decl_name) and node.informal_text:
+        if node.matches_decl(decl_name, scope_decls=scope_decls) and node.informal_text:
             return node.informal_text
     return None
 
 
-def _search_project_blueprints(file_path: Path, decl_name: str) -> tuple[str, str, str | None] | None:
+def _search_project_blueprints(
+    file_path: Path,
+    decl_name: str,
+    *,
+    scope_decls: Sequence[str] | None = None,
+) -> tuple[str, str, str | None] | None:
     """Return `(spec_text, spec_source, blueprint_node_id)` from vbp or project `blueprint/`."""
     # 1. Live `lake exe vbp query metadata` + static JSON/LaTeX nodes
     for node in collect_project_blueprint_nodes(file_path):
-        if node.matches_decl(decl_name) and node.informal_text:
+        if node.matches_decl(decl_name, scope_decls=scope_decls) and node.informal_text:
             return node.informal_text, node.source, node.node_id
 
     # 2. Markdown fallback inside `blueprint/*.md`
@@ -292,7 +342,7 @@ def _search_project_blueprints(file_path: Path, decl_name: str) -> tuple[str, st
                     text = bp_file.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
-                found = _match_markdown_section(text, decl_name)
+                found = _match_markdown_section(text, decl_name, scope_decls=scope_decls)
                 if found:
                     return found, f"blueprint:{bp_file.name}", None
             break
@@ -301,11 +351,43 @@ def _search_project_blueprints(file_path: Path, decl_name: str) -> tuple[str, st
     return None
 
 
+_DECL_MD_HEADING_RE = re.compile(
+    r"(?m)^\s{0,3}#{1,6}\s+`?([A-Za-z_][\w']*(?:\.[A-Za-z_][\w']*)+|[a-z][\w']*)`?\s*$"
+)
+
+
+def _has_decl_markdown_headings(
+    text: str,
+    *,
+    scope_decls: Sequence[str] | None = None,
+    decl_name: str | None = None,
+) -> bool:
+    """Return True if markdown contains headings naming specific declarations."""
+    known_names: set[str] = set()
+    for candidate in (*(scope_decls or ()), *((decl_name,) if decl_name else ())):
+        cleaned = candidate.strip()
+        if cleaned:
+            known_names.add(cleaned)
+            known_names.add(cleaned.rsplit(".", 1)[-1])
+    for m in _DECL_MD_HEADING_RE.finditer(text):
+        token = m.group(1)
+        if (
+            "." in token
+            or "_" in token
+            or any(ch.isupper() for ch in token[1:])
+            or token in known_names
+        ):
+            return True
+    return False
+
+
 def resolve_spec_with_blueprint(
     decl: DeclIR,
     file_path: Path,
     explicit_spec_path: Path | None = None,
     inline_spec_text: str | None = None,
+    *,
+    scope_decls: Sequence[str] | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Return `(spec_text, spec_source, blueprint_node_id)` for `decl`."""
     if inline_spec_text and inline_spec_text.strip():
@@ -314,15 +396,35 @@ def resolve_spec_with_blueprint(
     if explicit_spec_path is not None and explicit_spec_path.exists():
         content = explicit_spec_path.read_text(encoding="utf-8", errors="replace").strip()
         if content:
-            for node in _parse_latex_blueprint_nodes(content, source=f"spec:{explicit_spec_path.name}#latex"):
-                if node.matches_decl(decl.declName) and node.informal_text:
-                    return node.informal_text, node.source, node.node_id
-            by_md = _match_markdown_section(content, decl.declName)
+            latex_nodes = _parse_latex_blueprint_nodes(
+                content, source=f"spec:{explicit_spec_path.name}#latex"
+            )
+            if latex_nodes:
+                for node in latex_nodes:
+                    if node.matches_decl(decl.declName, scope_decls=scope_decls) and node.informal_text:
+                        return node.informal_text, node.source, node.node_id
+                return None, None, None
+            if explicit_spec_path.suffix.lower() == ".json":
+                json_nodes = parse_verso_blueprint_nodes(
+                    content, source=f"spec:{explicit_spec_path.name}#json"
+                )
+                if json_nodes:
+                    for node in json_nodes:
+                        if node.matches_decl(decl.declName, scope_decls=scope_decls) and node.informal_text:
+                            return node.informal_text, node.source, node.node_id
+                    return None, None, None
+            by_md = _match_markdown_section(content, decl.declName, scope_decls=scope_decls)
             if by_md:
                 return by_md, f"spec:{explicit_spec_path.name}#section", None
+            if _has_decl_markdown_headings(
+                content,
+                scope_decls=scope_decls,
+                decl_name=decl.declName,
+            ):
+                return None, None, None
             return content, f"spec:{explicit_spec_path.name}", None
 
-    bp_hit = _search_project_blueprints(file_path, decl.declName)
+    bp_hit = _search_project_blueprints(file_path, decl.declName, scope_decls=scope_decls)
     if bp_hit is not None:
         return bp_hit
 
@@ -337,6 +439,8 @@ def resolve_spec(
     file_path: Path,
     explicit_spec_path: Path | None = None,
     inline_spec_text: str | None = None,
+    *,
+    scope_decls: Sequence[str] | None = None,
 ) -> tuple[str | None, str | None]:
     """Backwards-compatible wrapper returning `(spec_text, spec_source)`."""
     text, src, _ = resolve_spec_with_blueprint(
@@ -344,5 +448,6 @@ def resolve_spec(
         file_path=file_path,
         explicit_spec_path=explicit_spec_path,
         inline_spec_text=inline_spec_text,
+        scope_decls=scope_decls,
     )
     return text, src

@@ -29,13 +29,14 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 _ANALYTIC_RE = re.compile(
@@ -242,6 +243,13 @@ class NumericProbeOutcome:
     error: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    model_calls: int = 0
+    not_run_reason: str | None = None
+    input_digest: str | None = None
+    parameters: dict[str, Any] = field(default_factory=dict)
+    precision_bits: int = 53
+    error_bound: float | None = None
+    repro_condition: str | None = None
 
 
 def should_run_numeric_check(lean_code: str) -> bool:
@@ -522,7 +530,15 @@ def run_analytic_numeric_falsifier(
     timeout_s: float = 20.0,
 ) -> tuple[NumericProbeOutcome, dict[str, Any] | None]:
     """Attempt sandboxed numerical falsification (with 1-shot self-repair) + judge audit."""
-    outcome = NumericProbeOutcome(ran=True)
+    outcome = NumericProbeOutcome(
+        ran=True,
+        input_digest="sha256:" + hashlib.sha256(
+            json.dumps({"lean_code": lean_code, "spec_text": spec_text}, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest(),
+        parameters={"timeout_s": timeout_s, "precision_bits": 53},
+        precision_bits=53,
+        repro_condition="2-resolution grid convergence (N vs 2N) with residual > 1e-2 and faithful audit",
+    )
     codegen_prompt = (
         "### Informal Specification\n"
         f"{spec_text}\n\n"
@@ -530,25 +546,48 @@ def run_analytic_numeric_falsifier(
         f"```lean\n{lean_code}\n```\n\n"
         "Respond in strict JSON."
     )
+    def _invoke_tracked(sys_p: str, usr_p: str) -> tuple[dict[str, Any], int, int]:
+        if hasattr(call_json_fn, "last_stats"):
+            call_json_fn.last_stats = {"calls": 0, "in": 0, "out": 0}
+        try:
+            data_out, tok_in, tok_out = call_json_fn(
+                client,
+                model=model,
+                system_prompt=sys_p,
+                user_prompt=usr_p,
+            )
+        except Exception:
+            if hasattr(call_json_fn, "last_stats"):
+                st = call_json_fn.last_stats
+                outcome.model_calls += max(1, int(st.get("calls", 0) or 0))
+                outcome.prompt_tokens += max(0, int(st.get("in", 0) or 0))
+                outcome.completion_tokens += max(0, int(st.get("out", 0) or 0))
+            else:
+                outcome.model_calls += 1
+            raise
+        if hasattr(call_json_fn, "last_stats"):
+            st = call_json_fn.last_stats
+            outcome.model_calls += max(1, int(st.get("calls", 0) or 0))
+            outcome.prompt_tokens += max(0, int(st.get("in", tok_in) or 0))
+            outcome.completion_tokens += max(0, int(st.get("out", tok_out) or 0))
+        else:
+            outcome.model_calls += 1
+            outcome.prompt_tokens += max(0, int(tok_in or 0))
+            outcome.completion_tokens += max(0, int(tok_out or 0))
+        return data_out, tok_in, tok_out
+
     try:
-        gen_data, in_g, out_g = call_json_fn(
-            client,
-            model=model,
-            system_prompt=_NUM_CODEGEN_SYSTEM_PROMPT,
-            user_prompt=codegen_prompt,
-        )
+        gen_data, _in_g, _out_g = _invoke_tracked(_NUM_CODEGEN_SYSTEM_PROMPT, codegen_prompt)
     except Exception as exc:
         outcome.error = f"Codegen call failed: {exc}"
         return outcome, None
-
-    outcome.prompt_tokens += in_g
-    outcome.completion_tokens += out_g
 
     evaluable = bool(gen_data.get("evaluable"))
     py_code = str(gen_data.get("python_code") or "").strip()
     outcome.evaluable = evaluable
     outcome.python_code = py_code
     if not evaluable or not py_code:
+        outcome.not_run_reason = str(gen_data.get("reason") or "not_evaluable").strip() or "not_evaluable"
         return outcome, None
 
     parsed, err = execute_sandboxed_python(py_code, timeout_s=timeout_s)
@@ -563,14 +602,7 @@ def run_analytic_numeric_falsifier(
             "and return strict JSON with `evaluable`, `reason`, and repaired `python_code`."
         )
         try:
-            rep_data, in_r, out_r = call_json_fn(
-                client,
-                model=model,
-                system_prompt=_NUM_CODEGEN_SYSTEM_PROMPT,
-                user_prompt=repair_prompt,
-            )
-            outcome.prompt_tokens += in_r
-            outcome.completion_tokens += out_r
+            rep_data, _in_r, _out_r = _invoke_tracked(_NUM_CODEGEN_SYSTEM_PROMPT, repair_prompt)
             rep_code = str(rep_data.get("python_code") or "").strip()
             if bool(rep_data.get("evaluable")) and rep_code:
                 py_code = rep_code
@@ -593,6 +625,9 @@ def run_analytic_numeric_falsifier(
 
     outcome.converged = converged
     outcome.residual = residual
+    outcome.error_bound = residual
+    if isinstance(parsed.get("parameters"), dict):
+        outcome.parameters = {**outcome.parameters, **parsed["parameters"]}
     if verdict != "FALSIFIED" or not converged or not (residual > 1e-2):
         return outcome, None
 
@@ -609,18 +644,10 @@ def run_analytic_numeric_falsifier(
         "Respond in strict JSON."
     )
     try:
-        audit_data, in_a, out_a = call_json_fn(
-            client,
-            model=model,
-            system_prompt=_NUM_AUDIT_SYSTEM_PROMPT,
-            user_prompt=audit_prompt,
-        )
+        audit_data, _in_a, _out_a = _invoke_tracked(_NUM_AUDIT_SYSTEM_PROMPT, audit_prompt)
     except Exception as exc:
         outcome.error = f"Translation audit call failed: {exc}"
         return outcome, None
-
-    outcome.prompt_tokens += in_a
-    outcome.completion_tokens += out_a
 
     if (
         bool(audit_data.get("translation_faithful"))

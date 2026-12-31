@@ -22,7 +22,7 @@ inputs:
     required: false
     default: "true"
   provider:
-    description: "LLM provider: auto, openai, openai-compat, anthropic, gemini, deepseek, openrouter, ollama."
+    description: "LLM provider: auto, openai, openai-compat, anthropic, gemini, deepseek, opencode-go, openrouter, ollama."
     required: false
     default: "auto"
   model:
@@ -57,6 +57,14 @@ inputs:
     description: "Enable Layer 3b sandboxed Python numerical falsifier (default false in untrusted PR CI)."
     required: false
     default: "false"
+  format:
+    description: "JSON report format: v1 (default compatibility projection) or v2 (Protocol 2.0)."
+    required: false
+    default: "v1"
+  json-output:
+    description: "Optional path to write a JSON report (v1 or v2 according to `format`)."
+    required: false
+    default: ""
   sarif-output:
     description: "Optional path to write a SARIF 2.1.0 report."
     required: false
@@ -65,6 +73,14 @@ inputs:
     description: "Optional path to write a Markdown summary for PR comments."
     required: false
     default: "lean-faith-report.md"
+  html-output:
+    description: "Optional path to write an interactive HTML report."
+    required: false
+    default: ""
+  blueprint-output:
+    description: "Optional path to write a Blueprint-node-grouped JSON audit summary."
+    required: false
+    default: ""
   post-pr-comment:
     description: "Upsert the Markdown audit summary (with fix suggestions and review cone) as a top-level PR comment."
     required: false
@@ -95,12 +111,21 @@ inputs:
     default: "false"
 
 outputs:
+  json-file:
+    description: "Path to generated JSON report (when json-output is set)."
+    value: ${{ inputs.json-output }}
   sarif-file:
     description: "Path to generated SARIF report."
     value: ${{ inputs.sarif-output }}
   markdown-file:
     description: "Path to generated Markdown report."
     value: ${{ inputs.markdown-output }}
+  html-file:
+    description: "Path to generated HTML report (when html-output is set)."
+    value: ${{ inputs.html-output }}
+  blueprint-file:
+    description: "Path to generated Blueprint summary JSON (when blueprint-output is set)."
+    value: ${{ inputs.blueprint-output }}
 
 runs:
   using: "composite"
@@ -153,11 +178,21 @@ runs:
         if [ "${{ inputs.suggest-fix }}" = "true" ]; then
           ARGS+=(--suggest-fix)
         fi
+        ARGS+=(--format "${{ inputs.format }}")
+        if [ -n "${{ inputs.json-output }}" ]; then
+          ARGS+=(--json-out "${{ inputs.json-output }}")
+        fi
         if [ -n "${{ inputs.sarif-output }}" ]; then
           ARGS+=(--sarif-out "${{ inputs.sarif-output }}")
         fi
         if [ -n "${{ inputs.markdown-output }}" ]; then
           ARGS+=(--markdown-out "${{ inputs.markdown-output }}")
+        fi
+        if [ -n "${{ inputs.html-output }}" ]; then
+          ARGS+=(--html-out "${{ inputs.html-output }}")
+        fi
+        if [ -n "${{ inputs.blueprint-output }}" ]; then
+          ARGS+=(--blueprint-out "${{ inputs.blueprint-output }}")
         fi
         ARGS+=(--fail-on "${{ inputs.fail-on }}")
         if [ "${{ inputs.allow-incomplete }}" = "true" ]; then

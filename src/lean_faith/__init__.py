@@ -1,3 +1,3 @@
 """lean-faith: Semantic specification auditor for Lean 4 theorem statements."""
 
-__version__ = "1.1.9"
+__version__ = "1.2.0"

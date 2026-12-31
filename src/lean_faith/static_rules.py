@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
 from lean_faith.ir import DeclIR, DivSignal, Finding, NatSubSignal, SCIDimension, Severity
 from lean_faith.junk_registry import JunkValueRule, evaluate_junk_registry
+
+if TYPE_CHECKING:
+    from lean_faith.audit_result import CheckBatch
 
 _COMPILER_TRUST_AXIOMS = frozenset({"Lean.ofReduceBool", "Lean.trustCompiler"})
 
@@ -508,3 +512,123 @@ def evaluate_static_rules(
         )
 
     return findings
+
+
+# Verifiable program, option, config, and diff facts (contract v2 ?3).
+OBSERVED_STATIC_RULES = frozenset(
+    {
+        "LSG009",
+        "LSG010",
+        "LSG016",
+        "LSG017",
+        "LSG018",
+        "LSG019",
+        "LSG020",
+        "LSG208",
+        "LSG209",
+        "LSG210",
+    }
+)
+
+
+def static_findings_to_check_batch(
+    *,
+    check_id: str,
+    target_id: str,
+    findings: list[Finding],
+    context_digest: str,
+    required: bool = True,
+    check_kind: str = "static.rules",
+    rule_version: str = "1.0",
+    elapsed_ms: int = 0,
+) -> CheckBatch:
+    """Adapt Layer 1 static findings into a Protocol 2.0 :class:`CheckBatch`.
+
+    Separates verifiable program facts (``OBSERVED_FACT`` + ``observed``) from
+    heuristic risk rules (``RISK`` + ``unverified``) without changing rule logic.
+    """
+    from lean_faith.audit_result import (
+        CheckBatch,
+        CheckLayer,
+        CheckRun,
+        CheckStatus,
+        Claim,
+        ClaimKind,
+        Evidence,
+        EvidenceKind,
+        ExecutionSource,
+        FindingV2,
+        ObservationDetail,
+        VerificationStatus,
+        canonical_digest,
+    )
+
+    ev_list: list[Evidence] = []
+    fnd_list: list[FindingV2] = []
+    ev_ids: list[str] = []
+
+    for idx, f in enumerate(findings):
+        rid = f.rule_id.upper()
+        is_observed = rid in OBSERVED_STATIC_RULES and f.machine_verified
+        claim_kind = ClaimKind.OBSERVED_FACT if is_observed else ClaimKind.RISK
+        verif = VerificationStatus.OBSERVED if is_observed else VerificationStatus.UNVERIFIED
+        eid = f"ev_{check_id}_{idx}"
+        fid = f"fnd_{check_id}_{idx}"
+        stmt = (f.evidence or f.title).strip() or f.rule_id
+        input_digest = canonical_digest(
+            {"rule_id": rid, "target_id": target_id, "evidence": f.evidence or "", "title": f.title},
+            namespace="static_obs",
+        )
+        ev_list.append(
+            Evidence(
+                id=eid,
+                check_id=check_id,
+                target_ids=[target_id],
+                kind=EvidenceKind.RULE,
+                claim=Claim(
+                    kind=claim_kind,
+                    statement=stmt,
+                    subject_ids=[target_id],
+                ),
+                context_digest=context_digest,
+                verification=verif,
+                detail=ObservationDetail(
+                    predicate=rid,
+                    version=rule_version,
+                    location=None,
+                    input_digest=input_digest,
+                ),
+            )
+        )
+        ev_ids.append(eid)
+        fnd_list.append(
+            FindingV2(
+                finding_id=fid,
+                check_id=check_id,
+                target_ids=[target_id],
+                rule_id=f.rule_id,
+                sci_dimension=f.sci_dimension,
+                sci_category=f.sci_category,
+                layer=CheckLayer.L1_STATIC,
+                claim_kind=claim_kind,
+                evidence_ids=[eid],
+                severity=f.severity,
+                title=f.title,
+                detail=f.detail + (f" [evidence: {f.evidence}]" if f.evidence else ""),
+                location=None,
+            )
+        )
+
+    check = CheckRun(
+        check_id=check_id,
+        check_kind=check_kind,
+        target_ids=[target_id],
+        layer=CheckLayer.L1_STATIC,
+        required=required,
+        status=CheckStatus.COMPLETED,
+        execution_source=ExecutionSource.LIVE,
+        elapsed_ms=max(0, int(elapsed_ms)),
+        attempts=1,
+        evidence_ids=ev_ids,
+    )
+    return CheckBatch(checks=[check], evidence=ev_list, findings=fnd_list)

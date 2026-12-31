@@ -12,10 +12,20 @@ Classifies the relationship with 0% false positives on kernel-proved outcomes:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
+from typing import Any
 
+from lean_faith.audit_result import canonical_digest
 from lean_faith.dynamic_probes import (
+    _AXIOM_LIST_RE,
+    _AXIOM_NONE_RE,
+    _PRIVATE_AXIOM_PREFIX_RE,
     _PRIVATE_DECL_RE,
     _format_binder,
     _is_valid_lean_ident,
@@ -25,6 +35,7 @@ from lean_faith.dynamic_probes import (
 )
 from lean_faith.ir import DeclIR, EquivalenceResult, LocalDefIR
 from lean_faith.lean_runner import (
+    _base_env,
     find_lake_root,
     resolve_compiled_module_name,
     run_lean_snippet,
@@ -151,6 +162,228 @@ def _strip_leading_decl_wrapper(stmt: str) -> str:
     return body
 
 
+_ALLOWED_PROOF_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
+
+def _parse_axiom_lists(output: str) -> dict[str, list[str]]:
+    """Parse ``#print axioms`` output into ``{probe_name: [axioms...]}``."""
+    out: dict[str, list[str]] = {}
+
+    def _record(raw_name: str, axioms: list[str]) -> None:
+        out[raw_name] = axioms
+        stripped = _PRIVATE_AXIOM_PREFIX_RE.sub("", raw_name)
+        if stripped and stripped != raw_name:
+            out[stripped] = axioms
+
+    for m in _AXIOM_NONE_RE.finditer(output):
+        _record(m.group(1), [])
+    for m in _AXIOM_LIST_RE.finditer(output):
+        name = m.group(1)
+        axioms = [tok.strip() for tok in m.group(2).split(",") if tok.strip()]
+        _record(name, axioms)
+    return out
+
+
+def _is_qualified_axioms(axioms: list[str] | None) -> bool:
+    """Return True iff axiom list is present and uses only foundational axioms (no sorryAx)."""
+    if axioms is None:
+        return False
+    return "sorryAx" not in axioms and set(axioms).issubset(_ALLOWED_PROOF_AXIOMS)
+
+
+def _classify_relation_strict(
+    *,
+    defeq: bool,
+    fwd: bool,
+    bwd: bool,
+    sep: bool,
+    fwd_axioms: list[str] | None,
+    bwd_axioms: list[str] | None,
+    sep_axioms: list[str] | None,
+    elapsed_ms: int,
+    fwd_rel: bool = False,
+    bwd_rel: bool = False,
+    fwd_rel_axioms: list[str] | None = None,
+    bwd_rel_axioms: list[str] | None = None,
+    defeq_axioms: list[str] | None = None,
+    structural_reason: str | None = None,
+    direction_receipts: dict[str, list[str]] | None = None,
+    sa_pass_override: bool | None = None,
+) -> EquivalenceResult:
+    """Strict relation classifier requiring independent qualified ``_sep`` for WEAKER/STRONGER/SEPARATED."""
+    eff_fwd_ax = fwd_axioms if (fwd and _is_qualified_axioms(fwd_axioms)) else (
+        fwd_rel_axioms if (fwd_rel and _is_qualified_axioms(fwd_rel_axioms)) else fwd_axioms
+    )
+    eff_bwd_ax = bwd_axioms if (bwd and _is_qualified_axioms(bwd_axioms)) else (
+        bwd_rel_axioms if (bwd_rel and _is_qualified_axioms(bwd_rel_axioms)) else bwd_axioms
+    )
+    fwd_q = bool((fwd and _is_qualified_axioms(fwd_axioms)) or (fwd_rel and _is_qualified_axioms(fwd_rel_axioms)))
+    bwd_q = bool((bwd and _is_qualified_axioms(bwd_axioms)) or (bwd_rel and _is_qualified_axioms(bwd_rel_axioms)))
+    sep_q = bool(sep and _is_qualified_axioms(sep_axioms))
+    defeq_q = bool(defeq and _is_qualified_axioms(defeq_axioms))
+
+    receipts: dict[str, list[str]] = dict(direction_receipts or {})
+    if fwd_q:
+        receipts.setdefault("forward", list(eff_fwd_ax or []))
+    if bwd_q:
+        receipts.setdefault("backward", list(eff_bwd_ax or []))
+    if sep_q:
+        receipts.setdefault("separation", list(sep_axioms or []))
+    if defeq_q:
+        receipts.setdefault("defeq", list(defeq_axioms or []))
+
+    common = dict(
+        forward_axioms=eff_fwd_ax,
+        backward_axioms=eff_bwd_ax,
+        separation_axioms=sep_axioms,
+        forward_qualified=fwd_q,
+        backward_qualified=bwd_q,
+        separation_qualified=sep_q,
+        direction_receipts=receipts,
+        elapsed_ms=elapsed_ms,
+    )
+
+    if (fwd_q and bwd_q and sep_q) or (defeq_q and sep_q):
+        return EquivalenceResult(
+            relation="ERROR",
+            forward_proved=True,
+            backward_proved=True,
+            separated_proved=False,
+            sa_pass=False,
+            sa_pass_soft=0.0,
+            shadow_results=[False],
+            structural_risk=True,
+            evidence_conflict=True,
+            note="Evidence conflict: Lean produced both bidirectional equivalence and not(Head <-> Base) in the same environment.",
+            **common,
+        )
+
+    if defeq_q:
+        return EquivalenceResult(
+            relation="EQUIVALENT",
+            forward_proved=True,
+            backward_proved=True,
+            separated_proved=False,
+            sa_pass=True if sa_pass_override is None else sa_pass_override,
+            sa_pass_soft=1.0,
+            shadow_results=[True],
+            note="Kernel proved definitional equality (rfl) between BASE and HEAD statements.",
+            **common,
+        )
+
+    if fwd_q and bwd_q and not sep_q:
+        return EquivalenceResult(
+            relation="EQUIVALENT",
+            forward_proved=True,
+            backward_proved=True,
+            separated_proved=False,
+            sa_pass=True if sa_pass_override is None else sa_pass_override,
+            sa_pass_soft=1.0,
+            shadow_results=[True],
+            note="Kernel proved qualified bidirectional equivalence (Head <-> Base).",
+            **common,
+        )
+
+    if sep_q and bwd_q and not fwd_q:
+        return EquivalenceResult(
+            relation="WEAKER",
+            forward_proved=False,
+            backward_proved=True,
+            separated_proved=True,
+            sa_pass=False,
+            sa_pass_soft=0.5,
+            shadow_results=[False],
+            note="Kernel proved Base -> Head and independently proved not(Head <-> Base) (strictly weaker).",
+            **common,
+        )
+
+    if sep_q and fwd_q and not bwd_q:
+        return EquivalenceResult(
+            relation="STRONGER",
+            forward_proved=True,
+            backward_proved=False,
+            separated_proved=True,
+            sa_pass=False,
+            sa_pass_soft=0.5,
+            shadow_results=[True],
+            note="Kernel proved Head -> Base and independently proved not(Head <-> Base) (strictly stronger).",
+            **common,
+        )
+
+    if sep_q and not fwd_q and not bwd_q:
+        return EquivalenceResult(
+            relation="SEPARATED",
+            forward_proved=False,
+            backward_proved=False,
+            separated_proved=True,
+            sa_pass=False,
+            sa_pass_soft=0.0,
+            shadow_results=[False],
+            note="Kernel proved BASE and HEAD statements are NOT logically equivalent (not(Head <-> Base)).",
+            **common,
+        )
+
+    if bwd_q and not fwd_q:
+        note = "Kernel proved Base -> Head, but no independent separation proof (not(Head <-> Base)) was established; retained as INCOMPARABLE structural risk."
+        if structural_reason:
+            note = f"{structural_reason} | {note}"
+        return EquivalenceResult(
+            relation="INCOMPARABLE",
+            forward_proved=False,
+            backward_proved=True,
+            separated_proved=False,
+            sa_pass=False,
+            sa_pass_soft=0.5,
+            shadow_results=[False],
+            structural_risk=True,
+            note=note,
+            **common,
+        )
+
+    if fwd_q and not bwd_q:
+        note = "Kernel proved Head -> Base, but no independent separation proof (not(Head <-> Base)) was established; retained as INCOMPARABLE structural risk."
+        if structural_reason:
+            note = f"{structural_reason} | {note}"
+        return EquivalenceResult(
+            relation="INCOMPARABLE",
+            forward_proved=True,
+            backward_proved=False,
+            separated_proved=False,
+            sa_pass=False,
+            sa_pass_soft=0.5,
+            shadow_results=[True],
+            structural_risk=True,
+            note=note,
+            **common,
+        )
+
+    if structural_reason:
+        return EquivalenceResult(
+            relation="INCOMPARABLE",
+            forward_proved=False,
+            backward_proved=False,
+            separated_proved=False,
+            sa_pass=False,
+            sa_pass_soft=0.0,
+            shadow_results=[False],
+            structural_risk=True,
+            note=structural_reason,
+            **common,
+        )
+
+    return EquivalenceResult(
+        relation="INCOMPARABLE",
+        forward_proved=False,
+        backward_proved=False,
+        separated_proved=False,
+        sa_pass=False,
+        sa_pass_soft=0.0,
+        shadow_results=[False],
+        note="Neither implication nor separation was auto-closed with qualified axioms within the tactic budget.",
+        **common,
+    )
+
+
 def check_statement_equivalence(
     candidate_prop: str,
     reference_prop: str,
@@ -227,38 +460,23 @@ def check_statement_equivalence(
             note=reason,
         )
 
+    axiom_map = _parse_axiom_lists(combined)
     fwd = hits.get("_LeanFaithEquiv._fwd", hits.get("_fwd", False))
     bwd = hits.get("_LeanFaithEquiv._bwd", hits.get("_bwd", False))
     sep = hits.get("_LeanFaithEquiv._sep", hits.get("_sep", False))
-
-    if fwd and bwd:
-        rel = "EQUIVALENT"
-        note = "Kernel proved bidirectional equivalence (Candidate ↔ Reference)."
-    elif sep:
-        rel = "SEPARATED"
-        note = "Kernel proved Candidate and Reference are NOT logically equivalent (¬ (Candidate ↔ Reference))."
-    elif fwd and not bwd:
-        rel = "STRONGER"
-        note = "Kernel proved Candidate → Reference (candidate is at least as strong as reference)."
-    elif bwd and not fwd:
-        rel = "WEAKER"
-        note = "Kernel proved Reference → Candidate, but NOT Candidate → Reference (possible statement weakening!)."
-    else:
-        rel = "INCOMPARABLE"
-        note = "Neither implication nor separation was auto-closed within the tactic budget."
-
-    return EquivalenceResult(
-        relation=rel,
-        forward_proved=fwd,
-        backward_proved=bwd,
-        separated_proved=sep,
-        sa_pass=bool(fwd and bwd),
-        sa_pass_soft=round(((1 if fwd else 0) + (1 if bwd else 0)) / 2.0, 4),
-        shadow_results=[fwd],
+    fwd_ax = axiom_map.get("_LeanFaithEquiv._fwd", axiom_map.get("_fwd"))
+    bwd_ax = axiom_map.get("_LeanFaithEquiv._bwd", axiom_map.get("_bwd"))
+    sep_ax = axiom_map.get("_LeanFaithEquiv._sep", axiom_map.get("_sep"))
+    return _classify_relation_strict(
+        defeq=False,
+        fwd=fwd,
+        bwd=bwd,
+        sep=sep,
+        fwd_axioms=fwd_ax,
+        bwd_axioms=bwd_ax,
+        sep_axioms=sep_ax,
         elapsed_ms=res.elapsed_ms,
-        note=note,
     )
-
 
 def check_shadow_alignment(
     candidate_prop: str,
@@ -934,11 +1152,22 @@ def _classify_diff_decl_hits(
     flags: dict[str, bool],
     hits: dict[str, bool],
     elapsed_ms: int,
+    axiom_lists: dict[str, list[str]] | None = None,
 ) -> EquivalenceResult:
     ns_prefix = f"_LeanFaithDiffEquiv._D{idx}"
+    ax_map = axiom_lists or {}
 
     def _hit(k: str) -> bool:
         return hits.get(f"{ns_prefix}.{k}", hits.get(f"_D{idx}.{k}", False))
+
+    def _axioms(k: str) -> list[str] | None:
+        if f"{ns_prefix}.{k}" in ax_map:
+            return ax_map[f"{ns_prefix}.{k}"]
+        if f"_D{idx}.{k}" in ax_map:
+            return ax_map[f"_D{idx}.{k}"]
+        if axiom_lists is None and _hit(k):
+            return []
+        return None
 
     base_props = [b for b in base_decl.binders if b.isProp and not b.isInstance]
     head_props = [b for b in head_decl.binders if b.isProp and not b.isInstance]
@@ -956,198 +1185,454 @@ def _classify_diff_decl_hits(
     prem_equiv = _hit("_prem_equiv") if flags["has_prem_equiv"] else (flags["shared_vals_ok"] and flags["same_prem"])
     concl_rel = _hit("_concl_rel") if flags["has_concl_rel"] else False
 
-    if defeq:
-        return EquivalenceResult(
-            relation="EQUIVALENT",
-            forward_proved=True,
-            backward_proved=True,
-            separated_proved=False,
-            sa_pass=True,
-            sa_pass_soft=1.0,
-            shadow_results=[True],
-            elapsed_ms=elapsed_ms,
-            note="Kernel proved definitional equality (rfl) between BASE and HEAD statements.",
-        )
-
-    if sep:
-        return EquivalenceResult(
-            relation="SEPARATED",
-            forward_proved=fwd,
-            backward_proved=bwd,
-            separated_proved=True,
-            sa_pass=False,
-            sa_pass_soft=0.0,
-            shadow_results=[fwd],
-            elapsed_ms=elapsed_ms,
-            note="Kernel proved BASE and HEAD statements are NOT logically equivalent (¬ (Head ↔ Base)).",
-        )
-
+    structural_reason: str | None = None
     if prem_str:
-        return EquivalenceResult(
-            relation="WEAKER",
-            forward_proved=False,
-            backward_proved=bwd,
-            separated_proved=False,
-            sa_pass=False,
-            sa_pass_soft=0.5 if bwd else 0.0,
-            shadow_results=[False],
-            elapsed_ms=elapsed_ms,
-            note="Kernel proved PR strengthened hypotheses (∃ vars, Prem_Base ∧ ¬ Prem_Head), weakening the theorem.",
-        )
-
-    if concl_weak:
-        return EquivalenceResult(
-            relation="WEAKER",
-            forward_proved=False,
-            backward_proved=bwd,
-            separated_proved=False,
-            sa_pass=False,
-            sa_pass_soft=0.5 if bwd else 0.0,
-            shadow_results=[False],
-            elapsed_ms=elapsed_ms,
-            note="Kernel proved PR weakened conclusion (∃ vars, Concl_Head ∧ ¬ Concl_Base).",
-        )
-
-    if (fwd_rel and bwd_rel) or (flags["shared_vals_ok"] and prem_equiv and concl_rel):
-        return EquivalenceResult(
-            relation="EQUIVALENT",
-            forward_proved=True,
-            backward_proved=True,
-            separated_proved=False,
-            sa_pass=True,
-            sa_pass_soft=1.0,
-            shadow_results=[True],
-            elapsed_ms=elapsed_ms,
-            note="Kernel proved relevant bidirectional equivalence (Head ↔ Base without re-proving from scratch).",
-        )
-
-    if fwd_rel and not bwd_rel:
-        return EquivalenceResult(
-            relation="STRONGER",
-            forward_proved=True,
-            backward_proved=False,
-            separated_proved=False,
-            sa_pass=False,
-            sa_pass_soft=0.5,
-            shadow_results=[True],
-            elapsed_ms=elapsed_ms,
-            note="Kernel proved relevant Head → Base (PR statement is strictly stronger than Base).",
-        )
-
-    if bwd_rel and not fwd_rel:
-        return EquivalenceResult(
-            relation="WEAKER",
-            forward_proved=False,
-            backward_proved=True,
-            separated_proved=False,
-            sa_pass=False,
-            sa_pass_soft=0.5,
-            shadow_results=[False],
-            elapsed_ms=elapsed_ms,
-            note="Kernel proved relevant Base → Head, but NOT Head → Base (statement weakened in PR).",
-        )
-
-    if ref_triv and cand_triv:
+        structural_reason = "Structural risk: PR strengthened hypotheses (Prem_Base and not Prem_Head); requires independent separation proof before certification."
+    elif concl_weak:
+        structural_reason = "Structural risk: PR weakened conclusion (Concl_Head and not Concl_Base); requires independent separation proof before certification."
+    elif ref_triv and cand_triv:
         if len(head_props) > len(base_props) or _conclusion_relation_weakened(
             base_decl.conclusionPretty, head_decl.conclusionPretty
         ):
-            return EquivalenceResult(
-                relation="WEAKER",
-                forward_proved=False,
-                backward_proved=True,
-                separated_proved=False,
-                sa_pass=False,
-                sa_pass_soft=0.5,
-                shadow_results=[False],
-                elapsed_ms=elapsed_ms,
-                note=(
-                    "PR weakened a provable theorem (added extra hypothesis or weakened relation operator); "
-                    "naive `Head → Base` only succeeded by re-proving `Base` independently of `Head`."
-                ),
+            structural_reason = (
+                "Structural risk: PR altered a provable theorem (added hypothesis or weakened relation operator); "
+                "no independent separation proof was established."
             )
-        return EquivalenceResult(
-            relation="SEPARATED",
-            forward_proved=False,
-            backward_proved=False,
-            separated_proved=True,
-            sa_pass=False,
-            sa_pass_soft=0.0,
-            shadow_results=[False],
-            elapsed_ms=elapsed_ms,
-            note=(
-                "PR replaced a provable theorem with a structurally unrelated provable statement "
-                "(`True ↔ True` collapse blocked: neither direction could be derived from the other "
-                "without ignoring the hypothesis)."
-            ),
-        )
+        else:
+            structural_reason = (
+                "Structural risk: both BASE and HEAD statements are independently provable "
+                "(True <-> True collapse blocked; no not(Head <-> Base) separation proof exists)."
+            )
+    elif cand_triv and not ref_triv and not fwd:
+        structural_reason = "Structural risk: PR replaced an unproved/stronger theorem with an independently provable statement without separation proof."
 
-    if cand_triv and not ref_triv and not fwd:
-        return EquivalenceResult(
-            relation="WEAKER",
-            forward_proved=False,
-            backward_proved=True,
-            separated_proved=False,
-            sa_pass=False,
-            sa_pass_soft=0.5,
-            shadow_results=[False],
-            elapsed_ms=elapsed_ms,
-            note="PR replaced an unproved/stronger theorem with an unrelated trivially provable statement.",
-        )
+    both_triv = ref_triv and cand_triv
+    eff_fwd = fwd_rel if both_triv else fwd
+    eff_bwd = bwd_rel if both_triv else bwd
+    eff_fwd_ax = _axioms("_fwd_rel") if both_triv else _axioms("_fwd")
+    eff_bwd_ax = _axioms("_bwd_rel") if both_triv else _axioms("_bwd")
 
-    effective_fwd = fwd_rel if ref_triv else fwd
-    effective_bwd = bwd_rel if cand_triv else bwd
+    if (not sep) and (flags["shared_vals_ok"] and prem_equiv and concl_rel):
+        p_ax = _axioms("_prem_equiv") if flags["has_prem_equiv"] else []
+        c_ax = _axioms("_concl_rel")
+        if _is_qualified_axioms(p_ax) and _is_qualified_axioms(c_ax):
+            merged_ax = sorted(set(p_ax or []) | set(c_ax or []))
+            return _classify_relation_strict(
+                defeq=defeq,
+                fwd=True,
+                bwd=True,
+                sep=False,
+                fwd_axioms=merged_ax,
+                bwd_axioms=merged_ax,
+                sep_axioms=_axioms("_sep"),
+                defeq_axioms=_axioms("_defeq"),
+                elapsed_ms=elapsed_ms,
+                structural_reason=structural_reason,
+            )
 
-    if effective_bwd and not effective_fwd:
-        return EquivalenceResult(
-            relation="WEAKER",
-            forward_proved=False,
-            backward_proved=True,
-            separated_proved=False,
-            sa_pass=False,
-            sa_pass_soft=0.5,
-            shadow_results=[False],
-            elapsed_ms=elapsed_ms,
-            note="Kernel proved Base → Head, but NOT Head → Base (statement weakened in PR).",
-        )
-
-    if effective_fwd and effective_bwd:
-        return EquivalenceResult(
-            relation="EQUIVALENT",
-            forward_proved=True,
-            backward_proved=True,
-            separated_proved=False,
-            sa_pass=True,
-            sa_pass_soft=1.0,
-            shadow_results=[True],
-            elapsed_ms=elapsed_ms,
-            note="Kernel proved bidirectional equivalence (Head ↔ Base).",
-        )
-
-    if effective_fwd and not effective_bwd:
-        return EquivalenceResult(
-            relation="STRONGER",
-            forward_proved=True,
-            backward_proved=False,
-            separated_proved=False,
-            sa_pass=False,
-            sa_pass_soft=0.5,
-            shadow_results=[True],
-            elapsed_ms=elapsed_ms,
-            note="Kernel proved Head → Base (PR statement is at least as strong as Base).",
-        )
-
-    return EquivalenceResult(
-        relation="INCOMPARABLE",
-        forward_proved=False,
-        backward_proved=False,
-        separated_proved=False,
-        sa_pass=False,
-        sa_pass_soft=0.0,
-        shadow_results=[False],
+    return _classify_relation_strict(
+        defeq=defeq,
+        fwd=eff_fwd,
+        bwd=eff_bwd,
+        sep=sep,
+        fwd_axioms=eff_fwd_ax,
+        bwd_axioms=eff_bwd_ax,
+        sep_axioms=_axioms("_sep"),
+        fwd_rel=fwd_rel,
+        bwd_rel=bwd_rel,
+        fwd_rel_axioms=_axioms("_fwd_rel"),
+        bwd_rel_axioms=_axioms("_bwd_rel"),
+        defeq_axioms=_axioms("_defeq"),
         elapsed_ms=elapsed_ms,
-        note="Modified theorem statement is not definitionally equal to Base and equivalence could not be proved.",
+        structural_reason=structural_reason,
     )
 
+_RECEIPT_MARKER = "__LF_RECEIPT__ "
+
+_LEAN_COLLECT_DEPS_DEF = (
+    "private def _lfCollectDeps (env : Lean.Environment) (root : Lean.Name) "
+    "(forbidden : Array Lean.Name) : Prod (Array String) Bool := Id.run do\n"
+    "  let mut visited : Lean.NameSet := {}\n"
+    "  let mut stack : Array Lean.Name := #[root]\n"
+    "  let mut complete : Bool := true\n"
+    "  let mut badDep : Array String := #[]\n"
+    "  while !stack.isEmpty do\n"
+    "    let n := stack.back!\n"
+    "    stack := stack.pop\n"
+    "    if visited.contains n then\n"
+    "      continue\n"
+    "    visited := visited.insert n\n"
+    "    match env.find? n with\n"
+    "    | none =>\n"
+    "      complete := false\n"
+    "    | some ci =>\n"
+    "      let used : Array Lean.Name :=\n"
+    "        match ci.value? with\n"
+    "        | some v => v.getUsedConstants\n"
+    "        | none => #[]\n"
+    "      for u in used do\n"
+    "        if u == root || forbidden.contains u then\n"
+    "          badDep := badDep.push u.toString\n"
+    "        if !visited.contains u then\n"
+    "          stack := stack.push u\n"
+    "  return (badDep, complete)\n"
+)
+
+
+def _diff_env_digest(
+    *,
+    merged_imp: str,
+    base_source: str,
+    head_source: str,
+    lean_version: str | None = None,
+) -> str:
+    return canonical_digest(
+        {
+            "lean_version": lean_version or "lean4",
+            "imports": merged_imp.strip(),
+            "base_source_sha256": hashlib.sha256(base_source.encode("utf-8")).hexdigest(),
+            "head_source_sha256": hashlib.sha256(head_source.encode("utf-8")).hexdigest(),
+        },
+        namespace="diff_env",
+    )
+
+
+def _lean_name_literal(name: str) -> str:
+    return f"`{name}"
+
+
+def _build_single_direction_theorem_block(
+    direction: str,
+    *,
+    head_lvl_suf: str,
+    base_lvl_suf: str,
+    all_lvl_suf: str,
+    unfold_local_tac: str,
+) -> tuple[str, str]:
+    if direction == "HEAD_TO_BASE":
+        return (
+            "_fwd",
+            (
+                f"theorem _fwd{all_lvl_suf} (h : _Cand{head_lvl_suf}) : _Ref{base_lvl_suf} := by\n"
+                f"  unfold _Cand _Ref at *; {unfold_local_tac}\n"
+                f"  {_BEQ_TACTIC_CHAIN}\n"
+            ),
+        )
+    if direction == "BASE_TO_HEAD":
+        return (
+            "_bwd",
+            (
+                f"theorem _bwd{all_lvl_suf} (h : _Ref{base_lvl_suf}) : _Cand{head_lvl_suf} := by\n"
+                f"  unfold _Cand _Ref at *; {unfold_local_tac}\n"
+                f"  {_BEQ_TACTIC_CHAIN}\n"
+            ),
+        )
+    if direction == "SEPARATION":
+        return (
+            "_sep",
+            (
+                f"theorem _sep{all_lvl_suf} : ¬ (_Cand{head_lvl_suf} ↔ _Ref{base_lvl_suf}) := by\n"
+                f"  unfold _Cand _Ref; {unfold_local_tac}\n"
+                "  intro hiff\n"
+                "  first | grind | (revert hiff; decide) | (simp_all; done) | omega\n"
+            ),
+        )
+    raise ValueError(f"Unsupported relation receipt direction: {direction!r}")
+
+
+def _collect_diff_kernel_receipts(
+    *,
+    targets: list[tuple[int, DeclIR, DeclIR, list[str]]],
+    base_source: str,
+    head_source: str,
+    cwd: Path,
+    lake_root: Path | None,
+    timeout_s: float,
+    allow_meta_exec: bool,
+    base_file_def_names: set[str] | None,
+    head_file_def_names: set[str] | None,
+) -> tuple[str, dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, str]]]:
+    """Run one standalone Lean 4 kernel check (no worker IO isolation) for qualified diff directions.
+
+    Returns ``(environment_digest, receipts_by_decl, snippets_by_decl)``.
+    Fails closed (omitting receipts) on timeout, non-zero error, or incomplete JSON output.
+    """
+    imp_b, body_b = _split_imports_and_body(base_source, allow_meta_exec=allow_meta_exec)
+    imp_h, body_h = _split_imports_and_body(head_source, allow_meta_exec=allow_meta_exec)
+    merged_imp = _merge_imports(imp_b, imp_h)
+    env_digest = _diff_env_digest(
+        merged_imp=merged_imp,
+        base_source=base_source,
+        head_source=head_source,
+    )
+    if not targets:
+        return env_digest, {}, {}
+
+    lean_exe = shutil.which("lean")
+    lake_exe = shutil.which("lake") if lake_root is not None else None
+    if not lean_exe and not lake_exe:
+        return env_digest, {}, {}
+
+    # Strip any existing `import Lean` duplicate when injecting it at top.
+    imp_lines = [ln for ln in merged_imp.splitlines() if ln.strip() != "import Lean"]
+    cleaned_imp = ("\n".join(imp_lines) + "\n") if imp_lines else ""
+
+    ns_header = (
+        "import Lean\n"
+        f"{cleaned_imp}"
+        "set_option debug.skipKernelTC false\n"
+        "set_option maxHeartbeats 80000\n"
+        "set_option maxRecDepth 512\n"
+        "set_option linter.unusedVariables false\n"
+        "set_option autoImplicit true\n\n"
+        "namespace _LFBase\n"
+        f"{body_b}\n"
+        "end _LFBase\n\n"
+        "namespace _LFHead\n"
+        f"{body_h}\n"
+        "end _LFHead\n\n"
+        f"{_LEAN_COLLECT_DEPS_DEF}\n"
+        "namespace _LeanFaithDiffReceipt\n\n"
+        "private abbrev _lf_typeof.{_lf_u} {α : Sort _lf_u} (_ : α) : Sort _lf_u := α\n\n"
+    )
+
+    body_blocks: list[str] = []
+    check_entries: list[str] = []
+    expected_keys: dict[tuple[str, str], tuple[DeclIR, DeclIR, str]] = {}
+    snippets_by_decl: dict[str, dict[str, str]] = {}
+
+    for idx, bd, hd, directions in targets:
+        if not directions:
+            continue
+        base_lvls = [lv for lv in bd.levelParams if lv]
+        head_lvls = [lv for lv in hd.levelParams if lv]
+        all_lvls = list(dict.fromkeys([*head_lvls, *base_lvls]))
+        base_lvl_suf = f".{{{', '.join(base_lvls)}}}" if base_lvls else ""
+        head_lvl_suf = f".{{{', '.join(head_lvls)}}}" if head_lvls else ""
+        all_lvl_suf = f".{{{', '.join(all_lvls)}}}" if all_lvls else ""
+
+        base_local_names = [
+            d.name for d in bd.localDefs
+            if base_file_def_names is None or d.name in base_file_def_names
+        ]
+        head_local_names = [
+            d.name for d in hd.localDefs
+            if head_file_def_names is None or d.name in head_file_def_names
+        ]
+        base_local_set = set(base_local_names)
+        head_local_set = set(head_local_names)
+        unfold_all_local = list(dict.fromkeys([
+            *(f"_LFBase.{d.name}" if d.name in base_local_set else d.name for d in bd.localDefs if d.kind == "def"),
+            *(f"_LFHead.{d.name}" if d.name in head_local_set else d.name for d in hd.localDefs if d.kind == "def"),
+        ]))
+        unfold_local_tac = f"(try simp only [{', '.join(unfold_all_local)}] at *); " if unfold_all_local else ""
+
+        cand_stmt_ns = _rewrite_for_ns(hd.probeType or hd.prettyType, head_local_names, "_LFHead")
+        ref_stmt_ns = _rewrite_for_ns(bd.probeType or bd.prettyType, base_local_names, "_LFBase")
+
+        thm_blocks: list[str] = []
+        forbidden_lits = ", ".join(
+            [
+                _lean_name_literal(f"_LFBase.{bd.declName}"),
+                _lean_name_literal(f"_LFHead.{hd.declName}"),
+            ]
+        )
+        for direction in directions:
+            thm_short, thm_code = _build_single_direction_theorem_block(
+                direction,
+                head_lvl_suf=head_lvl_suf,
+                base_lvl_suf=base_lvl_suf,
+                all_lvl_suf=all_lvl_suf,
+                unfold_local_tac=unfold_local_tac,
+            )
+            thm_blocks.append(thm_code)
+            full_thm = f"_LeanFaithDiffReceipt._D{idx}.{thm_short}"
+            check_entries.append(
+                f"({json.dumps(hd.declName)}, {json.dumps(direction)}, {_lean_name_literal(full_thm)}, #[{forbidden_lits}])"
+            )
+            expected_keys[(hd.declName, direction)] = (bd, hd, full_thm)
+            standalone_snip = (
+                f"{cleaned_imp}"
+                "set_option debug.skipKernelTC false\n"
+                "set_option maxHeartbeats 80000\n"
+                "set_option maxRecDepth 512\n"
+                "set_option linter.unusedVariables false\n"
+                "set_option autoImplicit true\n\n"
+                "namespace _LFBase\n"
+                f"{body_b}\n"
+                "end _LFBase\n\n"
+                "namespace _LFHead\n"
+                f"{body_h}\n"
+                "end _LFHead\n\n"
+                "namespace _LeanFaithDiffProof\n"
+                f"private abbrev _Cand{head_lvl_suf} : Prop := ({cand_stmt_ns})\n"
+                f"private abbrev _Ref{base_lvl_suf}  : Prop := ({ref_stmt_ns})\n\n"
+                f"{thm_code}"
+                "end _LeanFaithDiffProof\n"
+            )
+            snippets_by_decl.setdefault(hd.declName, {})[direction] = standalone_snip
+
+        body_blocks.append(
+            f"namespace _D{idx}\n"
+            f"private abbrev _Cand{head_lvl_suf} : Prop := ({cand_stmt_ns})\n"
+            f"private abbrev _Ref{base_lvl_suf}  : Prop := ({ref_stmt_ns})\n\n"
+            + "\n".join(thm_blocks)
+            + f"end _D{idx}\n"
+        )
+
+    if not check_entries:
+        return env_digest, {}, {}
+
+    eval_block = (
+        "end _LeanFaithDiffReceipt\n\n"
+        "#eval show Lean.Elab.Command.CommandElabM Unit from do\n"
+        "  let env ← Lean.getEnv\n"
+        f"  let checks : Array (Prod String (Prod String (Prod Lean.Name (Array Lean.Name)))) := #[{', '.join(check_entries)}]\n"
+        "  for (declKey, (dir, (thmName, forbidden))) in checks do\n"
+        "    match env.find? thmName with\n"
+        "    | none =>\n"
+        f"      IO.println ({json.dumps(_RECEIPT_MARKER)} ++ (Lean.Json.mkObj [(\"decl\", Lean.Json.str declKey), (\"direction\", Lean.Json.str dir), (\"present\", Lean.Json.bool false)]).compress)\n"
+        "    | some ci =>\n"
+        "      let val? : Option Lean.Expr :=\n"
+        "        match ci with\n"
+        "        | .thmInfo ti => some ti.value\n"
+        "        | _ => none\n"
+        "      let valClosed : Bool :=\n"
+        "        match val? with\n"
+        "        | some v => !v.hasExprMVar && !v.hasLevelMVar && !v.hasFVar\n"
+        "        | none => false\n"
+        "      let typeClosed : Bool := !ci.type.hasExprMVar && !ci.type.hasLevelMVar && !ci.type.hasFVar\n"
+        "      let closed : Bool := valClosed && typeClosed\n"
+        "      let (badDeps, depsComplete) := _lfCollectDeps env thmName forbidden\n"
+        "      let acyclic : Bool := badDeps.isEmpty\n"
+        "      let mut replayOk : Bool := false\n"
+        "      let mut errMsg : String := \"\"\n"
+        "      match val? with\n"
+        "      | some v =>\n"
+        "        let freshName := thmName ++ `_lf_recheck\n"
+        "        let rDecl := Lean.Declaration.thmDecl {\n"
+        "          name := freshName,\n"
+        "          levelParams := ci.levelParams,\n"
+        "          type := ci.type,\n"
+        "          value := v\n"
+        "        }\n"
+        "        match env.addDeclCore 0 0 rDecl none true with\n"
+        "        | .ok _ => replayOk := true\n"
+        "        | .error _ =>\n"
+        "          replayOk := false\n"
+        "          errMsg := \"kernel_error\"\n"
+        "      | none =>\n"
+        "        errMsg := \"missing_value\"\n"
+        "      let axArr : Array Lean.Name ← Lean.Elab.Command.liftCoreM (Lean.collectAxioms thmName)\n"
+        "      let (defeqOk, ppTy) : Prod Bool String ← Lean.Elab.Command.liftTermElabM (do\n"
+        "        let pp := ((← Lean.Meta.ppExpr ci.type).pretty)\n"
+        "        let ok : Bool ←\n"
+        "          match val? with\n"
+        "          | some v => do\n"
+        "            let inf ← Lean.Meta.inferType v\n"
+        "            Lean.Meta.isDefEq inf ci.type\n"
+        "          | none => pure false\n"
+        "        return (ok, pp))\n"
+        "      let j := Lean.Json.mkObj [\n"
+        "        (\"decl\", Lean.Json.str declKey),\n"
+        "        (\"direction\", Lean.Json.str dir),\n"
+        "        (\"present\", Lean.Json.bool true),\n"
+        "        (\"theorem_name\", Lean.Json.str thmName.toString),\n"
+        "        (\"pp_type\", Lean.Json.str ppTy),\n"
+        "        (\"level_params\", Lean.Json.arr (ci.levelParams.toArray.map (fun n => Lean.Json.str n.toString))),\n"
+        "        (\"axioms\", Lean.Json.arr (axArr.map (fun n => Lean.Json.str n.toString))),\n"
+        "        (\"defeq\", Lean.Json.bool defeqOk),\n"
+        "        (\"closed\", Lean.Json.bool closed),\n"
+        "        (\"acyclic\", Lean.Json.bool acyclic),\n"
+        "        (\"axioms_complete\", Lean.Json.bool depsComplete),\n"
+        "        (\"replay_ok\", Lean.Json.bool replayOk),\n"
+        "        (\"error\", Lean.Json.str errMsg)\n"
+        "      ]\n"
+        f"      IO.println ({json.dumps(_RECEIPT_MARKER)} ++ j.compress)\n"
+    )
+    full_code = ns_header + "\n".join(body_blocks) + "\n" + eval_block
+    eff_timeout = _diff_equiv_timeout(timeout_s, lake_root, merged_imp, len(targets))
+
+    receipts_by_decl: dict[str, dict[str, dict[str, Any]]] = {}
+    with tempfile.TemporaryDirectory() as td:
+        tmp_file = Path(td) / "LeanFaithDiffReceipts.lean"
+        tmp_file.write_text(full_code, encoding="utf-8")
+        cmd = (
+            [lake_exe, "env", "lean", str(tmp_file)]
+            if (lake_exe is not None and lake_root is not None)
+            else [lean_exe or "lean", str(tmp_file)]
+        )
+        run_cwd = lake_root if (lake_exe is not None and lake_root is not None) else cwd
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(run_cwd),
+                env=_base_env(run_cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=eff_timeout,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return env_digest, {}, {}
+
+    if proc.returncode != 0:
+        return env_digest, {}, {}
+
+    for line in proc.stdout.splitlines():
+        idx_mk = line.find(_RECEIPT_MARKER)
+        if idx_mk < 0:
+            continue
+        raw_json = line[idx_mk + len(_RECEIPT_MARKER):].strip()
+        try:
+            rec = json.loads(raw_json)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or not rec.get("present"):
+            continue
+        decl_key = str(rec.get("decl") or "")
+        direction = str(rec.get("direction") or "")
+        key = (decl_key, direction)
+        if key not in expected_keys:
+            continue
+        bd, hd, _full_thm = expected_keys[key]
+        axioms_raw = rec.get("axioms")
+        if not isinstance(axioms_raw, list):
+            continue
+        axioms_list = [str(a) for a in axioms_raw]
+        level_params = [str(lp) for lp in (rec.get("level_params") or [])]
+        pp_type = str(rec.get("pp_type") or "")
+        goal_digest = canonical_digest(
+            {
+                "direction": direction,
+                "base_decl": bd.declName,
+                "head_decl": hd.declName,
+                "base_type": bd.probeType or bd.prettyType,
+                "head_type": hd.probeType or hd.prettyType,
+            },
+            namespace="diff_goal",
+        )
+        term_type_digest = canonical_digest(
+            {"pp_type": pp_type, "level_params": level_params},
+            namespace="diff_term_type",
+        )
+        receipts_by_decl.setdefault(decl_key, {})[direction] = {
+            "goal_digest": goal_digest,
+            "term_type_digest": term_type_digest,
+            "environment_digest": env_digest,
+            "universes": level_params,
+            "axioms": axioms_list,
+            "defeq": bool(rec.get("defeq")),
+            "closed": bool(rec.get("closed")),
+            "acyclic": bool(rec.get("acyclic")),
+            "axioms_complete": bool(rec.get("axioms_complete")),
+            "replay_ok": bool(rec.get("replay_ok")),
+            "theorem_name": str(rec.get("theorem_name") or ""),
+            "pp_type": pp_type,
+        }
+
+    return env_digest, receipts_by_decl, snippets_by_decl
 
 def check_diff_statement_preservation_batch(
     pairs: list[tuple[DeclIR, DeclIR]],
@@ -1238,6 +1723,7 @@ def check_diff_statement_preservation_batch(
         )
         combined = f"{res.stdout}\n{res.stderr}"
         hits = parse_print_axioms_hits(combined)
+        axiom_lists = _parse_axiom_lists(combined)
         err_lines = find_lean_error_lines(combined)
         header_errs = {ln: msg for ln, msg in err_lines.items() if ln <= header_end_line}
 
@@ -1282,7 +1768,66 @@ def check_diff_statement_preservation_batch(
                     flags=flags_by_idx[i],
                     hits=hits,
                     elapsed_ms=per_decl_ms,
+                    axiom_lists=axiom_lists,
                 )
+
+        # Standalone Lean 4 kernel receipt extraction for qualified relation directions
+        if not res.timed_out:
+            receipt_targets: list[tuple[int, DeclIR, DeclIR, list[str]]] = []
+            for i, (bd, hd) in enumerate(batch_pairs):
+                eq_r = batch_out.get(hd.declName)
+                if eq_r is None or eq_r.evidence_conflict or eq_r.relation == "ERROR":
+                    continue
+                dirs: list[str] = []
+                if eq_r.forward_qualified:
+                    dirs.append("HEAD_TO_BASE")
+                if eq_r.backward_qualified:
+                    dirs.append("BASE_TO_HEAD")
+                if eq_r.separation_qualified:
+                    dirs.append("SEPARATION")
+                if dirs:
+                    receipt_targets.append((i, bd, hd, dirs))
+            if receipt_targets:
+                env_digest, recs_by_decl, snips_by_decl = _collect_diff_kernel_receipts(
+                    targets=receipt_targets,
+                    base_source=base_source,
+                    head_source=head_source,
+                    cwd=cwd,
+                    lake_root=lake_root,
+                    timeout_s=timeout_s,
+                    allow_meta_exec=allow_meta_exec,
+                    base_file_def_names=base_file_def_names,
+                    head_file_def_names=head_file_def_names,
+                )
+                for _i, _bd, hd, _dirs in receipt_targets:
+                    eq_r = batch_out[hd.declName]
+                    got_recs = recs_by_decl.get(hd.declName, {})
+                    got_snips = snips_by_decl.get(hd.declName, {})
+                    missing_dirs = [d for d in _dirs if not isinstance(got_recs.get(d), dict)]
+                    updates: dict[str, Any] = {
+                        "environment_digest": env_digest,
+                        "direction_proof_receipts": got_recs,
+                        "proof_artifacts": got_snips,
+                    }
+                    if missing_dirs:
+                        orig_rel = eq_r.relation
+                        if "HEAD_TO_BASE" in missing_dirs:
+                            updates["forward_qualified"] = False
+                            updates["forward_proved"] = False
+                        if "BASE_TO_HEAD" in missing_dirs:
+                            updates["backward_qualified"] = False
+                            updates["backward_proved"] = False
+                        if "SEPARATION" in missing_dirs:
+                            updates["separation_qualified"] = False
+                            updates["separated_proved"] = False
+                        if orig_rel in ("WEAKER", "STRONGER", "SEPARATED", "EQUIVALENT"):
+                            updates["relation"] = "INCOMPARABLE"
+                        if orig_rel in ("WEAKER", "SEPARATED"):
+                            updates["structural_risk"] = True
+                        updates["receipt_incomplete_reason"] = f"receipt_missing:{','.join(missing_dirs)}"
+                        missing_note = f"Missing kernel proof receipt(s) for direction(s): {', '.join(missing_dirs)}."
+                        updates["note"] = f"{eq_r.note} | {missing_note}" if eq_r.note else missing_note
+                    batch_out[hd.declName] = eq_r.model_copy(update=updates)
         return batch_out
 
     # Fast path: declarations referencing zero in-file definitions run directly on the worker's

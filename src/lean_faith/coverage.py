@@ -25,11 +25,28 @@ from rich.panel import Panel
 from rich.table import Table
 
 from lean_faith import __version__
-from lean_faith.ir import DeclAuditResult, Severity
-from lean_faith.pipeline import AuditConfig, audit_path
+from lean_faith.audit_policy import resolve_effective_policy
+from lean_faith.audit_result import (
+    AuditReportV2,
+    CheckStatus,
+    CompletenessStatus,
+    TargetKind,
+    TargetResolutionStatus,
+    canonical_digest,
+    make_declaration_ref,
+    normalize_rel_path,
+)
+from lean_faith.ir import AuditReport, DeclAuditResult, Severity
+from lean_faith.pipeline import AuditConfig, AuditRequest, audit_v2_with_v1
+from lean_faith.report_compat import extract_display_status, project_v1
 from lean_faith.spec_resolver import (
     BlueprintNode,
     collect_project_blueprint_nodes,
+)
+from lean_faith.target_resolution import (
+    TargetIndex,
+    TargetIndexEntry,
+    resolve_targets,
 )
 
 CoverageState = Literal["Formalized", "Partial", "Statement only", "Blueprint only", "Missing"]
@@ -68,6 +85,8 @@ class CoverageItemResult(BaseModel):
     state: CoverageState
     tcb_tainted: bool = False
     matched_decls: list[str] = Field(default_factory=list)
+    missing_refs: list[str] = Field(default_factory=list)
+    ambiguous_refs: list[str] = Field(default_factory=list)
     uses: list[str] = Field(default_factory=list)
     finding_rules: list[str] = Field(default_factory=list)
     max_severity: str = "none"
@@ -84,6 +103,15 @@ class CoverageReport(BaseModel):
     counts: dict[str, int] = Field(default_factory=dict)
     items: list[CoverageItemResult] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+    request_ok: bool = True
+    completeness: str = "complete"
+    scope: str = "configured"
+    alignment: str = "not_requested"
+    max_severity: str | None = None
+    exit_code: int = 0
+    empty_reason: str | None = None
+    legacy_unverified: bool = False
+    incomplete_reasons: list[str] = Field(default_factory=list)
 
 
 def _normalize_id(s: str) -> str:
@@ -202,64 +230,172 @@ def extract_paper_items(target_path: Path, paper_path: Path | None = None) -> li
     return list(items_by_id.values())
 
 
-def _match_item_to_results(item: PaperItem, results: list[DeclAuditResult]) -> list[DeclAuditResult]:
-    """Deterministic multi-stage matching from a PaperItem to audited Lean declarations."""
+def _build_coverage_index(
+    results: list[DeclAuditResult],
+    base_root: Path | None = None,
+) -> tuple[TargetIndex, dict[str, DeclAuditResult]]:
+    proj = (base_root.name if base_root is not None else "") or "lean-faith"
+    entries: list[TargetIndexEntry] = []
+    by_tid: dict[str, DeclAuditResult] = {}
+    seen_tids: dict[str, int] = {}
+
+    for r in results:
+        raw_fp = Path(r.file_path)
+        if base_root is not None:
+            try:
+                rel = normalize_rel_path(raw_fp.resolve().relative_to(base_root.resolve()).as_posix())
+            except ValueError:
+                rel = normalize_rel_path(raw_fp.name)
+        else:
+            rel = normalize_rel_path(raw_fp.name or "unknown.lean")
+        snap = canonical_digest({"path": rel, "fp": r.fingerprint}, namespace="cov_snapshot")
+        td = canonical_digest({"decl": r.decl_name, "type": r.pretty_type}, namespace="decl_type")
+        ref = make_declaration_ref(
+            project=proj,
+            path=rel,
+            snapshot=snap,
+            full_name=r.decl_name,
+            type_digest=td,
+            snapshot_complete=(r.probe_status != "incomplete"),
+        )
+        cnt = seen_tids.get(ref.target_id, 0) + 1
+        seen_tids[ref.target_id] = cnt
+        if cnt > 1:
+            ref = ref.model_copy(update={"target_id": f"{ref.target_id}_{cnt}"})
+        by_tid[ref.target_id] = r
+        entries.append(
+            TargetIndexEntry(
+                target=ref,
+                file_path=raw_fp,
+                full_name=r.decl_name,
+                short_name=r.decl_name.rsplit(".", 1)[-1],
+                excluded=False,
+            )
+        )
+    entries.sort(key=lambda e: (e.target.path or "", e.full_name or "", e.target.target_id))
+    return TargetIndex(project=proj, entries=entries), by_tid
+
+
+def _resolve_item_references(
+    item: PaperItem,
+    results: list[DeclAuditResult],
+    *,
+    index: TargetIndex | None = None,
+    by_tid: dict[str, DeclAuditResult] | None = None,
+) -> tuple[list[DeclAuditResult], list[str], list[str]]:
+    """Resolve explicit Lean references strictly without suffix or title guessing.
+
+    Returns ``(matched_results, missing_refs, ambiguous_refs)``.
+    When ``item.declared_lean_decls`` is present, every reference is checked individually
+    via :func:`target_resolution.resolve_targets` and title guessing is disabled.
+    """
+    if index is None or by_tid is None:
+        index, by_tid = _build_coverage_index(results)
+
     matched: list[DeclAuditResult] = []
-    seen: set[str] = set()
+    seen_keys: set[tuple[str, str]] = set()
+    missing_refs: list[str] = []
+    ambiguous_refs: list[str] = []
 
     def _add(r: DeclAuditResult) -> None:
-        if r.decl_name not in seen:
-            seen.add(r.decl_name)
+        key = (r.file_path, r.decl_name)
+        if key not in seen_keys:
+            seen_keys.add(key)
             matched.append(r)
 
-    # 1. Exact Blueprint node ID match or declared `\lean{...}` match
+    if item.declared_lean_decls:
+        resolutions, _ = resolve_targets(item.declared_lean_decls, index)
+        for res in resolutions:
+            if res.status == TargetResolutionStatus.RESOLVED:
+                for tid in res.matched_ids:
+                    hit = by_tid.get(tid)
+                    if hit is not None:
+                        _add(hit)
+            elif res.status == TargetResolutionStatus.AMBIGUOUS:
+                ambiguous_refs.append(res.requested_name)
+            else:
+                missing_refs.append(res.requested_name)
+        return matched, missing_refs, ambiguous_refs
+
+    # No explicit \lean{...} references: honor exact bound Blueprint node ID first.
     for r in results:
         if r.blueprint_node_id and r.blueprint_node_id == item.item_id:
             _add(r)
-            continue
-        short = r.decl_name.split(".")[-1]
-        for ref in item.declared_lean_decls:
-            if ref in (r.decl_name, short) or ref.endswith("." + short) or r.decl_name.endswith("." + ref):
-                _add(r)
-                break
-
     if matched:
-        return matched
+        return matched, [], []
 
-    # 2. Normalized identifier match against item_id / title
+    # Fallback only when no explicit reference was declared and unambiguous.
     want_norms = {_normalize_id(item.item_id)}
     if item.title and len(item.title) <= 64:
         want_norms.add(_normalize_id(item.title))
     want_norms.discard("")
+    norm_hits: list[DeclAuditResult] = []
     for r in results:
         short_norm = _normalize_id(r.decl_name.split(".")[-1])
         full_norm = _normalize_id(r.decl_name)
         if len(short_norm) >= 5 and (short_norm in want_norms or full_norm in want_norms):
-            _add(r)
+            norm_hits.append(r)
+    if len(norm_hits) == 1:
+        _add(norm_hits[0])
+    elif len(norm_hits) > 1:
+        ambiguous_refs.append(item.item_id)
+    return matched, missing_refs, ambiguous_refs
+
+
+def _match_item_to_results(item: PaperItem, results: list[DeclAuditResult]) -> list[DeclAuditResult]:
+    """Backwards-compatible helper returning strictly matched declarations for ``item``."""
+    matched, _, _ = _resolve_item_references(item, results)
     return matched
 
 
-def audit_paper_coverage(
+def _collect_incomplete_decl_names(report_v2: AuditReportV2) -> dict[str, list[str]]:
+    """Map incomplete/error required checks (including non-L2) onto declaration names."""
+    targets_by_id = {t.target_id: t for t in report_v2.targets}
+    by_decl: dict[str, list[str]] = {}
+    for chk in report_v2.checks:
+        if not chk.required or chk.status not in {CheckStatus.INCOMPLETE, CheckStatus.ERROR}:
+            continue
+        detail = "; ".join(chk.reasons) if chk.reasons else (chk.reason_code or chk.status.value)
+        label = f"{chk.layer.value}:{chk.check_kind} ({detail})"
+        for tid in chk.target_ids:
+            tref = targets_by_id.get(tid)
+            if tref is None:
+                continue
+            names: list[str] = []
+            if tref.full_name:
+                names.append(tref.full_name)
+            if tref.kind == TargetKind.JOINT:
+                for mid in tref.member_ids:
+                    mt = targets_by_id.get(mid)
+                    if mt is not None and mt.full_name:
+                        names.append(mt.full_name)
+            elif tref.kind == TargetKind.DIFF_PAIR and tref.head_id in targets_by_id:
+                ht = targets_by_id[tref.head_id]
+                if ht.full_name:
+                    names.append(ht.full_name)
+            for nm in dict.fromkeys(names):
+                by_decl.setdefault(nm, [])
+                if label not in by_decl[nm]:
+                    by_decl[nm].append(label)
+    return by_decl
+
+
+def consume(
+    report_v2: AuditReportV2,
     target_path: Path,
     paper_path: Path | None = None,
-    run_probes: bool = False,
-    run_llm: bool = False,
-    model: str = "deepseek-chat",
-    judge_model: str | None = None,
-    provider: str | None = None,
-    base_url: str | None = None,
+    *,
+    base_v1: AuditReport | None = None,
+    requested_mode: str = "auto",
 ) -> CoverageReport:
-    """Compute the LeanTrail 5-state coverage matrix enriched with TCB & semantic findings."""
+    """Consume a sealed :class:`AuditReportV2` into a LeanTrail 5-state coverage matrix."""
+    _ = requested_mode
     items = extract_paper_items(target_path, paper_path=paper_path)
-    audit_cfg = AuditConfig(
-        run_probes=run_probes,
-        run_llm=run_llm,
-        model=model,
-        judge_model=judge_model,
-        provider=provider,
-        base_url=base_url,
-    )
-    report = audit_path(target_path, audit_cfg)
+    status = extract_display_status(report_v2)
+    report = project_v1(report_v2, base_v1=base_v1)
+    inc_by_decl = _collect_incomplete_decl_names(report_v2)
+    is_legacy = bool(status["legacy_unverified"])
+    is_fatal = report_v2.decision.completeness == CompletenessStatus.FATAL
 
     counts: dict[str, int] = {
         "Formalized": 0,
@@ -270,16 +406,31 @@ def audit_paper_coverage(
     }
     cov_items: list[CoverageItemResult] = []
 
+    base_root = target_path if target_path.is_dir() else target_path.parent
+    cov_index, cov_by_tid = _build_coverage_index(report.results, base_root=base_root)
+
     for item in items:
-        matched = _match_item_to_results(item, report.results)
+        matched, missing_refs, ambiguous_refs = _resolve_item_references(
+            item,
+            report.results,
+            index=cov_index,
+            by_tid=cov_by_tid,
+        )
         if not matched:
             state: CoverageState = "Blueprint only" if item.in_blueprint else "Missing"
-            action = (
-                f"Create Lean 4 statement stub(s) for `{', '.join(item.declared_lean_decls) or item.item_id}` "
-                "and run `lean-faith audit` before proving."
-                if item.in_blueprint
-                else f"Add Blueprint entry and formalize `{item.title}` in Lean 4."
-            )
+            if ambiguous_refs:
+                ev_msg = f"Source: {item.source} (ambiguous reference(s): {', '.join(ambiguous_refs)})"
+                action = (
+                    f"Disambiguate Lean reference(s) `{', '.join(ambiguous_refs)}` using full qualified names."
+                )
+            else:
+                ev_msg = f"Source: {item.source} (no matching Lean declaration found)"
+                action = (
+                    f"Create Lean 4 statement stub(s) for `{', '.join(item.declared_lean_decls) or item.item_id}` "
+                    "and run `lean-faith audit` before proving."
+                    if item.in_blueprint
+                    else f"Add Blueprint entry and formalize `{item.title}` in Lean 4."
+                )
             counts[state] += 1
             cov_items.append(
                 CoverageItemResult(
@@ -287,8 +438,10 @@ def audit_paper_coverage(
                     kind=item.kind,
                     title=item.title,
                     state=state,
+                    missing_refs=missing_refs,
+                    ambiguous_refs=ambiguous_refs,
                     uses=item.uses,
-                    evidence=f"Source: {item.source} (no matching Lean declaration found)",
+                    evidence=ev_msg,
                     next_action=action,
                 )
             )
@@ -304,14 +457,31 @@ def audit_paper_coverage(
         )
         all_pre_proof = all(r.lifecycle_stage == "pre-proof" for r in matched)
         any_pre_proof = any(r.lifecycle_stage == "pre-proof" for r in matched)
-        any_incomplete = any(r.probe_status == "incomplete" for r in matched)
+        extra_inc_labels = [
+            lbl for r in matched for lbl in inc_by_decl.get(r.decl_name, [])
+        ]
+        any_incomplete = (
+            any(r.probe_status == "incomplete" for r in matched)
+            or bool(extra_inc_labels)
+            or is_legacy
+            or is_fatal
+        )
+        has_missing_or_ambig = bool(missing_refs or ambiguous_refs)
         max_sev = (
             max((f.severity for f in all_findings), key=lambda s: s.rank()).value
             if all_findings
-            else ("incomplete" if any_incomplete else "pass")
+            else ("incomplete" if (any_incomplete or has_missing_or_ambig) else "pass")
         )
 
-        if all_pre_proof:
+        if has_missing_or_ambig:
+            state = "Partial"
+            gap_parts: list[str] = []
+            if missing_refs:
+                gap_parts.append(f"missing: {', '.join(missing_refs)}")
+            if ambiguous_refs:
+                gap_parts.append(f"ambiguous: {', '.join(ambiguous_refs)}")
+            action = f"Resolve remaining Lean reference(s) for `{item.item_id}` ({'; '.join(gap_parts)})."
+        elif all_pre_proof:
             state = "Statement only"
             action = (
                 f"Fix specification defect(s) ({', '.join(rules)}) then prove `{', '.join(r.decl_name for r in matched)}`."
@@ -324,8 +494,12 @@ def audit_paper_coverage(
                 action = f"Eliminate untrusted axioms / TCB expansion ({', '.join(rules)}) in {', '.join(r.decl_name for r in matched)}."
             elif severe_defect:
                 action = f"Repair semantic/vacuity defect ({', '.join(rules)}) in {', '.join(r.decl_name for r in matched)}."
+            elif is_legacy:
+                action = f"Re-run live audit for {', '.join(r.decl_name for r in matched)} (legacy_unverified)."
+            elif extra_inc_labels:
+                action = f"Re-run incomplete checks ({', '.join(dict.fromkeys(extra_inc_labels))}) for {', '.join(r.decl_name for r in matched)}."
             elif any_incomplete:
-                action = f"Re-run incomplete Layer 2 probes for {', '.join(r.decl_name for r in matched)}."
+                action = f"Re-run incomplete checks for {', '.join(r.decl_name for r in matched)}."
             else:
                 action = f"Complete remaining sorry sub-declarations for `{item.item_id}`."
         else:
@@ -334,10 +508,20 @@ def audit_paper_coverage(
 
         counts[state] += 1
         ev_parts = [f"Matched {len(matched)} decl(s): {', '.join(r.decl_name for r in matched)}"]
+        if missing_refs:
+            ev_parts.append(f"MISSING_REFS: {', '.join(missing_refs)}")
+        if ambiguous_refs:
+            ev_parts.append(f"AMBIGUOUS_REFS: {', '.join(ambiguous_refs)}")
         if tcb_tainted:
             ev_parts.append("TCB_TAINTED")
-        if any_incomplete:
+        if is_legacy:
+            ev_parts.append("LEGACY_UNVERIFIED")
+        if extra_inc_labels:
+            ev_parts.append(f"CHECKS_INCOMPLETE: {', '.join(dict.fromkeys(extra_inc_labels))}")
+        elif any(r.probe_status == "incomplete" for r in matched):
             ev_parts.append("PROBES_INCOMPLETE")
+        elif is_fatal:
+            ev_parts.append("AUDIT_FATAL")
         if rules:
             ev_parts.append(f"Rules: {', '.join(rules)}")
         cov_items.append(
@@ -348,6 +532,8 @@ def audit_paper_coverage(
                 state=state,
                 tcb_tainted=tcb_tainted,
                 matched_decls=[r.decl_name for r in matched],
+                missing_refs=missing_refs,
+                ambiguous_refs=ambiguous_refs,
                 uses=item.uses,
                 finding_rules=rules,
                 max_severity=max_sev,
@@ -363,6 +549,47 @@ def audit_paper_coverage(
         counts=counts,
         items=cov_items,
         errors=list(report.errors),
+        request_ok=bool(status["request_ok"]),
+        completeness=str(status["completeness"]),
+        scope=str(status["scope"]),
+        alignment=str(status["alignment"]),
+        max_severity=status["max_severity"],
+        exit_code=int(status["exit_code"]),
+        empty_reason=status["empty_reason"],
+        legacy_unverified=is_legacy,
+        incomplete_reasons=list(status["incomplete_reasons"]),
+    )
+
+
+def audit_paper_coverage(
+    target_path: Path,
+    paper_path: Path | None = None,
+    run_probes: bool = False,
+    run_llm: bool = False,
+    model: str = "deepseek-chat",
+    judge_model: str | None = None,
+    provider: str | None = None,
+    base_url: str | None = None,
+) -> CoverageReport:
+    """Compute the LeanTrail 5-state coverage matrix enriched with TCB & semantic findings."""
+    audit_cfg = AuditConfig(
+        run_probes=run_probes,
+        run_llm=run_llm,
+        model=model,
+        judge_model=judge_model,
+        provider=provider,
+        base_url=base_url,
+    )
+    policy = resolve_effective_policy(command="audit", fail_on="none")
+    req = AuditRequest(target=target_path, config=audit_cfg, mode="audit")
+    report_v2, base_v1 = audit_v2_with_v1(req, policy)
+    mode = "llm" if run_llm else ("kernel" if run_probes else "static")
+    return consume(
+        report_v2,
+        target_path,
+        paper_path=paper_path,
+        base_v1=base_v1,
+        requested_mode=mode,
     )
 
 
@@ -405,9 +632,21 @@ def export_agent_task_queue(report: CoverageReport) -> str:
 def render_coverage_terminal(report: CoverageReport, console: Console | None = None) -> None:
     console = console or Console()
     summary_str = " | ".join(f"{k}: {report.counts.get(k, 0)}" for k in ("Formalized", "Partial", "Statement only", "Blueprint only", "Missing"))
+    req_lbl = "OK" if report.request_ok else "FATAL"
+    comp_lbl = report.completeness.upper()
+    if report.scope == "STATIC_ONLY":
+        comp_lbl += " (STATIC_ONLY)"
+    if report.legacy_unverified:
+        comp_lbl += " [LEGACY_UNVERIFIED]"
+    risk_lbl = report.max_severity.upper() if report.max_severity else "NONE"
+    status_line = (
+        f"Request: {req_lbl} | Completeness: {comp_lbl} | "
+        f"Risk: {risk_lbl} | Alignment: {report.alignment} | Exit: {report.exit_code}"
+    )
     console.print(
         Panel(
-            f"[bold]lean-faith v{report.version} Coverage Matrix[/bold] | Target: [cyan]{report.target}[/cyan]\n{summary_str}",
+            f"[bold]lean-faith v{report.version} Coverage Matrix[/bold] | Target: [cyan]{report.target}[/cyan]\n"
+            f"{status_line}\n{summary_str}",
             expand=False,
         )
     )
@@ -435,8 +674,19 @@ def render_coverage_terminal(report: CoverageReport, console: Console | None = N
 
 
 def render_coverage_markdown(report: CoverageReport) -> str:
+    comp_lbl = report.completeness.upper()
+    if report.scope == "STATIC_ONLY":
+        comp_lbl += " (STATIC_ONLY)"
+    if report.legacy_unverified:
+        comp_lbl += " (legacy_unverified)"
     lines = [
         f"## `lean-faith` Paper/Blueprint Coverage Matrix (`{report.target}`)",
+        "",
+        f"- **Request status**: `{'OK' if report.request_ok else 'FATAL'}` | "
+        f"**Completeness**: `{comp_lbl}` | "
+        f"**Risk**: `{(report.max_severity or 'none').upper()}` | "
+        f"**Alignment**: `{report.alignment}` | "
+        f"**Exit**: `{report.exit_code}`",
         "",
         " | ".join(
             f"**{k}**: `{report.counts.get(k, 0)}`"

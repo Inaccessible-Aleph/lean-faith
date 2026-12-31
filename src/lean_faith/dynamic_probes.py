@@ -16,8 +16,12 @@ import re
 import shutil
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from lean_faith.ir import DeclIR, DynamicProbeSummary, Finding, SCIDimension, Severity
+
+if TYPE_CHECKING:
+    from lean_faith.audit_result import CheckBatch
 from lean_faith.lean_runner import (
     compile_temp_olean,
     find_lake_root,
@@ -941,3 +945,168 @@ def run_dynamic_probes(
         total_timeout_s=total_timeout_s,
     )
     return res[decl.declName]
+
+
+def probe_summary_to_check_batch(
+    *,
+    check_id: str,
+    target_id: str,
+    summary: DynamicProbeSummary,
+    findings: list[Finding],
+    context_digest: str,
+    required: bool = True,
+    check_kind: str = "probe.dynamic",
+    rule_version: str = "1.0",
+) -> CheckBatch:
+    """Adapt a :class:`DynamicProbeSummary` and its findings into a v2 :class:`CheckBatch`.
+
+    Preserves ``summary.incomplete_reasons`` verbatim without fabricating 1-to-1 mappings to
+    deduplicated ``incomplete_probes``. Does NOT synthesize ``ProofReceipt`` or ``verified``
+    claims (live proof receipt issuance belongs to B1).
+    """
+    from lean_faith.audit_result import (
+        CheckBatch,
+        CheckLayer,
+        CheckRun,
+        CheckStatus,
+        Claim,
+        ClaimKind,
+        Diagnostic,
+        DiagnosticImpact,
+        Evidence,
+        EvidenceKind,
+        ExecutionSource,
+        FindingV2,
+        NumericDetail,
+        ObservationDetail,
+        VerificationStatus,
+        canonical_digest,
+    )
+
+    ev_list: list[Evidence] = []
+    fnd_list: list[FindingV2] = []
+    ev_ids: list[str] = []
+    diags: list[Diagnostic] = []
+
+    reasons: list[str] = list(summary.incomplete_reasons)
+    if summary.probe_status == "skipped":
+        if required:
+            status = CheckStatus.INCOMPLETE
+            exec_source = ExecutionSource.NONE
+            attempts = 0
+            reason_code: str | None = "skipped_while_required"
+            reasons = reasons or ["required dynamic probe check was skipped"]
+        else:
+            status = CheckStatus.DISABLED
+            exec_source = ExecutionSource.NONE
+            attempts = 0
+            reason_code = "disabled"
+            reasons = reasons or ["dynamic probes disabled by config"]
+    elif summary.probe_status == "incomplete":
+        status = CheckStatus.INCOMPLETE
+        exec_source = ExecutionSource.LIVE if summary.ran else ExecutionSource.NONE
+        attempts = 1 if summary.ran else 0
+        reason_code = (
+            "missing_result"
+            if "missing_result" in summary.incomplete_probes
+            else (reasons[0] if reasons else "incomplete_probe")
+        )
+        if not reasons:
+            detail_probes = ", ".join(summary.incomplete_probes) if summary.incomplete_probes else "unspecified"
+            reasons = [f"incomplete probe(s): {detail_probes}"]
+        elif summary.incomplete_probes:
+            reasons = [*reasons, f"incomplete_probes: {', '.join(summary.incomplete_probes)}"]
+        diags.append(
+            Diagnostic(
+                code="probe_incomplete",
+                message="; ".join(reasons),
+                impact=DiagnosticImpact.INCOMPLETE if required else DiagnosticImpact.NOTICE,
+                target_id=target_id,
+                check_id=check_id,
+            )
+        )
+    else:
+        status = CheckStatus.COMPLETED
+        exec_source = ExecutionSource.LIVE if summary.ran else ExecutionSource.NONE
+        attempts = 1 if summary.ran else 0
+        reason_code = None
+
+    for idx, f in enumerate(findings):
+        rid = f.rule_id.upper()
+        eid = f"ev_{check_id}_{idx}"
+        fid = f"fnd_{check_id}_{idx}"
+        stmt = (f.evidence or f.title).strip() or f.rule_id
+        input_digest = canonical_digest(
+            {"rule_id": rid, "target_id": target_id, "evidence": f.evidence or "", "title": f.title},
+            namespace="probe_finding",
+        )
+        if rid == "LSG204":
+            ev_kind = EvidenceKind.NUMERIC
+            claim_kind = ClaimKind.NUMERIC_CANDIDATE
+            verif = VerificationStatus.UNVERIFIED
+            detail = NumericDetail(
+                input_digest=input_digest,
+                environment_digest=context_digest,
+                parameters={"tool": "plausible"},
+                precision_bits=64,
+            )
+        else:
+            ev_kind = EvidenceKind.OBSERVATION
+            claim_kind = ClaimKind.RISK
+            verif = VerificationStatus.UNVERIFIED
+            detail = ObservationDetail(
+                predicate=rid,
+                version=rule_version,
+                location=None,
+                input_digest=input_digest,
+            )
+        ev_list.append(
+            Evidence(
+                id=eid,
+                check_id=check_id,
+                target_ids=[target_id],
+                kind=ev_kind,
+                claim=Claim(
+                    kind=claim_kind,
+                    statement=stmt,
+                    subject_ids=[target_id],
+                ),
+                context_digest=context_digest,
+                verification=verif,
+                detail=detail,
+            )
+        )
+        ev_ids.append(eid)
+        fnd_list.append(
+            FindingV2(
+                finding_id=fid,
+                check_id=check_id,
+                target_ids=[target_id],
+                rule_id=f.rule_id,
+                sci_dimension=f.sci_dimension,
+                sci_category=f.sci_category,
+                layer=CheckLayer.L2_PROBE,
+                claim_kind=claim_kind,
+                evidence_ids=[eid],
+                severity=f.severity,
+                title=f.title,
+                detail=f.detail + (f" [evidence: {f.evidence}]" if f.evidence else ""),
+                location=None,
+            )
+        )
+
+    check = CheckRun(
+        check_id=check_id,
+        check_kind=check_kind,
+        target_ids=[target_id],
+        layer=CheckLayer.L2_PROBE,
+        required=required,
+        status=status,
+        execution_source=exec_source,
+        reason_code=reason_code,
+        reasons=reasons,
+        elapsed_ms=max(0, int(summary.elapsed_ms)),
+        attempts=attempts,
+        evidence_ids=ev_ids,
+    )
+    return CheckBatch(checks=[check], evidence=ev_list, findings=fnd_list, errors=diags)

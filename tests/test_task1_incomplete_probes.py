@@ -20,7 +20,7 @@ from lean_faith.ir import (
     DynamicProbeSummary,
 )
 from lean_faith.lean_runner import LeanExecResult
-from lean_faith.pipeline import AuditConfig, audit_file
+from lean_faith.pipeline import AuditConfig, audit_file, build_v2_report_from_v1
 from lean_faith.report import render_html, render_markdown, render_sarif, render_terminal
 
 
@@ -190,7 +190,10 @@ def test_cli_fail_on_incomplete_exit_code_distinct(tmp_path: Path) -> None:
         ],
     )
     runner = CliRunner()
-    with patch("lean_faith.cli.audit_path", return_value=fake_report):
+    def _fake_audit_v2(req, policy):
+        return build_v2_report_from_v1(fake_report, policy, request=req), fake_report
+
+    with patch("lean_faith.cli.audit_v2_with_v1", side_effect=_fake_audit_v2):
         # Default when --fail-on critical -> MUST fail with distinct exit code 3
         r_fail = runner.invoke(app, ["audit", str(lean_file), "--fail-on", "critical", "--quiet"])
         assert r_fail.exit_code == 3, r_fail.output
@@ -224,7 +227,10 @@ def test_cli_fail_on_incomplete_exit_code_distinct(tmp_path: Path) -> None:
         ],
         errors=["Failed to elaborate BrokenFile.lean"],
     )
-    with patch("lean_faith.cli.audit_path", return_value=partial_err_report):
+    def _fake_partial_v2(req, policy):
+        return build_v2_report_from_v1(partial_err_report, policy, request=req), partial_err_report
+
+    with patch("lean_faith.cli.audit_v2_with_v1", side_effect=_fake_partial_v2):
         r_partial = runner.invoke(app, ["audit", str(lean_file), "--fail-on", "critical", "--quiet"])
         assert r_partial.exit_code == 3, r_partial.output
 

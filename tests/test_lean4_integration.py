@@ -1,4 +1,4 @@
-"""End-to-end integration tests running real Lean 4 (batch Extract.lean + batched probes) on all 20 seed cases."""
+"""End-to-end integration tests running real Lean 4 (batch Extract.lean + batched probes) on all 26 seed cases."""
 
 from __future__ import annotations
 
