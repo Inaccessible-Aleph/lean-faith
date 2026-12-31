@@ -126,6 +126,8 @@ jobs:
           uv run --frozen pytest -ra \
             tests/test_release_contract.py \
             tests/test_lean4_integration.py \
+            tests/test_dependent_probes.py \
+            tests/test_recursive_context.py \
             tests/test_stage1_mcp_and_bench.py \
             tests/test_stage6_cslib_convergence.py \
             tests/test_witness_binding.py \

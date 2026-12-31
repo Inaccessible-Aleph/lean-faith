@@ -40,6 +40,7 @@ structure LocalDefIR where
   kind : String
   prettyType : String
   prettyBody : String
+  equations : Array String := #[]
   shadowsStandard : Bool
   structureFields : Array String := #[]
   deriving ToJson
@@ -369,6 +370,13 @@ private def ppVerifiedProbeExprStr
   let s3 := (← withOptions (fun o => (((o.setBool `pp.all true).setBool `pp.match false).setBool `pp.notation false).setBool `pp.structureInstances false) (ppExpr renamed)).pretty
   if ← roundTripIsDefEq e s3 levelParams then
     return (s3, true)
+  -- Recover proofs elided by the printer without exposing inaccessible instance
+  -- arguments (as pp.all can do for e.g. dependent Fin constructors).
+  if s1b.contains '⋯' then
+    let withProofs ← withOptions (fun o => (noNotationProbePpOpts o).setBool `pp.proofs true)
+      (ppExpr renamed)
+    if ← roundTripIsDefEq e withProofs.pretty levelParams then
+      return (withProofs.pretty, true)
   return (s1b, false)
 
 private def stripWs (s : String) : String :=
@@ -435,7 +443,10 @@ private partial def peelForallsNotSafe
       if bi.isInstImplicit then
         (name, used)
       else if isP then
-        if !name.isAnonymous && used.contains name.toString then
+        -- Match the full type's hygienic renaming while preserving ordinary
+        -- underscore-prefixed hypotheses used to signal intentional non-use.
+        if name.hasMacroScopes || name.toString.contains '✝' ||
+            (name.isAnonymous && body.hasLooseBVar 0) || used.contains name.toString then
           let fn := freshLocalName name used acc.size
           (fn, used.insert fn.toString)
         else
@@ -957,6 +968,25 @@ private def checkHasSupBoundHyp (binders : Array (FVarId × BinderInfoIR × Expr
           hasSupBound := true
   return hasSupBound
 
+/-- The compiled body may just call a private worker such as `f._unary`. Keep
+    the original body for probes, and obtain the defining equations from Lean
+    for model context. Do not expose generated helper declarations as targets. -/
+private def recursiveEquations (name : Name) : MetaM (Array String × Array Name) := do
+  unless ← isRecursiveDefinition name do return (#[], #[])
+  try
+    withoutModifyingEnv do
+      let some names ← getEqnsFor? name | return (#[], #[])
+      let mut equations := #[]
+      let mut deps := #[]
+      for eqn in names do
+        let type := (← getConstInfo eqn).type
+        equations := equations.push (← ppExprStr type)
+        deps := deps ++ type.getUsedConstants
+      return (equations, deps)
+  catch _ =>
+    -- Equations may be unavailable across module boundaries.
+    return (#[], #[])
+
 private partial def collectLocalDefs
     (env : Environment)
     (extraRoots : List Name)
@@ -1020,19 +1050,22 @@ private partial def collectLocalDefs
           | some b => ppExprStr b
           | none => pure "<inductive/axiom>"
       let uName := userVisibleName name
+      let (equations, equationDeps) ←
+        if kind == "def" then recursiveEquations name else pure (#[], #[])
       out := out.push {
         name := uName.toString
         alias := aliasName
         kind := kind
         prettyType := tyStr
         prettyBody := bodyStr
+        equations := equations
         shadowsStandard := shadowsStandardName uName
         structureFields := structFields
       }
       rawNames := rawNames.push name
       if let some b := bodyExpr? then
         bodies := bodies.push b
-      for nc in nextConsts do
+      for nc in nextConsts ++ equationDeps do
         if !visited.contains nc && isLocalDecl env extraRoots nc then
           queue := queue.push (nc, depth + 1)
   return (out, bodies, rawNames)

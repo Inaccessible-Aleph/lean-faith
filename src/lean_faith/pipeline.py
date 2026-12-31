@@ -617,11 +617,11 @@ def _decl_signature_and_defs_identical(base_d: DeclIR, head_d: DeclIR) -> bool:
     if norm(base_d.explicitTypeExcerpt) != norm(head_d.explicitTypeExcerpt):
         return False
     base_defs_sig = [
-        (d.name, d.kind, norm(d.prettyType), norm(d.prettyBody))
+        (d.name, d.kind, norm(d.prettyType), norm(d.prettyBody), d.equations)
         for d in sorted(base_d.localDefs, key=lambda x: x.name)
     ]
     head_defs_sig = [
-        (d.name, d.kind, norm(d.prettyType), norm(d.prettyBody))
+        (d.name, d.kind, norm(d.prettyType), norm(d.prettyBody), d.equations)
         for d in sorted(head_d.localDefs, key=lambda x: x.name)
     ]
     return base_defs_sig == head_defs_sig

@@ -73,6 +73,7 @@ class LocalDefIR(BaseModel):
     prettyBody: str
     shadowsStandard: bool
     structureFields: list[str] = Field(default_factory=list)
+    equations: list[str] = Field(default_factory=list)
 
 
 class AstSignals(BaseModel):
@@ -403,6 +404,7 @@ def compute_fingerprint(
                 "kind": d.kind,
                 "type": _normalize_ws(d.prettyType),
                 "body": _normalize_ws(d.prettyBody),
+                **({"equations": d.equations} if d.equations else {}),
             }
             for d in sorted(decl.localDefs, key=lambda x: x.name)
         ],
@@ -520,8 +522,12 @@ def render_dealiased_declaration(decl: DeclIR, dealias: bool = True) -> tuple[st
     sig_clean = _apply(sig)
     for d in decl.localDefs:
         display_name = d.alias if dealias else d.name
-        body_clean = _apply(d.prettyBody)
         ty_clean = _apply(d.prettyType)
-        defs_rendered.append(f"{d.kind} {display_name} : {ty_clean} := {body_clean}")
+        header = f"{d.kind} {display_name} : {ty_clean}"
+        if d.equations:
+            equations = "\n".join(_apply(eq) for eq in d.equations)
+            defs_rendered.append(f"{header}\n-- Defining equations\n{equations}")
+        else:
+            defs_rendered.append(f"{header} := {_apply(d.prettyBody)}")
 
     return sig_clean, defs_rendered

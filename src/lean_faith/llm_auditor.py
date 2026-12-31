@@ -220,7 +220,12 @@ def _build_judge_user_prompt(
     if decl.localDefs:
         lines.append("\n### Expanded Project-Local Definitions (actual names)")
         for d in decl.localDefs:
-            lines.append(f"- `{d.name}` ({d.kind}): `{d.prettyType}` := `{d.prettyBody}`")
+            header = f"- `{d.name}` ({d.kind}): `{d.prettyType}`"
+            if d.equations:
+                lines.append(f"{header}\n  Defining equations:")
+                lines.extend(f"  - `{eq}`" for eq in d.equations)
+            else:
+                lines.append(f"{header} := `{d.prettyBody}`")
     if prior_findings:
         lines.append("\n### Layer 1/2 Deterministic & Kernel Probe Findings")
         for f in prior_findings:
@@ -366,6 +371,7 @@ def _normalize_decl_slice_for_key(decl: DeclIR) -> dict[str, Any]:
                 "kind": ld.kind,
                 "prettyType": ld.prettyType,
                 "prettyBody": ld.prettyBody,
+                **({"equations": ld.equations} if ld.equations else {}),
                 "shadowsStandard": ld.shadowsStandard,
                 "structureFields": list(ld.structureFields),
             }

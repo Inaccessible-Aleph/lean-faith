@@ -977,23 +977,40 @@ def _prop_referenced_later(decl: DeclIR, prop_idx: int) -> bool:
     return _ident_referenced(pname, decl.conclusionPretty)
 
 
+def _probe_without_hypotheses(decl: DeclIR, removed: set[int], tactics: str) -> tuple[str, str]:
+    """Elaborate implicit dependencies before asking Lean to remove premises.
+
+    For example, the printed target `xs[i]` silently uses a bound proof. If
+    `clear` fails, no tactic may try to prove the goal with that proof in scope.
+    The usual sorryAx sentinel then records an unsuccessful proof attempt.
+    """
+    binders = []
+    names = []
+    for i, b in enumerate(decl.binders):
+        if i in removed:
+            if not _is_valid_lean_ident(b.name):
+                # Anonymous, non-dependent arrows have no name to clear.
+                continue
+            names.append(b.name)
+        binders.append(_format_binder(b.name, b.prettyType, b.binderKind))
+    if names:
+        tactics = f"first | (clear {' '.join(reversed(names))}; ({tactics}))"
+    return " ".join(binders), f"{tactics} | sorry"
+
+
 def _make_triviality_probe(decl: DeclIR, idx: int) -> _ProbeSpec | None:
     if decl.conclusionIsFalse or decl.conclusionIsNot:
         return None
-    droppable_indices = {
-        i
-        for i, b in enumerate(decl.binders)
-        if b.isProp and not b.isInstance and not _prop_referenced_later(decl, i)
-    }
-    if not droppable_indices:
+    prop_indices = {i for i, b in enumerate(decl.binders) if b.isProp and not b.isInstance}
+    if not prop_indices:
         return None
-    kept_binders = [b for i, b in enumerate(decl.binders) if i not in droppable_indices]
-    binders_str = " ".join(_format_binder(b.name, b.prettyType, b.binderKind) for b in kept_binders)
-    has_open_val = any(not b.isProp and not b.isInstance for b in kept_binders)
-    triv_tac = (
-        "first | rfl | trivial | omega | (simp; done) | sorry"
+    has_open_val = any(not b.isProp and not b.isInstance for b in decl.binders)
+    binders_str, triv_tac = _probe_without_hypotheses(
+        decl,
+        prop_indices,
+        "first | rfl | trivial | omega | (simp; done)"
         if has_open_val
-        else "first | rfl | trivial | omega | decide | (simp; done) | sorry"
+        else "first | rfl | trivial | omega | decide | (simp; done)",
     )
     probe_name = f"_lf_triv_{idx}_{_sanitize_ident(decl.declName)}"
     open_prefix = _extract_module_open_prefix(decl)
@@ -1059,17 +1076,16 @@ def _make_ablation_probes(decl: DeclIR, idx: int) -> list[_ProbeSpec]:
         return []
 
     has_open_val = any(not b.isProp and not b.isInstance for b in decl.binders)
-    abl_tac = (
-        "first | rfl | trivial | assumption | omega | (simp; done) | sorry"
+    tactics = (
+        "first | rfl | trivial | assumption | omega | (simp; done)"
         if has_open_val
-        else "first | rfl | trivial | assumption | omega | decide | (simp; done) | sorry"
+        else "first | rfl | trivial | assumption | omega | decide | (simp; done)"
     )
     open_prefix = _extract_module_open_prefix(decl)
     specs: list[_ProbeSpec] = []
     for drop_pos, drop_i in enumerate(prop_indices):
         dropped = decl.binders[drop_i]
-        kept_binders = [b for i, b in enumerate(decl.binders) if i != drop_i]
-        binders_str = " ".join(_format_binder(b.name, b.prettyType, b.binderKind) for b in kept_binders)
+        binders_str, abl_tac = _probe_without_hypotheses(decl, {drop_i}, tactics)
         probe_name = f"_lf_abl_{idx}_{drop_pos}_{_sanitize_ident(decl.declName)}"
         block = (
             f"{open_prefix}"

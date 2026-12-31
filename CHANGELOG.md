@@ -7,6 +7,8 @@ All notable changes to `lean-faith` are documented in this file.
 Version `1.2.0` introduces Audit Protocol `2.0` and keeps the default v1 output compatible. See the [migration guide](docs/audit-v2-migration.md) for CLI and MCP changes, verification results, and comparisons with the `bf8f641` baseline.
 
 ### Added & Changed
+- Kernel probes now elaborate dependent types before removing hypotheses, preserve proof names introduced by macros, and restore omitted proof terms after checking type equivalence. This fixes seven incomplete probes in Batteries and Mathlib.
+- Blind translation and judging now receive Lean's defining equations for recursive functions and the local definitions those equations use. Changes to the equations invalidate model cache entries and trigger a new comparison in diff audits.
 - Windows MCP diff audits now run Git with a separate standard input so an open client connection cannot block repository discovery.
 - Added the `opencode-go` provider with subscription key lookup, client identification, and stable session headers for translation, judging, and retries.
 - **Unified Audit Protocol `2.0` & Single Decision Point (`audit_result.py`, `audit_policy.py`, `report_compat.py`)**: Added canonical `AuditReportV2` with `TargetResolution`, `TargetRef`, `CheckRun`, `Evidence`, `ProofReceipt`, `FindingV2`, `Policy`, and `Decision`. CLI, Markdown, SARIF, HTML, Blueprint, MCP, coverage, and benchmarks consume the same decision. Default output remains compatible `v1`; explicit `--format v2` selects Protocol `2.0`.
