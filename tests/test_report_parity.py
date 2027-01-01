@@ -401,6 +401,7 @@ def test_format_selector_and_v1_v2_snapshots() -> None:
     assert dumped["results"][0]["probe_status"] == "complete"
 
 
+@pytest.mark.slow
 def test_mcp_six_tools_schema_compatible_in_v1_and_v2_modes() -> None:
     expected = sorted(EXPECTED_MCP_TOOLS, key=lambda x: str(x["name"]))
     for mode in ("v1", "v2"):
@@ -412,6 +413,7 @@ def test_mcp_six_tools_schema_compatible_in_v1_and_v2_modes() -> None:
 
 
 @pytest.mark.parametrize("fmt", ["v1", "v2"])
+@pytest.mark.slow
 def test_mcp_stdio_handshake_preserves_six_tools(fmt: str) -> None:
     cmd = [sys.executable, "-c", "from lean_faith.cli import app; app()", "mcp", "--format", fmt]
     proc = subprocess.Popen(
@@ -1329,6 +1331,7 @@ def test_blueprint_never_guesses_unbound_node() -> None:
     shutil.which("git") is None or shutil.which("lean") is None,
     reason="git or lean binary not available",
 )
+@pytest.mark.slow
 def test_real_lean_c2_b3_diff_partial_failure_and_cli_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1434,6 +1437,7 @@ def test_real_lean_c2_b3_diff_partial_failure_and_cli_parity(
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_real_lean_joint_root_cold_hot_timeout_parity(tmp_path: Path) -> None:
     lean_file = tmp_path / "Joint.lean"
     lean_file.write_text(

@@ -156,8 +156,8 @@ def audit(
     numeric_check: Annotated[bool, typer.Option("--numeric-check/--no-numeric-check", help="Run Layer 3b sandboxed Python numerical falsifier on multi-def analytic claims.")] = True,
     with_axiom_audit: Annotated[bool, typer.Option("--with-axiom-audit", help="Compose external `lake exe axiom-audit --json` into report.")] = False,
     safeverify_spec: Annotated[Path | None, typer.Option("--safeverify-spec", help="Compose external `SafeVerify` against reference spec .lean.")] = None,
-    comparator_config: Annotated[Path | None, typer.Option("--comparator-config", help="Compose external `lake comparator` / `nanoda` independent kernel check.")] = None,
-    comparator_paranoid: Annotated[bool, typer.Option("--comparator-paranoid", help="Pass `--paranoid` (nanoda/lean4lean) to `lake comparator`.")] = False,
+    comparator_config: Annotated[Path | None, typer.Option("--comparator-config", help="Run `lake comparator`. Startup and build failures leave the check incomplete.")] = None,
+    comparator_paranoid: Annotated[bool, typer.Option("--comparator-paranoid", help="Request additional kernel checks bundled with this Lake version.")] = False,
     no_cache: Annotated[bool, typer.Option("--no-cache", help="Disable proof-body-immune Layer 3 cache.")] = False,
     output_format: Annotated[str, typer.Option("--format", help="JSON report format: v1 (default compatibility projection) or v2 (Protocol 2.0).")] = "v1",
     json_out: Annotated[Path | None, typer.Option("--json-out", help="Write full JSON report.")] = None,
@@ -277,7 +277,7 @@ def diff(
     dealias: Annotated[bool, typer.Option("--dealias/--no-dealias", help="Mask local def names.")] = True,
     verify_witness: Annotated[bool, typer.Option("--verify-witness", help="Kernel-verify & lift LLM witnesses into Lean 4 refutations.")] = False,
     suggest_fix: Annotated[bool, typer.Option("--suggest-fix", help="Generate minimal repaired Lean signature + re-audit through Layers 0-2.")] = False,
-    comparator_config: Annotated[Path | None, typer.Option("--comparator-config", help="Compose external `lake comparator` / `nanoda` check.")] = None,
+    comparator_config: Annotated[Path | None, typer.Option("--comparator-config", help="Run `lake comparator`. Startup and build failures leave the check incomplete.")] = None,
     comparator_paranoid: Annotated[bool, typer.Option("--comparator-paranoid", help="Pass `--paranoid` to `lake comparator`.")] = False,
     output_format: Annotated[str, typer.Option("--format", help="JSON report format: v1 (default compatibility projection) or v2 (Protocol 2.0).")] = "v1",
     json_out: Annotated[Path | None, typer.Option("--json-out", help="Write JSON report.")] = None,
@@ -529,7 +529,7 @@ def bench(
     ] = Path("benchmarks/data/mixed_sample.json"),
     repo_dir: Annotated[
         Path | None,
-        typer.Option("--repo-dir", help="Local LeanReviewBench clone path (defaults to .lean-faith-cache/LeanReviewBench)."),
+        typer.Option("--repo-dir", help="Trusted LeanReviewBench checkout. For mixed, bind and compile local project dependencies."),
     ] = None,
     refresh: Annotated[
         bool,
@@ -975,6 +975,8 @@ def bench(
             try:
                 run_mixed_benchmark(
                     sample_path=sample_file,
+                    repo_dir=repo_dir,
+                    workers=workers,
                     total_limit=limit,
                     seed=seed,
                     prepare_only=True,
@@ -1012,6 +1014,8 @@ def bench(
                 captured_cases = []
                 m_res, d_res = run_mixed_benchmark(
                     sample_path=sample_file,
+                    repo_dir=repo_dir,
+                    workers=workers,
                     total_limit=limit,
                     seed=seed,
                     prepare_only=False,
@@ -1067,6 +1071,8 @@ def bench(
             captured_runs = []
             metrics, details = run_mixed_benchmark(
                 sample_path=sample_file,
+                repo_dir=repo_dir,
+                workers=workers,
                 total_limit=limit,
                 seed=seed,
                 prepare_only=False,

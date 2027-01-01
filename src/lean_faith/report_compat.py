@@ -135,7 +135,8 @@ def _match_scope_unattributed(
     m = _UNATTRIBUTED_EXT_RE.search(finding.detail)
     ext_name = m.group(1).strip() if m else None
     is_unattr_ext = ext_name is not None or (
-        finding.layer == CheckLayer.EXTERNAL and len(finding.target_ids) != 1
+        finding.layer == CheckLayer.EXTERNAL
+        and (len(finding.target_ids) != 1 or finding.rule_id == "EXT-COMPARATOR")
     )
     is_unscoped = len(finding.target_ids) != 1
     if not is_unattr_ext and not is_unscoped:
@@ -176,6 +177,7 @@ def _extract_incomplete_reasons(report_v2: AuditReportV2) -> list[str]:
     """Collect deduplicated human-readable incomplete/error reasons from sealed facts."""
     reasons: list[str] = []
     seen: set[str] = set()
+    reported: set[tuple[str | None, str]] = set()
 
     def _add(msg: str) -> None:
         clean = msg.strip()
@@ -189,9 +191,12 @@ def _extract_incomplete_reasons(report_v2: AuditReportV2) -> list[str]:
             or diag.code == LEGACY_UNVERIFIED_CODE
         ):
             _add(f"[{diag.code}] {diag.message}")
+            reported.add((diag.check_id, diag.message))
 
     for chk in report_v2.checks:
         if chk.status in {CheckStatus.INCOMPLETE, CheckStatus.ERROR}:
+            if chk.layer == CheckLayer.EXTERNAL and (chk.check_id, "; ".join(chk.reasons)) in reported:
+                continue
             detail_parts = list(chk.reasons)
             if chk.reason_code and not any(chk.reason_code in part for part in detail_parts):
                 detail_parts.insert(0, chk.reason_code)

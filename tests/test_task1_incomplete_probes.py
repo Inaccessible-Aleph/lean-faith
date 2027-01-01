@@ -269,6 +269,7 @@ def test_cache_refuses_incomplete_or_skipped_verdicts(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_repro_300_theorems_plus_vac_reports_lsg201_or_incomplete(tmp_path: Path) -> None:
     """Exact reproduction script from Task 1: 300 hard theorems + `vac` MUST catch LSG201 (or INCOMPLETE, never PASS)."""
     lines = []

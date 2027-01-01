@@ -377,6 +377,15 @@ private def ppVerifiedProbeExprStr
       (ppExpr renamed)
     if ← roundTripIsDefEq e withProofs.pretty levelParams then
       return (withProofs.pretty, true)
+  -- A custom app_delab can emit scoped syntax even with pp.notation off.
+  -- Metadata hides the head from app.<constant> dispatch while the generic
+  -- application printer still sees the constant. Never trust the text alone.
+  let plain := renamed.replace fun t =>
+    if t.isConst then some (.mdata {} t) else none
+  let rawApp ← withOptions (fun o => (noNotationProbePpOpts o).setBool `pp.fullNames true)
+    (ppExpr plain)
+  if ← roundTripIsDefEq e rawApp.pretty levelParams then
+    return (rawApp.pretty, true)
   return (s1b, false)
 
 private def stripWs (s : String) : String :=

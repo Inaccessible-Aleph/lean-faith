@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib import resources
@@ -157,6 +158,19 @@ def _is_sensitive_env_var(name: str) -> bool:
     return any(up.endswith(suf) for suf in _SECRET_ENV_SUFFIXES)
 
 
+_PROJECT_PATH: ContextVar[Path | None] = ContextVar("lean_project_path", default=None)
+
+
+@contextlib.contextmanager
+def isolated_lean_path(path: Path):
+    """Scope imported modules to this evaluation, without changing process globals."""
+    token = _PROJECT_PATH.set(path)
+    try:
+        yield
+    finally:
+        _PROJECT_PATH.reset(token)
+
+
 def _base_env(cwd: Path | None = None) -> dict[str, str]:
     """Build a secret-scrubbed environment for untrusted Lean / Lake / Extract subprocesses.
 
@@ -166,6 +180,8 @@ def _base_env(cwd: Path | None = None) -> dict[str, str]:
     """
     env = {k: v for k, v in os.environ.items() if not _is_sensitive_env_var(k)}
     env["PYTHONUTF8"] = "1"
+    if (project := _PROJECT_PATH.get()) is not None:
+        env["LEAN_PATH"] = os.pathsep.join(filter(None, (str(project), env.get("LEAN_PATH"))))
     cwd_str = str(cwd.resolve()) if cwd is not None and cwd.exists() else ""
     _, prefix = _get_lean_version_and_prefix(cwd_str)
     if prefix:
@@ -509,7 +525,7 @@ def run_lean_command(
     run_cwd = lake_root if lake_root is not None else cwd
     extra_env: dict[str, str] | None = None
     if extra_lean_path is not None:
-        existing_lp = os.environ.get("LEAN_PATH", "")
+        existing_lp = _base_env(cwd=run_cwd).get("LEAN_PATH", "")
         new_lp = (
             f"{extra_lean_path}{os.pathsep}{existing_lp}"
             if existing_lp
@@ -982,7 +998,7 @@ _MAX_WORKERS_PER_ROOT = max(1, min(3, os.cpu_count() or 1))
 
 
 def worker_enabled() -> bool:
-    return os.environ.get("LEAN_FAITH_NO_WORKER") != "1"
+    return _PROJECT_PATH.get() is None and os.environ.get("LEAN_FAITH_NO_WORKER") != "1"
 
 
 def _record_file_affinity(file_keys: list[str], worker: _PersistentLeanWorker) -> None:

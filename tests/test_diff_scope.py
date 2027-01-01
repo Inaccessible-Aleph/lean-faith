@@ -66,6 +66,8 @@ from lean_faith.pipeline import (
     resolve_diff as pipeline_resolve_diff,
 )
 
+pytestmark = pytest.mark.slow
+
 CLEAN = "theorem target (n : Nat) : n < n+1 := by omega\n"
 VAC = "theorem demo (n : Nat) (h : n > 10) (k : n < 5) : n = 42 := by omega\n"
 

@@ -844,6 +844,7 @@ def _mk_decl(name: str, *, uses_sorry: bool = False) -> DeclIR:
     )
 
 
+@pytest.mark.slow
 def test_real_audit_v2_single_file_joint_dir_diff_and_lsg301_guard(tmp_path: Path) -> None:
     lean_file = tmp_path / "Sample.lean"
     lean_file.write_text("theorem t1 : True := trivial\n", encoding="utf-8")
@@ -951,6 +952,7 @@ def test_real_audit_v2_single_file_joint_dir_diff_and_lsg301_guard(tmp_path: Pat
     assert {sp.check_kind for sp in plan} == {"static.rules", "probe.dynamic", "llm.audit", "external.axiom_audit"}
 
 
+@pytest.mark.slow
 def test_real_audit_v2_git_diff_invalid_base_and_no_changes(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

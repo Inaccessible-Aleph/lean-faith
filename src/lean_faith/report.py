@@ -183,6 +183,9 @@ def _build_display_context(
                 if tref is not None and tref.path:
                     uri = tref.path
                     break
+            # External gates also emit a structured diagnostic for this same failure.
+            if chk.layer == CheckLayer.EXTERNAL and (chk.check_id, detail) in seen_sarif_keys:
+                continue
             skey = (chk.check_id, f"{chk.check_kind}:{detail}")
             if skey not in seen_sarif_keys:
                 seen_sarif_keys.add(skey)
@@ -792,7 +795,7 @@ def render_sarif(
             "properties": {"sci_dimension": "H", "layer": "L0-extract"},
         }
         for err in report.errors:
-            if err in emitted_err_msgs:
+            if err in emitted_err_msgs or err in emitted_inc_msgs:
                 continue
             emitted_err_msgs.add(err)
             results_list.append(

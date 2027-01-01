@@ -645,84 +645,12 @@ def _read_commit_blob_bytes(
     return proc.stdout, True, None
 
 
-def _read_git_blob_checked(
-    commit: str,
-    rel_posix: str,
-    repo_root: Path,
-    tree_blobs: dict[str, str] | None = None,
-) -> tuple[str | None, bool, str | None]:
-    """Read UTF-8 text of `rel_posix` from `commit`, distinguishing absence from failure."""
-    raw, existed, err = _read_commit_blob_bytes(commit, rel_posix, repo_root, tree_blobs)
-    if err is not None:
-        return None, existed, err
-    if raw is None:
-        return None, False, None
-    try:
-        return raw.decode("utf-8", errors="strict"), True, None
-    except UnicodeDecodeError as exc:
-        return None, True, f"Invalid UTF-8 in git object {commit[:12]}:{rel_posix}: {exc}"
-
-
 def _read_git_blob(base_ref: str, rel_posix: str, repo_dir: Path) -> str | None:
     """Read UTF-8 blob text from `base_ref:rel_posix`, returning `None` if absent or unreadable."""
     proc = _run_git(repo_dir, "show", f"{base_ref}:{rel_posix}")
     if proc.returncode != 0:
         return None
     return proc.stdout.decode("utf-8", errors="replace")
-
-
-def _strip_lean_comments_and_strings(source: str) -> str:
-    """Strip Lean line comments, nested block comments, and string literals for import scanning."""
-    out: list[str] = []
-    n = len(source)
-    i = 0
-    block_depth = 0
-    in_string = False
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-        if block_depth > 0:
-            if ch == "/" and nxt == "-":
-                block_depth += 1
-                i += 2
-            elif ch == "-" and nxt == "/":
-                block_depth -= 1
-                i += 2
-            else:
-                if ch == "\n":
-                    out.append("\n")
-                i += 1
-            continue
-        if in_string:
-            if ch == "\\" and i + 1 < n:
-                if source[i + 1] == "\n":
-                    out.append("\n")
-                i += 2
-            elif ch == '"':
-                in_string = False
-                i += 1
-            else:
-                if ch == "\n":
-                    out.append("\n")
-                i += 1
-            continue
-        if ch == "-" and nxt == "-":
-            out.append(" ")
-            while i < n and source[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and nxt == "-":
-            out.append(" ")
-            block_depth = 1
-            i += 2
-            continue
-        if ch == '"':
-            in_string = True
-            i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
 
 
 _HEADER_NON_ID_UNICODE = frozenset("«»·→←↔∀∃λ∧∨¬≤≥≠∈∉⊆⊂∪∩⟨⟩⟦⟧⦃⦄“”‘’")
@@ -901,12 +829,6 @@ def _parse_lean_header_imports(source_text: str) -> tuple[list[str], str | None]
             return mods, err
 
     return mods, None
-
-
-def _extract_lean_imports(source_text: str) -> list[str]:
-    """Extract ordered unique imported module names from a Lean 4 file header."""
-    mods, _ = _parse_lean_header_imports(source_text)
-    return mods
 
 
 def _find_lake_rel_prefix(rel_posix: str, tree_blobs: dict[str, str]) -> str | None:
@@ -2398,6 +2320,47 @@ def audit_git_diff_bundle(
         base_notes: list[str] = []
         snap_blob_cache: dict[tuple[str, str], tuple[bytes | None, bool, str | None]] = {}
         snap_env_cache: dict[str, Any] = {}
+        def snapshot(side: str, rel: str, raw: bytes | None, source: str | None,
+                     error: str | None = None) -> SideSnapshot:
+            tree = head_tree if side == "HEAD" else base_tree
+            return _build_side_snapshot(
+                commit=head_commit if side == "HEAD" else merge_base_commit,
+                config_digest=meta.head_config_digest if side == "HEAD" else meta.base_config_digest,
+                rel_path=rel, raw_bytes=raw, source_text=source,
+                blob_sha=tree.get(rel) if tree else None, tree_blobs=tree, repo_root=repo,
+                side_label=side, blob_cache=snap_blob_cache, env_cache=snap_env_cache, initial_error=error,
+            )
+
+        def extract_sides(paths: list[Path], lake_root: Path | None = None):
+            # Keep legacy working-tree calls free of commit-only arguments.
+            def extract_head():
+                return extract_files_batch(
+                    paths, decl_name=cfg.decl_name, extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
+                    timeout_s=max(cfg.extract_timeout_s, 180.0),
+                    allow_meta_exec=project_cfg.allow_metaprogramming,
+                    **({"lake_root": lake_root} if use_commit_snapshots else {}),
+                ) if paths else {}
+
+            def extract_base():
+                options = {}
+                if use_commit_snapshots:
+                    options = dict(
+                        status_by_file=diff_status.status_by_file, tree_blobs=base_tree,
+                        read_errors_out=base_read_errors, base_lake_root=find_lake_root(repo),
+                    )
+                return _extract_base_snapshots(
+                    merge_base_commit, changed, repo, cfg, project_cfg,
+                    deleted_rel_paths=deleted_rels, rename_map=rename_map,
+                    base_notes_out=base_notes, **options,
+                )
+
+            if paths and (os.cpu_count() or 1) > 1:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    head_future = pool.submit(extract_head)
+                    base_future = pool.submit(extract_base)
+                    return head_future.result(), base_future.result()
+            return extract_head(), extract_base()
+
 
         if use_commit_snapshots:
             # Build committed HEAD snapshot temp directory (never reads working-tree .lean sources).
@@ -2419,20 +2382,7 @@ def audit_git_diff_bundle(
                     msg = read_err or f"Expected HEAD object {head_commit[:12]}:{rel_posix} missing."
                     _append_unique(meta.read_errors, msg)
                     _append_unique(combined.errors, msg)
-                    meta.head_snapshots[resolved_lp] = _build_side_snapshot(
-                        commit=head_commit,
-                        rel_path=rel_posix,
-                        raw_bytes=None,
-                        source_text=None,
-                        blob_sha=head_tree.get(rel_posix) if head_tree else None,
-                        config_digest=meta.head_config_digest,
-                        tree_blobs=head_tree,
-                        repo_root=repo,
-                        side_label="HEAD",
-                        blob_cache=snap_blob_cache,
-                    env_cache=snap_env_cache,
-                        initial_error=msg,
-                    )
+                    meta.head_snapshots[resolved_lp] = snapshot("HEAD", rel_posix, None, None, msg)
                     continue
                 try:
                     source_text = raw_bytes.decode("utf-8", errors="strict")
@@ -2440,20 +2390,7 @@ def audit_git_diff_bundle(
                     msg = f"Invalid UTF-8 in HEAD object {head_commit[:12]}:{rel_posix}: {exc}"
                     _append_unique(meta.read_errors, msg)
                     _append_unique(combined.errors, msg)
-                    meta.head_snapshots[resolved_lp] = _build_side_snapshot(
-                        commit=head_commit,
-                        rel_path=rel_posix,
-                        raw_bytes=raw_bytes,
-                        source_text=None,
-                        blob_sha=head_tree.get(rel_posix) if head_tree else None,
-                        config_digest=meta.head_config_digest,
-                        tree_blobs=head_tree,
-                        repo_root=repo,
-                        side_label="HEAD",
-                        blob_cache=snap_blob_cache,
-                    env_cache=snap_env_cache,
-                        initial_error=msg,
-                    )
+                    meta.head_snapshots[resolved_lp] = snapshot("HEAD", rel_posix, raw_bytes, None, msg)
                     continue
 
                 if head_snap_dir is None:
@@ -2470,19 +2407,7 @@ def audit_git_diff_bundle(
                     if lp is not None:
                         head_lake_prefixes.add(lp)
 
-                meta.head_snapshots[resolved_lp] = _build_side_snapshot(
-                    commit=head_commit,
-                    rel_path=rel_posix,
-                    raw_bytes=raw_bytes,
-                    source_text=source_text,
-                    blob_sha=head_tree.get(rel_posix) if head_tree else None,
-                    config_digest=meta.head_config_digest,
-                    tree_blobs=head_tree,
-                    repo_root=repo,
-                    side_label="HEAD",
-                    blob_cache=snap_blob_cache,
-                    env_cache=snap_env_cache,
-                )
+                meta.head_snapshots[resolved_lp] = snapshot("HEAD", rel_posix, raw_bytes, source_text)
 
             head_lake_root = find_lake_root(repo)
             if head_snap_dir is not None and head_tree is not None and len(head_lake_prefixes) == 1:
@@ -2501,81 +2426,22 @@ def audit_git_diff_bundle(
 
             meta.head_sources_by_file = dict(head_sources_by_file)
 
-            if head_extract_paths and (os.cpu_count() or 1) > 1:
-                with ThreadPoolExecutor(max_workers=2) as extract_pool:
-                    fut_head = extract_pool.submit(
-                        extract_files_batch,
-                        head_extract_paths,
-                        decl_name=cfg.decl_name,
-                        extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
-                        timeout_s=max(cfg.extract_timeout_s, 180.0),
-                        allow_meta_exec=project_cfg.allow_metaprogramming,
-                        lake_root=head_lake_root,
-                    )
-                    fut_base = extract_pool.submit(
-                        _extract_base_snapshots,
-                        merge_base_commit,
-                        changed,
-                        repo,
-                        cfg,
-                        project_cfg,
-                        deleted_rel_paths=deleted_rels,
-                        rename_map=rename_map,
-                        base_notes_out=base_notes,
-                        status_by_file=diff_status.status_by_file,
-                        tree_blobs=base_tree,
-                        read_errors_out=base_read_errors,
-                        base_lake_root=find_lake_root(repo),
-                    )
-                    raw_head_ir = fut_head.result()
-                    (
-                        base_fps_by_file,
-                        base_types_by_file,
-                        base_decls_by_file,
-                        base_defs_by_file,
-                        base_sources_by_file,
-                        deleted_probes,
-                    ) = fut_base.result()
-            else:
-                raw_head_ir = (
-                    extract_files_batch(
-                        head_extract_paths,
-                        decl_name=cfg.decl_name,
-                        extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
-                        timeout_s=max(cfg.extract_timeout_s, 180.0),
-                        allow_meta_exec=project_cfg.allow_metaprogramming,
-                        lake_root=head_lake_root,
-                    )
-                    if head_extract_paths
-                    else {}
-                )
-                (
-                    base_fps_by_file,
-                    base_types_by_file,
-                    base_decls_by_file,
-                    base_defs_by_file,
-                    base_sources_by_file,
-                    deleted_probes,
-                ) = _extract_base_snapshots(
-                    merge_base_commit,
-                    changed,
-                    repo,
-                    cfg,
-                    project_cfg,
-                    deleted_rel_paths=deleted_rels,
-                    rename_map=rename_map,
-                    base_notes_out=base_notes,
-                    status_by_file=diff_status.status_by_file,
-                    tree_blobs=base_tree,
-                    read_errors_out=base_read_errors,
-                    base_lake_root=find_lake_root(repo),
-                )
+            raw_head_ir, base_data = extract_sides(head_extract_paths, head_lake_root)
 
             head_ir: dict[Path, ProbeOutput] = {}
             for tmp_p, po in raw_head_ir.items():
                 logical_p = head_tmp_to_logical.get(tmp_p.resolve(), tmp_p.resolve())
                 head_ir[logical_p] = po
 
+        else:
+            head_ir, base_data = extract_sides(changed)
+
+        (
+            base_fps_by_file, base_types_by_file, base_decls_by_file,
+            base_defs_by_file, base_sources_by_file, deleted_probes,
+        ) = base_data
+
+        if use_commit_snapshots:
             # Build BASE SideSnapshot metadata (for M/R and D files; A files are single-sided).
             for logical_p in changed:
                 resolved_lp = logical_p.resolve()
@@ -2592,20 +2458,7 @@ def audit_git_diff_bundle(
                 raw_b, _, b_err = _read_commit_blob_bytes(
                     merge_base_commit, rel_posix, repo, base_tree
                 ) if bsrc is not None else (None, False, f"Base snapshot unavailable for {merge_base_commit[:12]}:{rel_posix}")
-                meta.base_snapshots[resolved_lp] = _build_side_snapshot(
-                    commit=merge_base_commit,
-                    rel_path=rel_posix,
-                    raw_bytes=raw_b,
-                    source_text=bsrc,
-                    blob_sha=base_tree.get(rel_posix) if base_tree else None,
-                    config_digest=meta.base_config_digest,
-                    tree_blobs=base_tree,
-                    repo_root=repo,
-                    side_label="BASE",
-                    blob_cache=snap_blob_cache,
-                    env_cache=snap_env_cache,
-                    initial_error=b_err,
-                )
+                meta.base_snapshots[resolved_lp] = snapshot("BASE", rel_posix, raw_b, bsrc, b_err)
 
             for del_rel in deleted_rels:
                 raw_d, d_ok, d_err = _read_commit_blob_bytes(
@@ -2615,86 +2468,12 @@ def audit_git_diff_bundle(
                 if d_ok and raw_d is not None and d_err is None:
                     with contextlib.suppress(UnicodeDecodeError):
                         dsrc = raw_d.decode("utf-8", errors="strict")
-                meta.deleted_snapshots[del_rel] = _build_side_snapshot(
-                    commit=merge_base_commit,
-                    rel_path=del_rel,
-                    raw_bytes=raw_d,
-                    source_text=dsrc,
-                    blob_sha=base_tree.get(del_rel) if base_tree else None,
-                    config_digest=meta.base_config_digest,
-                    tree_blobs=base_tree,
-                    repo_root=repo,
-                    side_label="BASE",
-                    blob_cache=snap_blob_cache,
-                    env_cache=snap_env_cache,
-                    initial_error=d_err,
-                )
+                meta.deleted_snapshots[del_rel] = snapshot("BASE", del_rel, raw_d, dsrc, d_err)
 
             meta.base_sources_by_file = dict(base_sources_by_file)
             for re_err in base_read_errors:
                 _append_unique(meta.read_errors, re_err)
                 _append_unique(combined.errors, re_err)
-        else:
-            # Legacy mock path (tests mocking `inspect_git_diff_status` without `base_commit`).
-            if changed and (os.cpu_count() or 1) > 1:
-                with ThreadPoolExecutor(max_workers=2) as extract_pool:
-                    fut_head = extract_pool.submit(
-                        extract_files_batch,
-                        changed,
-                        decl_name=cfg.decl_name,
-                        extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
-                        timeout_s=max(cfg.extract_timeout_s, 180.0),
-                        allow_meta_exec=project_cfg.allow_metaprogramming,
-                    )
-                    fut_base = extract_pool.submit(
-                        _extract_base_snapshots,
-                        merge_base_commit,
-                        changed,
-                        repo,
-                        cfg,
-                        project_cfg,
-                        deleted_rel_paths=deleted_rels,
-                        rename_map=rename_map,
-                        base_notes_out=base_notes,
-                    )
-                    head_ir = fut_head.result()
-                    (
-                        base_fps_by_file,
-                        base_types_by_file,
-                        base_decls_by_file,
-                        base_defs_by_file,
-                        base_sources_by_file,
-                        deleted_probes,
-                    ) = fut_base.result()
-            else:
-                head_ir = (
-                    extract_files_batch(
-                        changed,
-                        decl_name=cfg.decl_name,
-                        extra_stdlib=project_cfg.extra_stdlib_prefixes or None,
-                        timeout_s=max(cfg.extract_timeout_s, 180.0),
-                        allow_meta_exec=project_cfg.allow_metaprogramming,
-                    )
-                    if changed
-                    else {}
-                )
-                (
-                    base_fps_by_file,
-                    base_types_by_file,
-                    base_decls_by_file,
-                    base_defs_by_file,
-                    base_sources_by_file,
-                    deleted_probes,
-                ) = _extract_base_snapshots(
-                    merge_base_commit,
-                    changed,
-                    repo,
-                    cfg,
-                    project_cfg,
-                    deleted_rel_paths=deleted_rels,
-                    rename_map=rename_map,
-                    base_notes_out=base_notes,
-                )
 
         if base_notes:
             combined.external_gate_notes.extend(base_notes)

@@ -25,10 +25,10 @@ from lean_faith.pipeline import AuditConfig, audit_file
 from lean_faith.static_rules import evaluate_static_rules
 from lean_faith.witness_lifter import lift_witness_to_lean_refutation
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.slow, pytest.mark.skipif(
     shutil.which("lean") is None,
     reason="Lean 4 (`lean`) binary not available on PATH",
-)
+)]
 
 _DEEP_ADVERSARIAL_LEAN = r"""
 -- 1. Match inside hypothesis & Nat.sub operand (must NEVER fail elaboration / INCOMPLETE)

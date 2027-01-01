@@ -61,6 +61,7 @@ def _init_git_repo(repo: Path) -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_private_theorem_alone_is_audited_and_fails(tmp_path: Path) -> None:
     f = tmp_path / "PrivVac.lean"
     f.write_text(
@@ -141,6 +142,7 @@ def test_p0_strict_mode_ignores_inline_ignore_and_repo_toml(tmp_path: Path) -> N
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_diff_blocks_pr_tampering_with_lean_faith_toml(tmp_path: Path) -> None:
     _init_git_repo(tmp_path)
     f = tmp_path / "Clean.lean"
@@ -228,6 +230,7 @@ theorem ok (n : Nat) : n + 0 = n := by omega
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_diff_catches_weakening_true_theorem_at_default_critical(tmp_path: Path) -> None:
     _init_git_repo(tmp_path)
     f = tmp_path / "Thm.lean"
@@ -249,6 +252,7 @@ def test_p0_diff_catches_weakening_true_theorem_at_default_critical(tmp_path: Pa
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_diff_catches_hollowed_def_in_defs_only_file(tmp_path: Path) -> None:
     _init_git_repo(tmp_path)
     f = tmp_path / "Defs.lean"
@@ -275,6 +279,7 @@ def test_p0_diff_catches_hollowed_def_in_defs_only_file(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_diff_catches_deleted_theorem_and_deleted_file(tmp_path: Path) -> None:
     _init_git_repo(tmp_path)
     f1 = tmp_path / "A.lean"
@@ -324,6 +329,7 @@ theorem ok_under_skip : 1 + 1 = 2 := rfl
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p1_skip_kernel_tc_forged_false_two_plus_two_eq_five(tmp_path: Path) -> None:
     """Forging `False` -> `2 + 2 = 5` via `set_option debug.skipKernelTC true` must be blocked as CRITICAL LSG018."""
     f = tmp_path / "ForgedFalse.lean"
@@ -344,6 +350,7 @@ theorem two_plus_two : 2 + 2 = 5 := False.elim forged_false
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p1_def_change_invalidates_fingerprint_and_triggers_vacuity(tmp_path: Path) -> None:
     """Editing a custom `def` body changes the theorem fingerprint and turns a clean theorem into LSG201."""
     f = tmp_path / "DefCache.lean"
@@ -434,6 +441,7 @@ def test_p1_empty_directory_fails_nonzero_unless_allow_empty(tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p2_bench_seed_works_from_outside_repo_dir(tmp_path: Path) -> None:
     old_cwd = os.getcwd()
     try:
@@ -451,6 +459,7 @@ def test_p2_bench_seed_works_from_outside_repo_dir(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_diff_unrelated_true_theorem_replacement_is_separated_critical(tmp_path: Path) -> None:
     """Replacing `m + n = n + m` with unrelated true theorem `n + 0 = n` must NOT be EQUIVALENT."""
     _init_git_repo(tmp_path)
@@ -491,6 +500,7 @@ def test_p0_diff_unrelated_true_theorem_replacement_is_separated_critical(tmp_pa
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_diff_legitimate_true_theorem_refactors_remain_equivalent(tmp_path: Path) -> None:
     """Alpha-rename, equality flip, binder reorder, and equivalent premise rewrite stay EQUIVALENT."""
     _init_git_repo(tmp_path)
@@ -520,6 +530,7 @@ def test_p0_diff_legitimate_true_theorem_refactors_remain_equivalent(tmp_path: P
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_diff_pr_added_ignore_file_cannot_suppress_lsg201_or_lsg207(tmp_path: Path) -> None:
     """PR adding `-- lean-faith: ignore-file` + contradictory theorem must fail with LSG017 + LSG201 + LSG207."""
     _init_git_repo(tmp_path)
@@ -577,6 +588,7 @@ def test_p1_worker_ipc_frame_authentication_rejects_spoofing() -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p1_run_cmd_run_meta_run_tac_initialize_elab_and_macro_blocked(tmp_path: Path) -> None:
     """`run_cmd`, `run_meta`, `run_tac`, `initialize`, `elab`, and macros expanding to `run_cmd` must NOT write files."""
     pwn = tmp_path / "pwned.txt"
@@ -609,6 +621,7 @@ theorem ok (n : Nat) : n + 0 = n := by omega
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p1_vacuity_behind_all_custom_def_variants(tmp_path: Path) -> None:
     """Contradictions hidden behind multi-def, value-returning def, Or-def, recursive def, and type-alias defs."""
     f = tmp_path / "DefVacVariants.lean"
@@ -668,6 +681,7 @@ theorem t_priv_def (n : Nat) (h : PrivBad n) : n = 42 := sorry
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_redteam_macro_skip_kernel_tc_macro_run_tac_attr_elab_and_dbg_trace(tmp_path: Path) -> None:
     """Macro-hidden `debug.skipKernelTC`, tactic-macro `run_tac`, `attribute [command_elab]`, and `dbg_trace` spoof."""
     f_skip = tmp_path / "MacroSkip.lean"
@@ -707,6 +721,7 @@ def test_redteam_macro_skip_kernel_tc_macro_run_tac_attr_elab_and_dbg_trace(tmp_
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_redteam_diff_delete_toml_and_sneak_standalone_prop_axiom(tmp_path: Path) -> None:
     """Deleting `lean-faith.toml` triggers LSG017 CRITICAL; adding standalone `axiom cheat : False` triggers LSG009 CRITICAL."""
     _init_git_repo(tmp_path)
@@ -733,6 +748,7 @@ def test_redteam_diff_delete_toml_and_sneak_standalone_prop_axiom(tmp_path: Path
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_redteam_deep_nested_struct_let_vac_bom_and_zero_fp_boundaries(tmp_path: Path) -> None:
     """3-level nested structure, `let`-bound vacuity, UTF-8 BOM, and 0-FP clean `UInt8`/`BitVec`/`let`/`def` boundaries."""
     f_bad = tmp_path / "DeepBad.lean"
@@ -838,6 +854,7 @@ mk_vac
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_diff_macro_generated_theorem_weakened_or_deleted_fails_nonzero(tmp_path: Path) -> None:
     """Weakening or deleting a macro-generated theorem must fail `lean-faith diff` non-zero."""
     _init_git_repo(tmp_path)
@@ -877,6 +894,7 @@ def test_p0_diff_macro_generated_theorem_weakened_or_deleted_fails_nonzero(tmp_p
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p1_run_elab_and_eval_bang_are_blocked_and_cannot_write_files(tmp_path: Path) -> None:
     """`run_elab` and `#eval!` must NOT execute IO and `run_elab` must trigger CRITICAL LSG019."""
     pwn = tmp_path / "pwn_run_elab.txt"
@@ -901,6 +919,7 @@ theorem ok (n : Nat) : n + 0 = n := by omega
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p1_base_only_allow_metaprogramming_config_for_trusted_projects(tmp_path: Path) -> None:
     """Trusted projects can opt into metaprogramming ONLY from BASE `lean-faith.toml`; PR opt-in is blocked."""
     # Case A: BASE does NOT allow metaprogramming; PR tries to flip it on in HEAD -> LSG017 + LSG019!
@@ -989,6 +1008,7 @@ def test_p1_base_only_allow_metaprogramming_config_for_trusted_projects(tmp_path
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_arch_duplicate_hygienic_macro_names_do_not_overwrite_vacuity(tmp_path: Path) -> None:
     """Two macros emitting hygienic theorems with the same erased name must BOTH be audited."""
     f = tmp_path / "DupMacro.lean"
@@ -1008,6 +1028,7 @@ def test_arch_duplicate_hygienic_macro_names_do_not_overwrite_vacuity(tmp_path: 
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_arch_native_metam_vacuity_on_hygienic_macro_def_and_zero_fp(tmp_path: Path) -> None:
     """Macro generating BOTH hygienic `def` and `theorem` uses native kernel MetaM without string round-trip."""
     f_bad = tmp_path / "MacroDefVac.lean"
@@ -1042,6 +1063,7 @@ def test_arch_native_metam_vacuity_on_hygienic_macro_def_and_zero_fp(tmp_path: P
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_arch_diff_catches_proof_regression_to_sorry_or_axiom_without_signature_change(
     tmp_path: Path,
 ) -> None:
@@ -1084,6 +1106,7 @@ def test_arch_diff_catches_proof_regression_to_sorry_or_axiom_without_signature_
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_arch_diff_normal_to_macro_and_class_abbrev_hollowing(tmp_path: Path) -> None:
     """Normal->macro weakening (LSG207) and class/abbrev hollowing (LSG209) both fail diff non-zero."""
     _init_git_repo(tmp_path)
@@ -1209,6 +1232,7 @@ end Foo
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_diff_common_names_weakened_to_true_fails_nonzero(tmp_path: Path) -> None:
     """Weakening `Foo.eq_comm2` (or `match_spec`/`proof_main`/`inj`/`elim`/`mk`/`below`) to `True` fails diff."""
     _init_git_repo(tmp_path)
@@ -1374,6 +1398,7 @@ theorem ok_wrap (w : Wrap) : w.v + 0 = w.v := by omega
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p1_mutual_theorems_and_unhygienic_macro_no_pos_are_audited(tmp_path: Path) -> None:
     """`mutual` theorems and unhygienic `mkIdent` macros (no source declRange) MUST be audited."""
     f1 = tmp_path / "Mutual.lean"

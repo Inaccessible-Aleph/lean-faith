@@ -15,6 +15,8 @@ import pytest
 from lean_faith.equiv import _diff_equiv_timeout
 from lean_faith.pipeline import AuditConfig, audit_git_diff
 
+pytestmark = pytest.mark.slow
+
 
 def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True)

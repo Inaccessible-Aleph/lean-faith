@@ -176,6 +176,7 @@ def _make_seed_dir(tmp_path: Path, cases: list[tuple[str, str, str, str]]) -> Pa
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_incomplete(tmp_path: Path) -> None:
     """Migrated from test_review.py: legacy compat keeps `errors == 1` & KERNEL_INCOMPLETE;
     canonical D2 result classifies strictly as `incomplete` once with `outcome is None`."""
@@ -212,6 +213,7 @@ def test_incomplete(tmp_path: Path) -> None:
     assert "timeout" in cr.reason_codes
 
 
+@pytest.mark.slow
 def test_checkpoint(tmp_path: Path) -> None:
     """Migrated from test_review.py: switching `static` -> `kernel` with the same
     `checkpoint_path` must actually execute kernel, isolate directories, and never
@@ -251,6 +253,7 @@ def test_checkpoint(tmp_path: Path) -> None:
     assert captured_static[0].experiment_key != captured_kernel[0].experiment_key
 
 
+@pytest.mark.slow
 def test_static_miss_kernel_catch_switches_mode_real_lean(tmp_path: Path) -> None:
     """Controlled temp Lean dataset where static misses vacuous hypotheses and kernel catches LSG201."""
     _write_mini_lrb(tmp_path, code=VAC, status="misaligned", proj_id="vac1", decl="demo")
@@ -407,6 +410,7 @@ def test_five_terminal_states_mutually_exclusive_and_pending_preview() -> None:
     assert preview_run.pending_cases[0]["terminal_status"] == "pending"
 
 
+@pytest.mark.slow
 def test_incomplete_with_warnings_stays_incomplete(tmp_path: Path) -> None:
     """Required probe timeout MUST stay `incomplete` (not `scored`) even when warnings exist."""
     finding = _finding()
@@ -548,6 +552,7 @@ def test_priority_order_table() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_single_case_failure_does_not_abort_remaining_seed_and_mixed(tmp_path: Path) -> None:
     # Mixed
     sample_path = tmp_path / "two.json"
@@ -862,6 +867,7 @@ def test_incompatible_experiment_meta_isolates_without_overwrite(tmp_path: Path)
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_resume_skips_committed_and_continuous_equals_resumed(tmp_path: Path) -> None:
     sample_path = tmp_path / "two.json"
     sample_path.write_text(
@@ -944,6 +950,7 @@ def test_resume_skips_committed_and_continuous_equals_resumed(tmp_path: Path) ->
     assert compute_canonical_run_digest(cont_runs[0]) == compute_canonical_run_digest(res_runs[0])
 
 
+@pytest.mark.slow
 def test_default_resume_keeps_error_and_explicit_retry_appends_history(tmp_path: Path) -> None:
     sample_path = sample(tmp_path)
     ck = tmp_path / "ck_retry"
@@ -1010,6 +1017,7 @@ def test_default_resume_keeps_error_and_explicit_retry_appends_history(tmp_path:
     assert [e["attempt_seq"] for e in runs[-1].attempt_history[pk]] == [1, 2, 3]
 
 
+@pytest.mark.slow
 def test_input_drift_rejects_reuse_and_recomputes(tmp_path: Path) -> None:
     proj = _write_mini_lrb(tmp_path, code=CLEAN, status="aligned", proj_id="p1", decl="target")
     ck = tmp_path / "ck_drift"
@@ -1035,6 +1043,7 @@ def test_input_drift_rejects_reuse_and_recomputes(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_multi_mode_manifest_budget_handoff(tmp_path: Path) -> None:
     cases = [
         {
@@ -1254,6 +1263,7 @@ def test_tail_recovery_corrupt_half_line_missing_nl_and_utf8(tmp_path: Path) -> 
     assert any(a.code == "truncated_tail_line" for a in sc3.state.anomalies)
 
 
+@pytest.mark.slow
 def test_seed_interrupt_commits_prior_case_and_mixed_bad_item_isolated(tmp_path: Path) -> None:
     """Fix #2: seed commits case 1 before case 2 interrupts; mixed bad item becomes error without aborting valid sibling."""
     # Seed KeyboardInterrupt on 2nd case -> 1st case MUST already be on disk
@@ -1338,6 +1348,7 @@ def test_seed_interrupt_commits_prior_case_and_mixed_bad_item_isolated(tmp_path:
     assert by_id == {"bad_no_code": "error", "bad_label": "error", "good_case": "scored"}
 
 
+@pytest.mark.slow
 def test_fatal_report_preserves_lsg001_and_missing_layers_not_scored(tmp_path: Path) -> None:
     """Fix #3: fatal AuditReportV2 keeps error + LSG001/high/flagged; empty or missing required layers are never scored."""
     from test_result_contract import build_fatal_failure_report
@@ -1452,6 +1463,7 @@ def test_fatal_report_preserves_lsg001_and_missing_layers_not_scored(tmp_path: P
     assert captured_s[0].results[0].actual_execution_layer == "lean_kernel"
 
 
+@pytest.mark.slow
 def test_cli_redaction_checkpoint_and_retry_failed(tmp_path: Path) -> None:
     """Fix #4: CLI bench wires --checkpoint/--retry-failed across datasets and never leaks raw errors in digest_only."""
     from typer.testing import CliRunner
@@ -1939,6 +1951,7 @@ def test_seed_fallback_legacy_projection_redacted_and_excluded_from_scoring() ->
     assert "outcome" not in row_replay
 
 
+@pytest.mark.slow
 def test_recover_again_missing_corrupt_conflict_and_wrongmode(tmp_path: Path) -> None:
     """Re-run durability: missing artifact skips reserved seq, corrupt isolates to _r2, conflict blocks rerun."""
     import hashlib
@@ -2510,6 +2523,7 @@ def test_usage_counts_only_active_model_checks(tmp_path: Path) -> None:
     assert usage_dup["new_output"] == 5
 
 
+@pytest.mark.slow
 def test_short_error_strings_redacted_case_insensitively_under_digest_only(tmp_path: Path) -> None:
     """D3 redaction fix: arbitrary short identifiers are never trusted as reason codes under digest_only."""
     from typer.testing import CliRunner

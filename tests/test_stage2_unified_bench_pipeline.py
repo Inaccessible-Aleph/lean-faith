@@ -137,6 +137,7 @@ def test_mixed_and_lrb_match_official_audit_file_exactly(tmp_path: Path) -> None
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_mixed_llm_ablation_runs_unified_pipeline_layers_0_to_3(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

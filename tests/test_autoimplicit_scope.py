@@ -19,10 +19,10 @@ from lean_faith.static_rules import static_findings_to_check_batch
 
 CLEAN = "theorem target (n : Nat) : n < n+1 := by omega\n"
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.slow, pytest.mark.skipif(
     shutil.which("lean") is None,
     reason="Lean 4 (`lean`) binary not available on PATH",
-)
+)]
 
 
 @pytest.fixture

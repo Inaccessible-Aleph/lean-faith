@@ -12,10 +12,10 @@ import pytest
 
 from lean_faith.pipeline import AuditConfig, audit_file
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.slow, pytest.mark.skipif(
     shutil.which("lean") is None,
     reason="Lean 4 (`lean`) binary not available on PATH",
-)
+)]
 
 _ACCEPTANCE_FILE = """
 -- Case 1: properly guarded by premise `b ≤ a` -> NO alert

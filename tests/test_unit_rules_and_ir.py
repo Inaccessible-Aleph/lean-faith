@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from lean_faith.cache import VerdictCache
 from lean_faith.ir import (
     AstSignals,
@@ -358,6 +360,7 @@ def test_dep_slicer_section_scoping_and_variable_type_closure(tmp_path: Path) ->
     assert "structure MyPacking" in out
 
 
+@pytest.mark.slow
 def test_numeric_falsifier_sandbox_guard_and_execution() -> None:
     from lean_faith.num_falsifier import (
         execute_sandboxed_python,

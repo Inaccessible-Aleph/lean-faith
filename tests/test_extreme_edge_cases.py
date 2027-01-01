@@ -20,10 +20,10 @@ import pytest
 from lean_faith.equiv import check_statement_equivalence
 from lean_faith.pipeline import AuditConfig, audit_file
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.slow, pytest.mark.skipif(
     shutil.which("lean") is None,
     reason="Lean 4 (`lean`) binary not available on PATH",
-)
+)]
 
 _EXTREME_FILE = """
 structure PosBox (n : Nat) (_ : n > 0) where

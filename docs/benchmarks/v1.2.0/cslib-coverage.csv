@@ -1,0 +1,7 @@
+subset,arm,planned,started,complete,incomplete,fatal,other,declarations,affected,required,completed,findings,paired
+all,static,45,45,41,0,4,0,756,0,756,756,128,756
+all,kernel,45,45,33,8,4,0,756,148,1512,1364,125,756
+outside_pilot,static,40,40,37,0,3,0,681,0,681,681,84,681
+outside_pilot,kernel,40,40,31,6,3,0,681,102,1362,1260,81,681
+pilot_overlap,static,5,5,4,0,1,0,75,0,75,75,44,75
+pilot_overlap,kernel,5,5,2,2,1,0,75,46,150,104,44,75

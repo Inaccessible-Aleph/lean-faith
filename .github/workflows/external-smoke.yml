@@ -1,0 +1,39 @@
+name: Real Lake comparator
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  comparator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ELAN_TOOLCHAIN: leanprover/lean4:v4.37.0-rc1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Install the pinned Lean toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          bwrap --ro-bind / / --unshare-net true
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$ELAN_TOOLCHAIN"
+      - name: Run the sandboxed comparator and require all five outcomes
+        run: |
+          lake help comparator
+          uv sync --frozen --extra dev
+          uv run --frozen pytest tests/test_comparator_gate.py -m external -ra --junitxml=comparator.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("comparator.xml").findall(".//testcase")
+          if len(cases) != 5 or any(c.find("skipped") is not None for c in cases):
+              raise SystemExit("Expected five real checks with no skips")
+          PY

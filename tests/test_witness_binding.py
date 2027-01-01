@@ -84,6 +84,7 @@ def judge(model, **extra) -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_unrelated_example(source: Path, model) -> None:
     judge(
         model,
@@ -300,6 +301,7 @@ def _make_qualified_batch(target_id: str, check_id: str = "verify") -> CheckBatc
     ("use_worker", "expected_source"),
     [(True, ExecutionSource.LIVE), (False, ExecutionSource.FALLBACK)],
 )
+@pytest.mark.slow
 def test_nat_sub_positive_worker_and_fallback_with_counter(
     tmp_path: Path,
     use_worker: bool,
@@ -403,6 +405,7 @@ def test_general_negation_only_omits_witness_certification(tmp_path: Path) -> No
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
 @pytest.mark.parametrize("use_worker", [True, False])
+@pytest.mark.slow
 def test_negative_unrelated_eq_and_wrong_target_rejected(tmp_path: Path, use_worker: bool) -> None:
     code = "theorem bad_nat_sub (a b : Nat) : (a - b) + b = a := sorry\n"
     f, decl, target = _setup_file_and_target(tmp_path, "Neg.lean", code, "bad_nat_sub")
@@ -435,6 +438,7 @@ def test_negative_unrelated_eq_and_wrong_target_rejected(tmp_path: Path, use_wor
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
 @pytest.mark.parametrize("use_worker", [True, False])
+@pytest.mark.slow
 def test_negative_sorry_custom_axiom_and_cycle_rejected(tmp_path: Path, use_worker: bool) -> None:
     code = "theorem bad_nat_sub (a b : Nat) : (a - b) + b = a := sorry\n"
     f, decl, target = _setup_file_and_target(tmp_path, "BadProofs.lean", code, "bad_nat_sub")
@@ -840,6 +844,7 @@ def test_llm_auditor_rejects_legacy_bool_and_accepts_qualified_batch(tmp_path: P
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
 @pytest.mark.parametrize("use_worker", [True, False])
+@pytest.mark.slow
 def test_stale_snapshot_same_name_different_prop_rejected(tmp_path: Path, use_worker: bool) -> None:
     """Repro 1: old DeclIR/TargetRef/snapshot must NOT certify rewritten theorem with same name."""
     f, old_decl, old_target = _setup_file_and_target(
@@ -881,6 +886,7 @@ def test_stale_snapshot_same_name_different_prop_rejected(tmp_path: Path, use_wo
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
 @pytest.mark.parametrize("use_worker", [True, False])
+@pytest.mark.slow
 def test_source_only_change_and_synthetic_snapshot_binding(tmp_path: Path, use_worker: bool) -> None:
     code = "theorem bad_nat_sub (a b : Nat) : (a - b) + b = a := sorry\n"
     f, decl, old_target = _setup_file_and_target(tmp_path, "SrcChg.lean", code, "bad_nat_sub")
@@ -978,6 +984,7 @@ def test_loaded_source_receipt_and_decl_type_mismatch_rejected(tmp_path: Path) -
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
 @pytest.mark.parametrize("use_worker", [True, False])
+@pytest.mark.slow
 def test_duplicate_oob_and_compound_witness_assignments(tmp_path: Path, use_worker: bool) -> None:
     """Repro 2: reject out-of-range, duplicate, Prop-binder, wrong, and ambiguous assignments."""
     code = "theorem bad_nat_sub (a b : Nat) : (a - b) + b = a := sorry\n"
@@ -1079,6 +1086,7 @@ def test_duplicate_oob_and_compound_witness_assignments(tmp_path: Path, use_work
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
 @pytest.mark.parametrize("use_worker", [True, False])
+@pytest.mark.slow
 def test_premised_witness_positive_negative_and_prop_binder_rejected(tmp_path: Path, use_worker: bool) -> None:
     code = "theorem bad_prem (n : Nat) (h : n > 5) : n < 10 := sorry\n"
     f, decl, target = _setup_file_and_target(tmp_path, "Premised.lean", code, "bad_prem")
@@ -1143,6 +1151,7 @@ def test_premised_witness_positive_negative_and_prop_binder_rejected(tmp_path: P
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
 @pytest.mark.parametrize("use_worker", [True, False])
+@pytest.mark.slow
 def test_replay_artifacts_distinct_for_same_target_and_idempotent(
     tmp_path: Path,
     use_worker: bool,
@@ -1198,6 +1207,7 @@ def test_replay_artifacts_distinct_for_same_target_and_idempotent(
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_replay_artifacts_concurrent_verify_and_persist_integrity(tmp_path: Path) -> None:
     """Concurrent distinct and duplicate writes stay atomic, collision-free, and digest-consistent."""
     code = "theorem bad_nat_sub (a b : Nat) : (a - b) + b = a := sorry\n"
@@ -1299,6 +1309,7 @@ def test_persist_proof_artifact_checks_root_before_write_and_recovers_corrupt(tm
     assert dig == f"sha256:{expected_hex}"
     assert corrupt_path.read_bytes() == good_snip.encode("utf-8")
     assert not list(art_dir.glob("*.tmp"))
+@pytest.mark.slow
 def test_persist_proof_artifact_concurrent_fresh_dir_no_none(tmp_path: Path) -> None:
     r"""Reproduces the 4-thread fresh-directory Windows \\?\ prefix race across 20 rounds."""
     ns = [1, 2, 1, 3, 2, 4]
@@ -1424,6 +1435,7 @@ def test_persist_proof_artifact_rejects_escaping_symlink(tmp_path: Path) -> None
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
 @pytest.mark.parametrize("use_worker", [True, False])
+@pytest.mark.slow
 def test_replay_allowed_persist_failure_revokes_lsg301(tmp_path: Path, use_worker: bool) -> None:
     """When artifacts path is a regular file under REPLAY_ALLOWED, downgrade to incomplete/unknown."""
     code = "theorem bad_nat_sub (a b : Nat) : (a - b) + b = a := sorry\n"
@@ -1454,6 +1466,7 @@ def test_replay_allowed_persist_failure_revokes_lsg301(tmp_path: Path, use_worke
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_replay_missing_dir_digest_only_and_legacy_lifter_compat(tmp_path: Path) -> None:
     """REPLAY_ALLOWED without artifact_dir revokes; DIGEST_ONLY and legacy lifter still verify."""
     code = "theorem bad_nat_sub (a b : Nat) : (a - b) + b = a := sorry\n"

@@ -11,6 +11,7 @@ import json
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal
 
@@ -95,6 +96,7 @@ from lean_faith.bench_metrics import (  # noqa: F401
     summarize_canonical_run,
     summarize_canonical_run_from_checkpoint,
 )
+from lean_faith.bench_project import LRB_PREFIX, PROJECT_TIMEOUT, bind_project, compiled_project
 from lean_faith.config import ProjectConfig
 from lean_faith.ir import AuditReport, DeclIR, Severity, compact_lean_for_llm
 from lean_faith.lean_runner import extract_files_batch
@@ -743,6 +745,8 @@ def run_seed_benchmark(
 def _resolve_decl_via_ir(
     formal_dir: Path | None,
     root_decl: str,
+    *,
+    project: bool = False,
 ) -> tuple[Path | None, str | None, TargetResolution | None, str | None]:
     """Resolve the unique `.lean` file and canonical `full_name` using real Lean IR."""
     if formal_dir is None or not formal_dir.is_dir():
@@ -752,7 +756,17 @@ def _resolve_decl_via_ir(
         return None, None, None, None
     if root_decl:
         try:
-            batch_ir = extract_files_batch(lean_files, decl_name=None, timeout_s=180.0)
+            if project:
+                # Bound header cache memory on large projects. Uniqueness is
+                # decided only after inspecting coverage across every chunk.
+                batch_ir = {}
+                for start in range(0, len(lean_files), 12):
+                    batch_ir.update(extract_files_batch(
+                        lean_files[start:start + 12], decl_name=root_decl,
+                        max_workers=1, timeout_s=PROJECT_TIMEOUT,
+                    ))
+            else:
+                batch_ir = extract_files_batch(lean_files, decl_name=None, timeout_s=180.0)
         except Exception as exc:
             err_msg = f"Failed to extract Lean IR for {formal_dir}: {exc}"
             err_res = TargetResolution(
@@ -878,6 +892,7 @@ def _evaluate_external_benchmark_item(
     err_cat: str,
     fallback_file_path: Path,
     formal_dir: Path | None = None,
+    project_context: bool = False,
     model: str = "gpt-5.4-mini",
     judge_model: str | None = None,
     escalate_model: str | None = None,
@@ -927,46 +942,59 @@ def _evaluate_external_benchmark_item(
             verify_witness=False,
             retention=eff_retention,
         )
+        if project_context:
+            cfg.extract_timeout_s = PROJECT_TIMEOUT
+            cfg.use_cache = False
         eff_policy = resolve_effective_policy("audit", fail_on=flag_threshold)
         return audit_v2_with_v1(
             AuditRequest(target=path, config=cfg, mode="audit"),
             policy=eff_policy,
         )
 
-    target_file, resolved_decl_name, target_res, file_err_msg = _resolve_decl_via_ir(
-        formal_dir, root_decl
-    )
-    if file_err_msg is not None and target_res is not None:
-        sensitive.append(file_err_msg)
-        c_res = build_canonical_case_result(
-            case_record=rec,
-            requested_mode=ablation,
-            experiment_key=experiment_key,
-            flag_threshold=flag_threshold,
-            retention=eff_retention,
-            elapsed_ms=int((time.monotonic() - t0) * 1000),
-            target_error=True,
-            raw_error=file_err_msg,
-            extra_meta={"target_status": target_res.status.value},
-        )
-        l_row = project_legacy_row(
-            c_res,
-            source=source_val,
-            dataset=dataset_val,
-            error_detail=file_err_msg,
-            target_resolution=target_res.model_dump(mode="json"),
-            include_dataset_fields=include_ds,
-        )
-        return _finish(c_res, l_row)
-
     try:
-        if target_file is not None:
-            report_v2, report = _audit_path(target_file, decl_override=resolved_decl_name)
-        else:
-            with tempfile.TemporaryDirectory(prefix="lean_faith_bench_") as tmp_dir:
-                tmp_lean = Path(tmp_dir) / "BenchCase.lean"
-                tmp_lean.write_text(formal_code, encoding="utf-8")
-                report_v2, report = _audit_path(tmp_lean)
+        if project_context and (not formal_dir or not root_decl):
+            raise ValueError("LeanReviewBench project requires a declaration and source directory")
+        context = compiled_project(formal_dir, rec) if project_context and formal_dir else nullcontext(formal_dir)
+        with context as directory:
+            if project_context:
+                resolved = _resolve_decl_via_ir(directory, root_decl, project=True)
+            else:
+                resolved = _resolve_decl_via_ir(directory, root_decl)
+            target_file, resolved_decl_name, target_res, file_err_msg = resolved
+            if project_context and not file_err_msg and (
+                target_file is None or resolved_decl_name != root_decl
+            ):
+                raise ValueError("LeanReviewBench project did not yield the exact requested declaration")
+            if file_err_msg is not None and target_res is not None:
+                sensitive.append(file_err_msg)
+                c_res = build_canonical_case_result(
+                    case_record=rec,
+                    requested_mode=ablation,
+                    experiment_key=experiment_key,
+                    flag_threshold=flag_threshold,
+                    retention=eff_retention,
+                    elapsed_ms=int((time.monotonic() - t0) * 1000),
+                    target_error=True,
+                    raw_error=file_err_msg,
+                    extra_meta={"target_status": target_res.status.value},
+                )
+                l_row = project_legacy_row(
+                    c_res,
+                    source=source_val,
+                    dataset=dataset_val,
+                    error_detail=file_err_msg,
+                    target_resolution=target_res.model_dump(mode="json"),
+                    include_dataset_fields=include_ds,
+                )
+                return _finish(c_res, l_row)
+
+            if target_file is not None:
+                report_v2, report = _audit_path(target_file, decl_override=resolved_decl_name)
+            else:
+                with tempfile.TemporaryDirectory(prefix="lean_faith_bench_") as tmp_dir:
+                    tmp_lean = Path(tmp_dir) / "BenchCase.lean"
+                    tmp_lean.write_text(formal_code, encoding="utf-8")
+                    report_v2, report = _audit_path(tmp_lean)
     except Exception as exc:
         err_s = str(exc)
         sensitive.append(err_s)
@@ -1282,6 +1310,8 @@ def run_mixed_benchmark(
     on_canonical_run: Callable[[CanonicalBenchRun], None] | None = None,
     on_ordered_case_records: Callable[[list[dict[str, Any]]], None] | None = None,
     console: Console | None = None,
+    repo_dir: Path | None = None,
+    workers: int = 4,
 ) -> tuple[BenchMetrics | None, list[dict[str, Any]]]:
     """Prepare and (optionally) evaluate `lean-faith` on the mixed LeanReviewBench + FormalRx sample."""
     console = console or Console()
@@ -1318,7 +1348,20 @@ def run_mixed_benchmark(
     else:
         items = json.loads(sample_path.read_text(encoding="utf-8"))
 
+    if repo_dir is not None:
+        items = [bind_project(it, repo_dir) for it in items]
+    elif any(
+        str(it.get("source")).startswith(LRB_PREFIX)
+        and str(it.get("formal_code")).lstrip().startswith("-- TARGET DECLARATION UNDER REVIEW:")
+        and not it.get("formal_dir")
+        for it in items
+    ):
+        raise ValueError("LeanReviewBench review snippets require --repo-dir pointing to a trusted checkout")
     tc = toolchain if toolchain is not None else collect_toolchain_info()
+
+    project_bound = repo_dir is not None and any(
+        str(it.get("source")).startswith(LRB_PREFIX) for it in items
+    )
 
     def _mixed_slices(it: dict[str, Any]) -> tuple[str, str]:
         rd = str(it.get("decl_root") or "")
@@ -1373,6 +1416,8 @@ def run_mixed_benchmark(
             samples=samples,
             dealias=dealias,
             workers=None,
+            requested_workers=workers,
+            extra_config={"project_extract_timeout_s": PROJECT_TIMEOUT} if project_bound else None,
             timeout_s=180.0,
             retention=eff_retention,
             allow_raw_retention=allow_raw_retention,
@@ -1411,7 +1456,7 @@ def run_mixed_benchmark(
         impl_identity = None
         ordered_records = [_case_record_for_item(it, mode=eff_ablation, fallback_idx=i) for i, it in enumerate(subset)]
         case_records_by_pair = {str(r["pair_key"]): r for r in ordered_records}
-        mode_workers = resolve_mode_workers("mixed", eff_ablation, len(subset))
+        mode_workers = resolve_mode_workers("mixed", eff_ablation, len(subset), requested_workers=workers)
 
     store: ExperimentAttemptStore | None = None
     if checkpoint_path is not None:
@@ -1471,6 +1516,7 @@ def run_mixed_benchmark(
                 err_cat=err_cat,
                 fallback_file_path=sample_path,
                 formal_dir=Path(str(formal_dir_raw)) if formal_dir_raw else None,
+                project_context=repo_dir is not None and str(item.get("source")).startswith(LRB_PREFIX),
                 model=model,
                 judge_model=judge_model,
                 escalate_model=escalate_model,
@@ -1726,6 +1772,14 @@ def run_leanreviewbench_full(
                     }
                 )
 
+    # Older LRB exports have no project.json. Keep the original path for
+    # those inputs, and require a validated binding for packaged projects.
+    bound_sources = set()
+    for i, item in enumerate(items):
+        if item.get("formal_dir") and (Path(item["formal_dir"]).parent / "project.json").is_file():
+            items[i] = bind_project(item, repo_dir)
+            bound_sources.add(item["source"])
+    project_bound = bool(bound_sources)
     all_items = items
     tc = toolchain if toolchain is not None else collect_toolchain_info()
 
@@ -1796,6 +1850,7 @@ def run_leanreviewbench_full(
             dealias=dealias,
             workers=None,
             requested_workers=workers,
+            extra_config={"project_extract_timeout_s": PROJECT_TIMEOUT} if project_bound else None,
             timeout_s=180.0,
             retention=eff_retention,
             allow_raw_retention=allow_raw_retention,
@@ -1906,6 +1961,7 @@ def run_leanreviewbench_full(
                 formal_sliced=formal_sliced,
                 err_cat=str(item.get("error_category") or ds_val),
                 fallback_file_path=repo_dir,
+                project_context=item.get("source") in bound_sources,
                 formal_dir=Path(str(formal_dir_raw)) if formal_dir_raw else None,
                 model=model,
                 judge_model=judge_model,

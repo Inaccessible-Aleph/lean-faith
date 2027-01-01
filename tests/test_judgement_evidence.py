@@ -89,6 +89,7 @@ def _judge(model, **extra):
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_truth_is_not_alignment(source: Path, model) -> None:
     _judge(model, suggested_lean_signature="∀ n : Nat, n ≤ n")
     rep = audit_file(
@@ -815,6 +816,7 @@ def _git_cmd(repo: Path, *args: str) -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_r01_structural_risk_diff_v2_blocks_critical_without_probes(tmp_path: Path) -> None:
     """m+n=n+m -> m+0=m with run_probes=False keeps CRITICAL LSG207 and v2 diff.equiv pair."""
     from lean_faith.audit_result import ClaimKind, TargetKind
@@ -867,6 +869,7 @@ def test_r01_structural_risk_diff_v2_blocks_critical_without_probes(tmp_path: Pa
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
 @pytest.mark.parametrize("retention", [RetentionPolicy.REPLAY_ALLOWED, RetentionPolicy.DIGEST_ONLY])
+@pytest.mark.slow
 def test_r01_real_weaker_diff_emits_verified_relation_receipts_and_respects_retention(
     tmp_path: Path, retention: RetentionPolicy
 ) -> None:
@@ -946,6 +949,7 @@ def test_r01_real_weaker_diff_emits_verified_relation_receipts_and_respects_rete
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_r01_real_stronger_diff_emits_verified_relation_receipts(tmp_path: Path) -> None:
     """Real True->False diff emits STRONGER with HEAD_TO_BASE + SEPARATION kernel receipts."""
     from lean_faith.audit_result import ClaimDirection, ClaimKind, EvidenceKind, VerificationStatus
@@ -1635,6 +1639,7 @@ def test_shared_retry_budget_with_fake_sdk_responses_and_chat_fallback(tmp_path:
     assert err_chk.attempts == 2
 
 
+@pytest.mark.slow
 def test_r01_diff_boundaries_and_receipt_persistence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import hashlib
     import shutil
@@ -1973,6 +1978,7 @@ def test_r01_diff_boundaries_and_receipt_persistence(tmp_path: Path, monkeypatch
     assert c_chk6.status == CheckStatus.COMPLETED
 
 
+@pytest.mark.slow
 def test_r01_partial_failure_matrix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import shutil
     import subprocess

@@ -188,6 +188,7 @@ theorem uses_impl_by : specFn 0 = 0 := rfl
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_witness_lifter_and_suggest_fix_recheck_end_to_end(tmp_path: Path) -> None:
     f = tmp_path / "BadSub.lean"
     f.write_text("theorem bad_sub (a b : Nat) : a - b + b = a := sorry\n", encoding="utf-8")

@@ -1,0 +1,3 @@
+# Strict replay compares the release writer's exact bytes on every platform.
+manifest.json -text
+cases.jsonl -text

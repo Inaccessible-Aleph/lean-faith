@@ -195,6 +195,7 @@ def test_equiv_engine_and_shadow_alignment(tmp_path: Path) -> None:
     shutil.which("lean") is None or shutil.which("git") is None,
     reason="Lean 4 or git not available",
 )
+@pytest.mark.slow
 def test_git_diff_catches_pr_statement_weakening(tmp_path: Path) -> None:
     def _git(*args: str) -> None:
         subprocess.run(["git", *args], cwd=str(tmp_path), check=True, capture_output=True)

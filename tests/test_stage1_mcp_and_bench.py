@@ -24,6 +24,7 @@ from lean_faith.bench import run_leanreviewbench_full, run_mixed_benchmark
 from lean_faith.cli import app
 
 
+@pytest.mark.slow
 def test_mcp_server_build_and_stdio_handshake_enumerates_six_tools() -> None:
     """P0: `lean-faith mcp` must start cleanly and enumerate all 6 read-only tools over stdio JSON-RPC."""
     from lean_faith import mcp_server
@@ -90,6 +91,7 @@ def test_mcp_server_build_and_stdio_handshake_enumerates_six_tools() -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_seed_bench_cli_respects_flag_on_high(tmp_path: Path) -> None:
     """P1: `lean-faith bench --dataset seed --ablation static --flag-on high` must NOT flag warn-only cases."""
     runner = CliRunner()
@@ -120,6 +122,7 @@ def test_seed_bench_cli_respects_flag_on_high(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_mixed_kernel_ablation_runs_real_lean_probes_and_catches_lsg201(tmp_path: Path) -> None:
     """P0: `mixed` + `kernel` must run real Lean extraction + Layer 2 probes and catch LSG201."""
     sample_path = tmp_path / "custom_mixed.json"
@@ -236,6 +239,7 @@ def test_leanreviewbench_kernel_ablation_runs_real_lean_probes(tmp_path: Path) -
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_external_bench_cli_ablation_all_runs_static_and_kernel(tmp_path: Path) -> None:
     """P0: `--dataset mixed --ablation all --no-llm` must run BOTH `static` and `kernel` sequentially."""
     sample_path = tmp_path / "mini_mixed.json"

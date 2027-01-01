@@ -7,7 +7,7 @@ import pytest
 from lean_faith.dynamic_probes import run_dynamic_probes_batch
 from lean_faith.lean_runner import extract_file_ir
 
-pytestmark = pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 required")
+pytestmark = [pytest.mark.slow, pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 required")]
 
 _SOURCE = r"""
 theorem indexed (xs : List Nat) (i : Nat) (h : i < xs.length) :
@@ -117,3 +117,45 @@ def test_changed_peeled_target_is_still_rejected(probes):
     assert summary.probe_status == "incomplete"
     assert "roundtrip_type_mismatch" in summary.incomplete_reasons
     assert not findings
+
+
+def test_scoped_delaborator_roundtrip(tmp_path):
+    path = tmp_path / "Scoped.lean"
+    path.write_text(
+        r"""
+import Lean
+open Lean PrettyPrinter Delaborator SubExpr
+
+namespace Symbols
+def Holds (p : Prop) : Prop := p
+scoped notation "⇓" p:90 => Holds p
+
+@[app_delab Symbols.Holds]
+def delabHolds : Delab := do
+  guard ((← getExpr).getAppNumArgs == 1)
+  let p ← withAppArg delab
+  `(⇓ $p)
+end Symbols
+
+namespace Client
+open scoped Symbols
+theorem scopedUse (p : Prop) (h : ⇓p) : ⇓p := h
+end Client
+""",
+        encoding="utf-8",
+    )
+    ir = extract_file_ir(path, allow_meta_exec=True)
+    assert ir.ok, ir.error
+    decl = next(d for d in ir.declarations if d.declName == "Client.scopedUse")
+    assert decl.probeTypeVerified, decl.probeType
+    drifted = decl.model_copy(update={"conclusionPretty": "False"})
+    for target, drift in [(decl, False), (drifted, True)]:
+        summary, findings = run_dynamic_probes_batch(
+            path, [target], enable_plausible=False, allow_meta_exec=True, timeout_s=45
+        )[decl.declName]
+        if drift:
+            assert summary.probe_status == "incomplete"
+            assert "roundtrip_type_mismatch" in summary.incomplete_reasons
+            assert not findings
+        else:
+            assert summary.probe_status == "complete", summary

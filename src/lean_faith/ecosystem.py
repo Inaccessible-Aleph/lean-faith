@@ -33,6 +33,7 @@ from lean_faith.audit_result import (
     canonical_digest,
     parse_json_no_duplicates,
 )
+from lean_faith.comparator import classify_comparator
 from lean_faith.ir import FOUNDATIONAL_AXIOMS, Finding, SCIDimension, Severity
 
 _AXIOM_PASS_STATUSES = frozenset({"pass", "passed", "ok", "clean", "success"})
@@ -63,11 +64,13 @@ class GateScope:
     elapsed_ms: int = 0
     stderr: str = ""
     context_digest: str | None = None
+    comparator_json: bool = False
+    comparator_paranoid: bool = False
 
 
 @dataclass
 class GateExecResult:
-    """Raw external tool execution outcome before structured parsing."""
+    """External tool output and, when available, its already scoped check batch."""
 
     tool: str
     exit_code: int | None
@@ -79,6 +82,7 @@ class GateExecResult:
     run_error: str | None = None
     elapsed_ms: int = 0
     tool_version: str | None = None
+    batch: CheckBatch | None = None
 
 
 def _parse_json_pairs(raw_json: str, tool: str) -> list[tuple[str, Finding]]:
@@ -113,14 +117,15 @@ def _summarize_gate_batch(
     label = "SafeVerify" if tool == "safeverify" else tool
     chk = batch.checks[0]
     if chk.status == CheckStatus.COMPLETED:
+        if tool == "comparator":
+            mode_tag = " (--paranoid)" if paranoid else ""
+            status = "REJECTED" if batch.findings else "PASS"
+            return f"comparator{mode_tag}: {status} ({batch.evidence[0].claim.statement})"
         if batch.findings:
             return f"{label}: {len(batch.findings)} violation(s) imported into report."
         if tool == "axiom-audit":
             return "axiom-audit: PASS (0 disallowed axioms)."
-        if tool == "safeverify":
-            return "SafeVerify: PASS."
-        mode_tag = " (--paranoid)" if paranoid else ""
-        return f"comparator{mode_tag}: PASS (independent kernel replay verified)."
+        return "SafeVerify: PASS."
     detail = (chk.reasons[0] if chk.reasons else "") or (
         batch.errors[0].message if batch.errors else "verification incomplete"
     )
@@ -376,31 +381,28 @@ def run_safeverify_gate(
 
 
 def parse_comparator_output(stdout: str, stderr: str, returncode: int) -> list[tuple[str, Finding]]:
-    """Parse `lake comparator` / `nanoda` replay output into `(decl_name, Finding)` pairs."""
-    if returncode == 0:
-        return []
-    combined = (stderr + "\n" + stdout).strip()
-    excerpt_lines = [ln.strip() for ln in combined.splitlines() if ln.strip()][-6:]
-    evidence = " | ".join(excerpt_lines)[:400] if excerpt_lines else f"exit code {returncode}"
-    return [
-        (
-            "<comparator>",
-            Finding(
-                rule_id="EXT-COMPARATOR",
-                layer="L1-static",
-                severity=Severity.CRITICAL,
-                sci_dimension=SCIDimension.HYGIENE,
-                sci_category="H-IndependentKernelFailure",
-                title="External `lake comparator` / `nanoda` independent kernel check failed",
-                detail=(
-                    "Independent kernel replay (`lake comparator` / `nanoda`) rejected the "
-                    "solution environment, axioms, or declaration equivalence."
-                ),
-                evidence=evidence,
-                machine_verified=True,
-            ),
-        )
-    ]
+    """Return only confirmed violations. Use parse_gate for completeness."""
+    verdict = classify_comparator(stdout, stderr, returncode)
+    return [("<comparator>", _comparator_finding(verdict.message))] if verdict.outcome == "rejected" else []
+
+
+def _comparator_finding(evidence: str) -> Finding:
+    return Finding(
+        rule_id="EXT-COMPARATOR",
+        layer="L1-static",
+        severity=Severity.CRITICAL,
+        sci_dimension=SCIDimension.HYGIENE,
+        sci_category="H-IndependentKernelFailure",
+        title="External `lake comparator` rejected the solution",
+        detail="Comparator reported a statement mismatch, forbidden axiom or kernel rejection.",
+        evidence=evidence,
+        machine_verified=False,
+    )
+
+
+def comparator_scope_findings(batch: CheckBatch) -> list[Finding]:
+    """A comparator rejection describes the configured challenge, not a named Lean target."""
+    return [_comparator_finding(batch.evidence[0].claim.statement)] if batch.findings else []
 
 
 def run_comparator_gate_result(
@@ -408,6 +410,8 @@ def run_comparator_gate_result(
     project_dir: Path,
     paranoid: bool = False,
     timeout_s: float = 180.0,
+    *,
+    target_ids: Sequence[str] = ("<scope>",),
 ) -> GateExecResult:
     """Invoke `lake comparator --config=<config.json>` and return structured execution output."""
     if shutil.which("lake") is None:
@@ -428,33 +432,42 @@ def run_comparator_gate_result(
             run_error=f"config file not found: {cfg_abs}",
         )
 
-    cmd = ["lake", "comparator", f"--config={cfg_abs}"]
-    if paranoid:
-        cmd.append("--paranoid")
     t0 = time.monotonic()
-    try:
-        proc = subprocess.run(
+
+    def invoke(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
             cmd,
             cwd=str(project_dir),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout_s,
+            timeout=max(0.0, timeout_s - (time.monotonic() - t0)),
         )
-        # Fallback for Lean < 4.35 where comparator is a standalone Lake executable
-        combined_err = (proc.stderr or "") + (proc.stdout or "")
-        if proc.returncode != 0 and "unknown command 'comparator'" in combined_err.lower():
-            fallback_cmd = ["lake", "exe", "comparator", str(cfg_abs)]
-            proc = subprocess.run(
-                fallback_cmd,
-                cwd=str(project_dir),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
+
+    try:
+        # Older Lake accepts the global --json flag but still prints text.
+        # Probe capabilities before running any project code, never retry a rejection.
+        help_proc = invoke(["lake", "help", "comparator"])
+        help_text = help_proc.stdout or ""
+        builtin = "lake comparator" in help_text
+        use_json = builtin and "--json" in help_text
+        if help_proc.returncode != 0 or (not builtin and not help_text.startswith("Lake version ")):
+            msg = (help_proc.stderr or "unexpected Lake help output").strip()[:300]
+            return GateExecResult(
+                "comparator", help_proc.returncode, None, note=f"comparator: INCOMPLETE ({msg})",
+                run_error=msg, elapsed_ms=int((time.monotonic() - t0) * 1000),
             )
+        if paranoid and (not builtin or "--paranoid" not in help_text):
+            msg = "this Lake comparator does not support --paranoid"
+            return GateExecResult("comparator", None, None, note=f"comparator: INCOMPLETE ({msg})", run_error=msg)
+        cmd = ["lake", "comparator", f"--config={cfg_abs}"] if builtin else ["lake", "exe", "comparator", str(cfg_abs)]
+        if use_json:
+            cmd.append("--json")
+        if paranoid:
+            cmd.append("--paranoid")
+        proc = invoke(cmd)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
     except subprocess.TimeoutExpired as exc:
         elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -495,10 +508,12 @@ def run_comparator_gate_result(
             check_id="chk_ext_comparator",
             check_kind="external.comparator",
             tool="comparator",
-            target_ids=["<scope>"],
+            target_ids=list(target_ids),
             required=True,
             elapsed_ms=elapsed_ms,
             stderr=proc.stderr or "",
+            comparator_json=use_json,
+            comparator_paranoid=paranoid,
         ),
     )
     note = _summarize_gate_batch("comparator", comp_batch, paranoid=paranoid)
@@ -509,6 +524,7 @@ def run_comparator_gate_result(
         stderr=proc.stderr or "",
         note=note,
         elapsed_ms=elapsed_ms,
+        batch=comp_batch,
     )
 
 
@@ -520,9 +536,8 @@ def run_comparator_gate(
 ) -> tuple[list[tuple[str, Finding]], str]:
     """Invoke `lake comparator --config=<config.json>` (Lean 4.35+, fallback `lake exe comparator`)."""
     res = run_comparator_gate_result(config_path, project_dir, paranoid=paranoid, timeout_s=timeout_s)
-    if res.tool_missing or res.timed_out or res.run_error or res.exit_code is None:
-        return [], res.note
-    return parse_comparator_output(res.payload or "", res.stderr, res.exit_code), res.note
+    findings = comparator_scope_findings(res.batch) if res.batch else []
+    return [("<comparator>", finding) for finding in findings], res.note
 
 
 # ---------------------------------------------------------------------------
@@ -877,7 +892,7 @@ def parse_gate(
             diag_msg=msg,
         )
 
-    # 2. Text-protocol comparator gate
+    # 2. Lake comparator (JSON reports or the legacy text protocol)
     if tool == "comparator":
         if exit_code is None:
             msg = "comparator returned no exit code"
@@ -896,8 +911,11 @@ def parse_gate(
         stdout_text = (
             payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else (payload or "")
         )
-        pairs = parse_comparator_output(stdout_text, scope.stderr, exit_code)
-        if not pairs:
+        verdict = classify_comparator(
+            stdout_text, scope.stderr, exit_code,
+            expect_json=scope.comparator_json, paranoid=scope.comparator_paranoid,
+        )
+        if verdict.outcome == "accepted":
             return _single_status_batch(
                 status=CheckStatus.COMPLETED,
                 exec_source=ExecutionSource.LIVE,
@@ -905,10 +923,26 @@ def parse_gate(
                 reasons=[],
                 parse_status=ExternalParseStatus.VALID,
                 verif=VerificationStatus.OBSERVED,
-                statement="comparator exited 0",
+                statement=verdict.message,
                 attempts=1,
             )
-        _, fnd = pairs[0]
+        if verdict.outcome != "rejected":
+            parse_status = ExternalParseStatus.INVALID if stdout_text.strip() else ExternalParseStatus.ABSENT
+            if verdict.outcome == "preparation_failed":
+                parse_status = ExternalParseStatus.VALID
+            return _single_status_batch(
+                status=CheckStatus.INCOMPLETE,
+                exec_source=ExecutionSource.LIVE,
+                reason_code=verdict.outcome,
+                reasons=[verdict.message],
+                parse_status=parse_status,
+                verif=VerificationStatus.UNKNOWN,
+                statement=verdict.message,
+                attempts=1,
+                diag_code=f"external_comparator_{verdict.outcome}",
+                diag_msg=verdict.message,
+            )
+        fnd = _comparator_finding(verdict.message)
         ev_id = f"ev_{scope.check_id}_0"
         fid = f"fnd_{scope.check_id}_0"
         ev = Evidence(

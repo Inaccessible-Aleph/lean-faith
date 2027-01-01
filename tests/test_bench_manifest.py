@@ -193,6 +193,7 @@ def _fake_extract_files_batch(
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_offline(tmp_path: Path, model_spy) -> None:
     """Migrated test_offline: asserts exit 0, selected case ran in kernel layer, and 0 LLM create/call."""
     create, call = model_spy
@@ -284,6 +285,7 @@ def test_resolve_bench_modes_conflict_and_unknown() -> None:
         resolve_retention("invalid_mode")
 
 
+@pytest.mark.slow
 def test_python_external_entries_default_to_offline_kernel(tmp_path: Path, model_spy) -> None:
     """Omitting ablation on both external Python entries and seed runs kernel offline."""
     create, call = model_spy
@@ -344,6 +346,7 @@ def test_python_external_entries_default_to_offline_kernel(tmp_path: Path, model
 
 
 @pytest.mark.parametrize("dataset", ["seed", "mixed", "leanreviewbench"])
+@pytest.mark.slow
 def test_cli_modes_conflict_and_prepare_only_all_datasets(
     tmp_path: Path, model_spy, dataset: str
 ) -> None:
@@ -476,6 +479,7 @@ def test_cli_modes_conflict_and_prepare_only_all_datasets(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_omitted_limit_vs_explicit_30_on_lrb_and_mixed(tmp_path: Path) -> None:
     eff_m_omit, exp_m_omit = resolve_effective_limit("mixed", None)
     eff_m_30, exp_m_30 = resolve_effective_limit("mixed", 30)
@@ -529,6 +533,7 @@ def test_omitted_limit_vs_explicit_30_on_lrb_and_mixed(tmp_path: Path) -> None:
     assert m1["experiment_key"] != m2["experiment_key"]
 
 
+@pytest.mark.slow
 def test_cached_subsample_records_boundary_without_refetch(tmp_path: Path) -> None:
     sample_path = _write_mixed_sample(tmp_path / "mixed_sample.json")
     out_dir = tmp_path / "manifest"
@@ -786,6 +791,7 @@ def test_three_identities_relocation_outside_truncation_mode_gold_and_secrets(tm
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_fix1_prepare_only_protects_sentinels_and_always_writes_isolated_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_spy
 ) -> None:
@@ -1023,6 +1029,7 @@ def test_fix2_local_dependencies_and_empty_formal_code_non_reusable(tmp_path: Pa
     assert all("Mathlib" not in msg for msg in fp_ext_imp["limitations"])
 
 
+@pytest.mark.slow
 def test_fix3_implementation_identity_in_keys_and_untracked_sources(tmp_path: Path) -> None:
     import subprocess
 
@@ -1133,6 +1140,7 @@ def test_fix3_implementation_identity_in_keys_and_untracked_sources(tmp_path: Pa
     assert collect_implementation_info(repo_copy)["digest"] == im_l1["digest"]
 
 
+@pytest.mark.slow
 def test_fix4_per_mode_workers_budget_matches_single_vs_all_all_datasets(tmp_path: Path) -> None:
     assert resolve_mode_workers("seed", "llm", 1, cpu_count=8) == 1
     assert resolve_mode_workers("seed", "llm", 10, cpu_count=8) == 1
@@ -1292,6 +1300,7 @@ def test_fix5_source_sanitization_portable_windows_and_posix_paths() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_secondary_review_1_real_lean_probe_path_and_missing_impl_non_reusable(
     tmp_path: Path,
 ) -> None:
@@ -1503,6 +1512,7 @@ def test_secondary_review_2_unicode_escaped_public_and_unparseable_imports(tmp_p
     assert any("unparseable" in msg.lower() for msg in fp_emb_bad["limitations"])
 
 
+@pytest.mark.slow
 def test_digest_only_import_diagnostics_never_leak_raw_text(
     tmp_path: Path, model_spy
 ) -> None:

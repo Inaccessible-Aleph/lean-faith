@@ -1321,6 +1321,7 @@ def test_default_retention_is_digest_only_joint_roots_and_directory(tmp_path: Pa
         _assert_no_marker_in_diagnostics(ab, d_marker)
 
 
+@pytest.mark.slow
 def test_default_retention_is_digest_only_diff_entry(tmp_path: Path) -> None:
     import subprocess
 

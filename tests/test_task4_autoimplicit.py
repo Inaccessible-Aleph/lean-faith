@@ -10,10 +10,10 @@ import pytest
 from lean_faith.ir import Severity
 from lean_faith.pipeline import AuditConfig, audit_file
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.slow, pytest.mark.skipif(
     shutil.which("lean") is None,
     reason="Lean 4 (`lean`) binary not available on PATH",
-)
+)]
 
 
 def test_task4_lsg016_detects_autoimplicit_and_skips_explicit_and_variable(tmp_path: Path) -> None:

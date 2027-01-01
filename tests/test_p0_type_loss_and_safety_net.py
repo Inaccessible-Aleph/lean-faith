@@ -27,10 +27,10 @@ from lean_faith.dynamic_probes import run_dynamic_probes_batch
 from lean_faith.lean_runner import extract_file_ir
 from lean_faith.pipeline import AuditConfig, audit_file, audit_git_diff
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.slow, pytest.mark.skipif(
     shutil.which("lean") is None,
     reason="Lean 4 (`lean`) binary not available on PATH",
-)
+)]
 
 _P0_TYPES_LEAN = r"""
 -- 1. True premises that previously triggered FALSE CRITICAL LSG201 when defaulted to Nat

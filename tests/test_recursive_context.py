@@ -50,6 +50,7 @@ def decls(tmp_path_factory):
     return {d.declName: d for d in ir.declarations}
 
 
+@pytest.mark.slow
 def test_well_founded_equations_in_both_prompts(decls):
     decl = decls["Sample.braid_test"]
     blind = _build_blind_user_prompt(decl, [], dealias=True)

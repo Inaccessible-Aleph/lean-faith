@@ -15,10 +15,10 @@ from lean_faith.pipeline import AuditConfig, _audit_extracted_file
 
 SEED_DIR = Path(__file__).resolve().parent.parent / "benchmarks" / "seed_cases"
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.slow, pytest.mark.skipif(
     shutil.which("lean") is None,
     reason="Lean 4 (`lean`) binary not available on PATH",
-)
+)]
 
 
 def _load_manifest() -> list[dict]:

@@ -1,0 +1,29 @@
+{
+  "reference": "unchanged upstream source controls; no expert semantic labels",
+  "mathlib": "d13f23b723b8a846827a245b89c10fc7d3f11612",
+  "wheel_sha256": "22271ce875f15ea8dc5e4b7ef24a783b880f06af330aed6722282bcb3372c7f9",
+  "cases_digest": "sha256:f152dd15434a136990187f1b4ebc1b46d1bb109f4824f8144d39b472f2cf64af",
+  "comparable": true,
+  "full_set_comparable": true,
+  "arms": {
+    "kernel": {
+      "abstain": 0,
+      "error": 0,
+      "fallback": 0,
+      "incomplete": 1,
+      "scored": 44
+    },
+    "static": {
+      "abstain": 0,
+      "error": 0,
+      "fallback": 0,
+      "incomplete": 1,
+      "scored": 44
+    }
+  },
+  "shared": 44,
+  "matched": 183,
+  "same_files": 45,
+  "raw_reports": 90,
+  "verified": 45
+}

@@ -56,6 +56,7 @@ def _init_git_repo(repo: Path) -> None:
     shutil.which("lake") is None or shutil.which("git") is None,
     reason="Lake or git not available",
 )
+@pytest.mark.slow
 def test_p0_1_diff_base_preserves_lake_project_imports_and_skips_unchanged(tmp_path: Path) -> None:
     repo = tmp_path / "lake_diff_repo"
     repo.mkdir()
@@ -106,6 +107,7 @@ def test_p0_1_diff_base_preserves_lake_project_imports_and_skips_unchanged(tmp_p
 # P0-2: Lean 4 `module` system must NOT produce false-positive LSG009
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(shutil.which("lake") is None, reason="Lake not available")
+@pytest.mark.slow
 def test_p0_2_module_system_zero_lsg009_false_positives_and_catches_real_axiom(tmp_path: Path) -> None:
     proj = tmp_path / "mod_proj"
     proj.mkdir()
@@ -267,6 +269,7 @@ def test_p0_4_plausible_batched_budget_and_non_blocking_timeout(tmp_path: Path) 
 # P0-5: Standalone `Prop`-typed `axiom` declarations audited in `audit_file`
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_p0_5_standalone_prop_axiom_audited_in_audit_file(tmp_path: Path) -> None:
     f = tmp_path / "MazurLike.lean"
     f.write_text(

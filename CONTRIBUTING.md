@@ -12,9 +12,22 @@ Thank you for helping make Lean 4 specifications and AI-assisted formalizations 
 
 ```bash
 uv sync --extra dev
+uv run pytest -m "not slow"  # local iteration
+uv run pytest -m slow        # integration and other long-running checks
 uv run pytest
 uv run ruff check src tests benchmarks
 ```
+
+The default command and the main CI matrix run both groups. Mark new expensive
+tests with `@pytest.mark.slow`. This includes tests that start Lean, build a
+project, or exercise a live MCP server. Use `--durations=20` to spot regressions.
+
+The manual **Real Lake comparator** workflow runs on Ubuntu with bubblewrap and Lean
+`4.37.0-rc1`. It requires five real outcomes with no skips. To reproduce locally
+on a supported sandbox host, run `uv run pytest tests/test_comparator_gate.py -m external -ra`
+with that toolchain. Linux requires an unprivileged account and working bubblewrap.
+Windows exercises the startup failure path. A failed build or startup must never
+be counted as a rejected proof.
 
 ## Pull Request Checklist
 

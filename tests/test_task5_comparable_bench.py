@@ -86,6 +86,7 @@ def test_project_level_dev_test_split_has_zero_project_leakage() -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_seed_layer_by_layer_ablation_static_vs_kernel() -> None:
     """Task 5D: Layer-by-layer ablation on identical seed data compares static-only vs static+kernel."""
     from io import StringIO

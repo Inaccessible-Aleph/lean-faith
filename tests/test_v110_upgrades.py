@@ -245,6 +245,7 @@ def test_sapass_soft_continuous_score_and_shadow_gen() -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_native_lean_ide_linter_emits_live_warnings(tmp_path: Path) -> None:
     """Native `lean/LeanFaithLinter.lean` compiles & emits live LSG001/LSG002 warnings on import."""
     import os

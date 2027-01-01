@@ -43,6 +43,7 @@ def _init_git_repo(repo: Path) -> None:
     shutil.which("lean") is None or shutil.which("git") is None,
     reason="Lean 4 or git not available",
 )
+@pytest.mark.slow
 def test_r2_1_example_line_shift_not_flagged_as_deleted_and_real_deletion_caught(tmp_path: Path) -> None:
     _init_git_repo(tmp_path)
     f = tmp_path / "ExShift.lean"
@@ -118,6 +119,7 @@ def test_r2_2a_parse_print_axioms_normalizes_module_private_prefix() -> None:
     shutil.which("lake") is None or shutil.which("git") is None,
     reason="Lake or git not available",
 )
+@pytest.mark.slow
 def test_r2_2b_module_file_probes_complete_and_diff_equiv_works(tmp_path: Path) -> None:
     proj = tmp_path / "mod_diff_proj"
     proj.mkdir()

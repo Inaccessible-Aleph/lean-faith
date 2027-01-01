@@ -305,8 +305,6 @@ def resolve_mode_workers(
             return 1
         cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 4)
         return min(n, max(2, min(6, int(cpus))))
-    if dataset_kind == "mixed":
-        return min(4, n)
     req = max(1, int(requested_workers if requested_workers is not None else 4))
     return min(req, n)
 
@@ -954,6 +952,7 @@ def _resolve_local_lean_imports(
     if already_seen:
         seen.update(p.resolve() for p in already_seen)
     entry_set: set[Path] = {p.resolve() for p in entry_files}
+    resolved_roots = [(root, root.resolve()) for root in search_roots]
 
     queue: deque[Path] = deque(entry_files)
     resolved_deps: list[tuple[Path, str, str, int]] = []
@@ -985,9 +984,10 @@ def _resolve_local_lean_imports(
                 continue
             mod_label = ".".join(mod_parts)
             found: Path | None = None
-            for root in search_roots:
-                root_res = root.resolve()
+            for root, root_res in resolved_roots:
                 cand = root.joinpath(*mod_parts[:-1], f"{mod_parts[-1]}.lean")
+                if not cand.is_file():
+                    continue
                 try:
                     cand_res = cand.resolve()
                 except OSError:

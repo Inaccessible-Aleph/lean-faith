@@ -79,6 +79,10 @@ packages = ["src/lean_faith"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "slow: real Lean, Git, MCP, or other expensive integration checks",
+    "external: requires the real Lake comparator on a supported toolchain",
+]
 
 [tool.ruff]
 line-length = 100

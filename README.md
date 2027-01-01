@@ -53,7 +53,7 @@ $ uvx lean-faith audit demo.lean
 | Layer | Mechanism | Cost | What It Catches |
 | --- | --- | --- | --- |
 | **Layer 0** | Zero-Mathlib Lean 4 metaprogramming ([Extract.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/lean_probe/Extract.lean): `runFrontend` + `importModules`, auto-cached native binary, multi-core parallel batching) + **Lean Compass Asymmetric Review-Cone Slicer** ([dep_slicer.py](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/dep_slicer.py)) + live **`verso-blueprint`** query (`lake exe vbp query metadata`) | 0 tokens | Exact kernel `Expr`, `Not`-safe binder decomposition, `Nat.sub`/`HDiv` operand extraction, transitive axiom audit, local `def` closure + `LocalDef_k` de-aliasing, asymmetric theorem proof-body pruning (`-94.5%` across 194 real projects), prioritized `key_local_defs` checklist, and Blueprint node attribution (`--blueprint-out`) |
-| **Layer 1** | 16 deterministic rules (`LSG001`–`LSG016`, mapped to **FormalRx SCI** taxonomy) backed by a **declarative Guard-Aware Junk-Value Registry** ([junk_registry.toml](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/junk_registry.toml), extensible via `lean-faith.toml`) + **native Lean 4 IDE Linter** ([LeanFaithLinter.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/lean/LeanFaithLinter.lean)) + `LSG010` `@[csimp]`/`@[implemented_by]` TCB-expansion audit + `LSG016` `autoImplicit` re-elaboration check + optional `axiom-audit`, `SafeVerify` & **`lake comparator` (`nanoda`)** gates | 0 tokens | Unconfirmed `Nat.sub` guards (per-site), div-by-0, `sSup`/`tsum`, `Real.log`/`sqrt`, `deriv`/`fderiv`, `tprod`, Bochner `integral`, panicking `head!`/`get!`, `formal-conjectures` `sInf ∅ = 0` & misplaced `answer(...)` (`LSG015`), **`autoImplicit`-introduced typo variables (`LSG016`)**, ghost binders, unused hyps, shadowed `def`s, untrusted axioms, and **`@[csimp]`/`@[implemented_by]` + `native_decide` axiom smuggling (`LSG010`)** |
+| **Layer 1** | 16 deterministic rules (`LSG001`–`LSG016`, mapped to **FormalRx SCI** taxonomy) backed by a **declarative Guard-Aware Junk-Value Registry** ([junk_registry.toml](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/src/lean_faith/junk_registry.toml), extensible via `lean-faith.toml`) + **native Lean 4 IDE Linter** ([LeanFaithLinter.lean](https://github.com/Inaccessible-Aleph/lean-faith/blob/main/lean/LeanFaithLinter.lean)) + `LSG010` `@[csimp]`/`@[implemented_by]` TCB-expansion audit + `LSG016` `autoImplicit` re-elaboration check + optional `axiom-audit`, `SafeVerify` & **`lake comparator`** gates | 0 tokens | Unconfirmed `Nat.sub` guards (per-site), div-by-0, `sSup`/`tsum`, `Real.log`/`sqrt`, `deriv`/`fderiv`, `tprod`, Bochner `integral`, panicking `head!`/`get!`, `formal-conjectures` `sInf ∅ = 0` & misplaced `answer(...)` (`LSG015`), **`autoImplicit`-introduced typo variables (`LSG016`)**, ghost binders, unused hyps, shadowed `def`s, untrusted axioms, and **`@[csimp]`/`@[implemented_by]` + `native_decide` axiom smuggling (`LSG010`)** |
 | **Layer 2** | Chunked, bisection-resilient `#print axioms` probes (`LSG201`–`LSG207`) + `.olean` / temp `.olean` `import` reuse + strict `INCOMPLETE` reporting (exit code `3`, never `PASS` on timeout/error) + per-site path-sensitive `Nat.sub` guard proof (`b ≤ a`) + literal-aware boundary falsification + auto-detected `Plausible` (`LSG204`) + **`BEq+` & ShadowBench `SA-Pass` / `SA-Pass_soft` Engine (`lean-faith equiv --shadow`, `lean-faith shadow-gen`)** | 0 tokens | Vacuous premises (`LSG201`), pre-proof falsifiability with extracted boundary literals (`LSG202`), no-hypothesis triviality (`LSG203`), Plausible shrunk counterexamples (`LSG204`), leave-one-out redundant hypotheses (`LSG205`), path-sensitive reachable `Nat.sub`/div-by-0 traps (`LSG206`), PR statement weakening (`LSG207`), and continuous `SA-Pass_soft ∈ [0, 1]` shadow completeness |
 | **Layer 3 + 3b** | **Provider-Agnostic Asymmetric 2-Call Hybrid** (OpenAI, DeepSeek, Anthropic, Gemini, OpenRouter, Ollama, `--base-url`) + **Multi-Root Joint Audit (`--roots`)** + **`FaithAlign` 3-State Abstention (`UNDECIDABLE` / `LSG304`)** + **Hardened Sandboxed Python Numerical Falsifier (`num_falsifier.py`)** + **Kernel Refutation Lifter (`--verify-witness`)** + **Minimal Correction L0–2 Re-Audit (`--suggest-fix`)** | On-demand (cached) | Contravariant quantifier-scope traps (`S-QuantifierScope`), model-erasing over-abstraction (`C-IncompleteFormalization`), unmentioned extra typeclass restrictions (`C-ExtraHypothesis`), context-gap abstention with exact `missing_context` retrieval targets (`LSG304`), deep analytic sign bugs, kernel-certified lifted refutations (`LSG301`), and L0–2 verified minimal signature diffs. |
 | **Coverage** | **`LeanTrail`-Inspired 5-State Paper/Blueprint Coverage Engine (`lean-faith coverage`)** | 0 tokens (optional `--llm`) | Maps every theorem/lemma/definition in a LaTeX paper or Verso Blueprint to `Formalized` / `Partial` / `Statement only` / `Blueprint only` / `Missing` + TCB/axiom taint (`LSG009`/`LSG010`), and exports a dependency-ordered **AI Agent Task Queue** (`--export-tasks tasks.json`). |
@@ -228,7 +228,7 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG019` | L1 Static | `critical` | `H-UntrustedMetaExec` | File contains elaboration-time meta-IO commands (`run_cmd`, `run_meta`, `run_elab`, `run_tac`, `initialize`, `elab`, `elab_rules`, `@[command_elab/term_elab/tactic]`, or macros expanding to them); blocked before execution and flagged `CRITICAL` unless trusted BASE config opts in via `[security] allow_metaprogramming = true` (non-suppressible) |
 | `LSG020` | L1 Static | `critical` | `H-SourceDeclMissedFromAudit` | Hard coverage invariant violation: a source `theorem`/`example` elaborated cleanly in Lean 4 yet failed to enter the audited declaration list (non-suppressible; fails closed) |
 | `LSG900` | L2 Status | `warning` (SARIF) | `H-IncompleteProbeAudit` | Dynamic kernel probes timed out, hit `maxHeartbeats`, or failed to elaborate — marked `INCOMPLETE` across all reports and exits `3` unless `--allow-incomplete` |
-| `EXT-COMPARATOR` | External | `critical` | `H-IndependentKernelFailure` | External `lake comparator` / `nanoda` Rust independent kernel replay rejection (`--comparator-config`) |
+| `EXT-COMPARATOR` | External | `critical` | `H-IndependentKernelFailure` | Confirmed statement mismatch, forbidden axiom or kernel rejection reported by `lake comparator` (`--comparator-config`) |
 | `LSG201` | L2 Kernel | `critical` | `I-VacuousTruth` | Kernel proved premises imply `False` (`Not`-safe; unfolds local `def`s and destructures `structure`/`Subtype`/`Fin`; covers `private theorem`, `def`/`abbrev` Prop proofs, and `example`) |
 | `LSG202` | L2 Kernel | `critical` | `S-ProvablyFalse` | Kernel proved negation of a `sorry` stub (statement is provably false before proof search!) |
 | `LSG203` | L2 Kernel | `high` | `C-TrivialWithoutHyps` | Kernel proved conclusion directly after stripping all `Prop` hypotheses |
@@ -243,6 +243,22 @@ Rule IDs keep the `LSG` (*Lean Specification Guard*) prefix for SARIF and `lean-
 | `LSG302` | L3 / L3b | `high` / `warn` | FormalRx SCI | Concrete witness-backed or sandbox-converged numerical semantic divergence |
 | `LSG303` | L3 LLM | `info` | FormalRx SCI | Unwitnessed alignment note (auto-downgraded so unwitnessed LLM claims never break CI) |
 | `LSG304` | L3 FaithAlign | `info` | `H-UndecidableContextGap` | Context-gap abstention (`UNDECIDABLE`) with exact `missing_context` symbols for Agent retrieval & re-audit |
+
+### Lake comparator
+
+With `--comparator-config challenge.json --fail-on high`, an otherwise clean audit exits
+`0` for acceptance, `1` for a confirmed rejection, and `3` for an incomplete check.
+Lake exit `1` can also mean a build failed. The adapter checks the report stage before
+issuing `EXT-COMPARATOR`. Missing tools, unavailable sandboxes, malformed reports and
+build or export failures leave the check incomplete. On Windows, Lake 4.38.0-rc2
+returns `2` when it cannot start its sandbox. Run the check on a supported platform
+with the sandbox available. The adapter never requests an unsandboxed run.
+
+Run `lake help comparator` to check the installed version's capabilities.
+`--comparator-paranoid` requests the extra checkers bundled with that version.
+The manual [real comparator workflow](.github/workflows/external-smoke.yml)
+checks acceptance, statement mismatch, forbidden axioms, build failure and startup
+failure on Ubuntu. A skipped check fails the job.
 
 ### Configuration & Typical False-Positive Suppressions (`lean-faith.toml`)
 
@@ -318,7 +334,7 @@ theorem add_one_sub_one (n : Nat) : (n + 1) - 1 = n := by omega
 
 ### 1. Semantic Misformalization Benchmarks (With Trivial Baselines & 95% Bootstrap CIs)
 
-Every dataset below is reported alongside its **all-misaligned** and **all-aligned** trivial baselines and deterministic 2,000-resample 95% bootstrap confidence intervals computed strictly from saved 0-error JSON runs (`benchmarks/results/`). Unrun cells are left blank (`—`).
+The historical runs in the following table are reported alongside their **all-misaligned** and **all-aligned** trivial baselines and deterministic 2,000-resample 95% bootstrap confidence intervals computed strictly from saved 0-error JSON runs (`benchmarks/results/`). Unrun cells are left blank (`—`).
 
 | Suite | Backend / Mode | Cases (0 Errors) | Accuracy (95% CI) | Precision | Recall | F1 (95% CI) | FP Rate | Trivial Baselines (`all_mis` / `all_ok`) | Avg Tokens |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
@@ -334,18 +350,73 @@ Every dataset below is reported alongside its **all-misaligned** and **all-align
 
 _Notes on comparability & honest interpretation:_
 - _Our local `MechMath/LeanReviewBench` clone's `index.csv` labels 116 misaligned / 81 aligned (`all_misaligned`: 58.9% Acc / 74.1% F1), whereas the paper reports 110 misaligned / 87 aligned (`all_misaligned`: 55.8% Acc / 71.7% F1). On `v1.1.2` overall (`n = 197`), penalizing all 39 `UNDECIDABLE` abstentions as FN yields 73.3% F1 (`[66.7, 79.6]`), which overlaps the `all_misaligned` F1 baseline (74.1%); on the 158 decided cases (`80.2%` coverage), selective F1 rises to 82.7% (`[76.4, 88.3]`)._
-- _Static-only and static+kernel ablations on `Held-Out 50` and `LeanReviewBench 197`, as well as project-grouped `--split test` LLM runs, have not yet been executed and are intentionally left blank rather than estimated._
+- _The 197-case static and kernel ablations and project-grouped test-split LLM runs remain unreported._
 
-### 2. Rule-Calibration Corpora vs. Independent False-Positive Evaluation (Disclosure)
+#### Held-Out 50 · lean-faith 1.2.0 · no LLM
 
-> **Important Calibration Disclosure:** `google-deepmind/formal-conjectures` (12,028 theorems) and `MechMath/LeanReviewBench` (3,165 theorems) were **used during `v1.0.0` / `v1.1.0` development to calibrate `junk_registry.toml` guard patterns** (e.g., `Real.log` `atTop`/`PNat` guards, `sInf`/`ENNReal` guards). Therefore, the post-calibration hit rates below are **in-sample calibration diagnostics, NOT independent held-out false-positive rates**. An independent, uncalibrated Mathlib 4 held-out corpus stress test has not yet been run (left blank below).
+**Only 11/50 cases scored in both modes. All 11 have unverified inputs.** The serial run used the frozen seed-2026 sample, Lean 4.34.1 and a warning threshold. The [first-attempt comparison](docs/benchmarks/v1.2.0/heldout-summary.json) matched all 50 keys (`comparable=true`, `full_set_comparable=true`). These flags describe the pairing. They do not establish 50 usable predictions or comparability with the historical LLM table.
+
+| Mode | Scored | Abstain | Incomplete | Fallback | Error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Static | 12/50 (24%) | 0 | 0 | 38 | 0 |
+| Static + kernel | 11/50 (22%) | 0 | 0 | 0 | 39 |
+
+On the shared 11, both modes predicted aligned every time. Each got 7 correct and missed all 4 misformalizations (63.64% accuracy, 0% recall and F1, undefined precision). This matches the always-aligned baseline on those 11. The [case ledger](docs/benchmarks/v1.2.0/heldout-50.csv) retains all 39 exclusions. The kernel arm recorded 30 elaboration errors and 9 timeouts. All 25 LeanReviewBench snippets fell back in static mode and failed elaboration in kernel mode.
+
+**Strict checkpoint reuse failed** for all 25 FormalRx cases in each mode. Their imports were unverified and the sample supplied no explicit declaration roots. We kept those flags and separately recomputed the first-attempt scores from the original returns with artifact verification. See the [serial driver and scoring method](docs/benchmarks/v1.2.0/method.md).
+
+### 2. Rule calibration, independent Mathlib controls and CSLib coverage
+
+> **Important Calibration Disclosure:** `google-deepmind/formal-conjectures` (12,028 theorems) and `MechMath/LeanReviewBench` (3,165 theorems) were **used during `v1.0.0` / `v1.1.0` development to calibrate `junk_registry.toml` guard patterns** (e.g., `Real.log` `atTop`/`PNat` guards, `sInf`/`ENNReal` guards). Therefore, the post-calibration hit rates below are **in-sample calibration diagnostics, NOT independent held-out false-positive rates**.
 
 | Lean 4 / Mathlib 4 Corpus | Role | Method | Theorems | `CRITICAL` | `HIGH+` | `WARN+` | Key Signal Breakdown |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Lean 4.34.1 Standard Library** _(7 core modules)_ | In-development check | Kernel `Extract.lean --mode olean` (`LSG001`–`LSG014`, pre-`LSG016`) | **2,832** | **0 (0.00%)** | **1 (0.04%)** | **118 (4.17%)** | `LSG005`: 0, `LSG009`: 0, `LSG010`: 0 _(outside `Nat.Basic`/`Nat.Div`: `WARN+ 1.26%`)_ |
 | **`google-deepmind/formal-conjectures`** _(2,437 files)_ | **Calibration corpus** _(used to tune `junk_registry.toml`)_ | Guard-Aware Registry (`LSG003`/`007`/`011`–`014`) | **12,028** | **0 (0.00%)** | **104 (0.86%)** | **339 (2.82%)** | `LSG007`: 1.98%, `LSG003`: 0.86%, `LSG013`: 0.11%, `LSG011`: 0.04%, `LSG012`: 0.00% |
 | **`MechMath/LeanReviewBench`** _(197 projects)_ | **Calibration corpus** _(used to tune `junk_registry.toml` & dep slicer)_ | Guard-Aware Registry (`LSG003`/`007`/`011`–`014`) | **3,165** | **0 (0.00%)** | **2 (0.06%)** | **47 (1.48%)** | `LSG011`: 0.82%, `LSG007`: 0.32%, `LSG013`: 0.32%, `LSG003`: 0.06% |
-| **Independent Held-Out Mathlib 4 Corpus**: `leanprover/cslib @ 2fd7d7788ee1` _(45 files targeted across domain buckets; **20/45 OK, 25 failed**, Lean `4.38.0-rc2` `module`)_ | **Partial snapshot only** _(second round incomparable; see [reconciliation](docs/audit-v2-migration.md))_ | Saved JSON `heldout_mathlib_cslib_2fd7d7788ee1.json`: L0–1 (`323` decls) + 15-file L0–2 sample (`14/15` OK, `252` decls, `215` incomplete) | **323** _(L0–1)_ / **252** _(L0–2, round 1)_ | **0 (0.00%)** _(on 20 OK files)_ | **4 (1.24%)** _(on 20 OK files)_ | **85 (26.32%)** _(L0–1, incl. `LSG016`: 82)_ | `LSG004`: 3, `LSG003`: 1, `LSG001`: 2, `LSG016`: 82. Round-1 L0–2 reports `215/252` (`85.3%`) incomplete; previously claimed post-convergence round-2 comparisons (`217` decls, speedup, and `LSG016` re-check) are **withdrawn pending paired reproducible artifacts** (no per-file manifest for the 25 failures or round-2 JSON exists). |
+
+#### Mathlib 4 paired controls · published lean-faith 1.2.0
+
+**44 of 45 files scored in both modes.** All 45 frozen inputs passed verification
+and strict checkpoint replay. The release comparator returned `comparable=true`
+and `full_set_comparable=true` for these two runs. The 183 audited declarations
+matched across modes by file, full name and type digest.
+
+| Mode | Scored | Abstain | Incomplete | Fallback | Error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Static | 44 | 0 | 1 | 0 | 0 |
+| Static + kernel | 44 | 0 | 1 | 0 | 0 |
+
+Both runs reported a coverage gap in [Ring/Instances.lean](https://github.com/leanprover-community/mathlib4/blob/d13f23b723b8a846827a245b89c10fc7d3f11612/Mathlib/Algebra/Category/Ring/Instances.lean#L44-L57).
+Two theorems marked as instances elaborated but did not enter the audit list.
+The incomplete file stays in the denominator.
+
+These are small, unchanged upstream files sampled independently of the calibration
+corpora. Each reference requires preservation of the exact upstream source, so
+every label is `aligned` by construction. The comparison measures coverage and
+replayability. It cannot estimate recall or human-judged semantic accuracy.
+See the [sampling method](docs/benchmarks/v1.2.0/method.md#mathlib-4-upstream-controls),
+[manifest](docs/benchmarks/v1.2.0/mathlib-45/manifest.json),
+[45-file ledger with 90 report hashes](docs/benchmarks/v1.2.0/mathlib-45/ledger.csv)
+and [offline replay](docs/benchmarks/v1.2.0/mathlib-45/replay.py).
+
+#### CSLib file coverage · lean-faith 1.2.0
+
+All **45 files compiled** under Lean `4.38.0-rc2`. Both modes produced 45 reports. Four files had no eligible targets (`empty_target`), and eight more had incomplete kernel probes. The [file ledger](docs/benchmarks/v1.2.0/cslib-45.csv) lists the input and report hashes, exit codes, exclusions, findings and failure reasons. Completeness comes from the v2 decision. A warning can trigger exit 1 even on a complete report.
+
+| Mode | Complete files | Incomplete | Fatal | Required checks completed | Effective findings |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Static | 41/45 | 0 | 4 | 756/756 | 128 |
+| Static + kernel | 33/45 | 8 | 4 | 1,364/1,512 | 125 |
+
+All **756 declarations** matched uniquely by source path, full name and type digest on the same source snapshot. Each mode excluded 2,371 constants. Of 756 dynamic probes, 608 completed. The other 148 comprised 70 elaboration errors, 48 total-budget timeouts, 29 type round-trip mismatches and one skipped required check. All 70 elaboration errors came from `CLL/PhaseSemantics/Basic.lean`.
+
+We sampled 45 of 356 Lean files by domain from [CSLib at 2fd7d7788ee1](https://github.com/leanprover/cslib/tree/2fd7d7788ee10402f3598be5e1a4254e8b5dbee2) and ran both modes serially without LLMs, numeric checks or audit-cache reuse. Five pilot files were rerun. Static and kernel completion was 4/5 and 2/5 on those files, and 37/40 and 31/40 on the [remaining files](docs/benchmarks/v1.2.0/cslib-coverage.csv). CSLib depends on Mathlib and has no gold labels here. These counts measure coverage and findings, not a false-positive rate on Mathlib itself.
+
+The earlier CSLib summary retained 15 pathless elaboration messages for 25 failures.
+The other ten have no recorded message. Their individual causes remain unknown.
+The Mathlib comparison above applies only to the two new runs.
+The [historical second-round claims remain withdrawn](docs/audit-v2-migration.md).
 
 ### 3. Lean Compass Asymmetric Review-Cone Compression (194 Real Lean 4 Projects · 0 Tokens)
 
@@ -376,9 +447,23 @@ Evaluated across 30 true Lean 4 reference theorems (15 structurally distinct equ
 uv sync --extra bench
 # External benchmarks default `auto` to offline `kernel`; pass `--llm` explicitly to enable model calls.
 uv run lean-faith bench --dataset seed --ablation all
-uv run lean-faith bench --dataset mixed --limit 50 --seed 2026 --split test --llm --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner
+uv run lean-faith bench --dataset mixed --repo-dir /path/to/LeanReviewBench --workers 1 --limit 50 --seed 2026 --split test --llm --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner
 uv run lean-faith bench --dataset leanreviewbench --split test --llm --provider deepseek --model deepseek-chat --judge-model deepseek-reasoner --workers 16 --checkpoint lrb197.jsonl
 ```
+
+**Project-backed LeanReviewBench runs (development version).** For mixed samples containing
+rendered review snippets, point `--repo-dir` at a trusted checkout containing `datasets/`.
+Use the matching Lean toolchain and provide pinned external libraries through `LEAN_PATH`.
+Lean elaboration can execute project code. For an offline static run, replace the model flags
+with `--ablation static`.
+
+The evaluator checks the project ID and requested declaration against `project.json`
+before freezing the source inventory. Each case builds its local imports in a fresh directory,
+then searches all project files for the exact declaration, including dependency modules.
+Project builds and extraction use a 900-second timeout per invocation. Missing, ambiguous
+and excluded targets remain visible as errors. A successful lookup alone cannot verify
+external imports. Check `input_verified` before reusing results, and keep project runs
+separate from historical snippet checkpoints.
 
 ---
 

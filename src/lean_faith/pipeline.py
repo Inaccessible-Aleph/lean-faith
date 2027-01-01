@@ -81,13 +81,12 @@ from lean_faith.dynamic_probes import probe_summary_to_check_batch, run_dynamic_
 from lean_faith.ecosystem import (
     GateExecResult,
     GateScope,
+    comparator_scope_findings,
     parse_axiom_audit_json,
-    parse_comparator_output,
     parse_gate,
     parse_safeverify_json,
     run_axiom_audit_gate,
     run_axiom_audit_gate_result,
-    run_comparator_gate,
     run_comparator_gate_result,
     run_safeverify_gate,
     run_safeverify_gate_result,
@@ -627,6 +626,58 @@ def _decl_signature_and_defs_identical(base_d: DeclIR, head_d: DeclIR) -> bool:
     return base_defs_sig == head_defs_sig
 
 
+def _active_declarations(
+    file_path: Path, probe: ProbeOutput, cfg: AuditConfig,
+    scope_decls: Sequence[str] | None, base_decls: dict[str, DeclIR] | None,
+    base_fingerprints: dict[str, str] | None, head_ex_to_base: dict[str, DeclIR],
+) -> list[tuple[DeclIR, str | None, str | None, str | None, str]]:
+    """Plan and execute exactly the same declarations, including shifted examples."""
+    active_decls: list[tuple[DeclIR, str | None, str | None, str | None, str]] = []
+    eff_scope_decls = (
+        list(scope_decls)
+        if scope_decls is not None
+        else [d.declName for d in probe.declarations]
+    )
+    for decl in probe.declarations:
+        spec_text, spec_source, bp_node_id = resolve_spec_with_blueprint(
+            decl=decl,
+            file_path=file_path,
+            explicit_spec_path=cfg.spec_path,
+            inline_spec_text=cfg.inline_spec,
+            scope_decls=eff_scope_decls,
+        )
+        fp = compute_fingerprint(decl, spec_text=spec_text)
+        base_d = (base_decls.get(decl.declName) if base_decls else None) or head_ex_to_base.get(decl.declName)
+        trust_changed = (
+            base_d is not None and compute_trust_digest(decl) != compute_trust_digest(base_d)
+        )
+        exact_fp_unchanged = (
+            base_fingerprints is not None and base_fingerprints.get(decl.declName) == fp
+        )
+        shifted_ex_unchanged = False
+        if not exact_fp_unchanged and decl.declName in head_ex_to_base and base_d is not None:
+            base_spec_text, _ = resolve_spec(
+                decl=base_d,
+                file_path=file_path,
+                explicit_spec_path=cfg.spec_path,
+                inline_spec_text=cfg.inline_spec,
+                scope_decls=[d.declName for d in base_decls.values()] if base_decls else eff_scope_decls,
+            )
+            shifted_ex_unchanged = (
+                _example_content_fingerprint(decl, spec_text=spec_text)
+                == _example_content_fingerprint(base_d, spec_text=base_spec_text)
+            )
+        if (
+            (exact_fp_unchanged or shifted_ex_unchanged)
+            and not trust_changed
+            and not probe.kernelTCBypass
+            and not probe.metaExecBlocked
+        ):
+            continue
+        active_decls.append((decl, spec_text, spec_source, bp_node_id, fp))
+    return active_decls
+
+
 def _audit_extracted_file(
     file_path: Path,
     probe: ProbeOutput,
@@ -924,51 +975,10 @@ def _audit_extracted_file(
                 )
             )
 
-    active_decls: list[tuple[DeclIR, str | None, str | None, str | None, str]] = []
-    skipped_unchanged = 0
-    eff_scope_decls = (
-        list(scope_decls)
-        if scope_decls is not None
-        else [d.declName for d in probe.declarations]
+    active_decls = _active_declarations(
+        file_path, probe, cfg, scope_decls, base_decls, base_fingerprints, head_ex_to_base,
     )
-    for decl in probe.declarations:
-        spec_text, spec_source, bp_node_id = resolve_spec_with_blueprint(
-            decl=decl,
-            file_path=file_path,
-            explicit_spec_path=cfg.spec_path,
-            inline_spec_text=cfg.inline_spec,
-            scope_decls=eff_scope_decls,
-        )
-        fp = compute_fingerprint(decl, spec_text=spec_text)
-        base_d = (base_decls.get(decl.declName) if base_decls else None) or head_ex_to_base.get(decl.declName)
-        trust_changed = (
-            base_d is not None and compute_trust_digest(decl) != compute_trust_digest(base_d)
-        )
-        exact_fp_unchanged = (
-            base_fingerprints is not None and base_fingerprints.get(decl.declName) == fp
-        )
-        shifted_ex_unchanged = False
-        if not exact_fp_unchanged and decl.declName in head_ex_to_base and base_d is not None:
-            base_spec_text, _ = resolve_spec(
-                decl=base_d,
-                file_path=file_path,
-                explicit_spec_path=cfg.spec_path,
-                inline_spec_text=cfg.inline_spec,
-                scope_decls=[d.declName for d in base_decls.values()] if base_decls else eff_scope_decls,
-            )
-            shifted_ex_unchanged = (
-                _example_content_fingerprint(decl, spec_text=spec_text)
-                == _example_content_fingerprint(base_d, spec_text=base_spec_text)
-            )
-        if (
-            (exact_fp_unchanged or shifted_ex_unchanged)
-            and not trust_changed
-            and not probe.kernelTCBypass
-            and not probe.metaExecBlocked
-        ):
-            skipped_unchanged += 1
-            continue
-        active_decls.append((decl, spec_text, spec_source, bp_node_id, fp))
+    skipped_unchanged = len(probe.declarations) - len(active_decls)
 
     if not active_decls:
         if probe.kernelTCBypass or probe.metaExecBlocked:
@@ -1398,6 +1408,16 @@ def _audit_extracted_file(
     return results, skipped_unchanged, errors
 
 
+def _attach_comparator_result(report: AuditReport, batch: CheckBatch) -> None:
+    findings = comparator_scope_findings(batch)
+    if findings:
+        report.results.append(DeclAuditResult(
+            decl_name="<scope:external.comparator>", file_path="", lifecycle_stage="post-proof",
+            fingerprint=batch.evidence[0].context_digest, pretty_type="scope:external.comparator",
+            findings=findings,
+        ))
+
+
 def _attach_external_gates(report: AuditReport, target_path: Path, cfg: AuditConfig) -> None:
     """Optionally compose `axiom-audit --json` and `SafeVerify --save` into the unified report."""
     lake_root = find_lake_root(target_path) or (target_path.parent if target_path.is_file() else target_path)
@@ -1444,13 +1464,16 @@ def _attach_external_gates(report: AuditReport, target_path: Path, cfg: AuditCon
         _merge(pairs)
 
     if cfg.comparator_config is not None:
-        pairs, note = run_comparator_gate(
+        result = run_comparator_gate_result(
             cfg.comparator_config,
             lake_root,
             paranoid=cfg.comparator_paranoid,
         )
-        report.external_gate_notes.append(note)
-        _merge(pairs)
+        report.external_gate_notes.append(result.note)
+        if result.batch is not None and result.batch.checks[0].status == CheckStatus.COMPLETED:
+            _attach_comparator_result(report, result.batch)
+        else:
+            report.errors.append(result.note)
 
 
 def _build_prop_axiom_index(
@@ -1542,16 +1565,10 @@ def _collect_resolution_candidate_refs(resolutions: Sequence[TargetResolution], 
     return out
 
 
-def _resolve_directory_roots(
-    dir_root: Path,
-    batch_ir: dict[Path, ProbeOutput],
-    roots: list[str],
-    *,
-    all_lean_files: list[Path],
-    project_cfg: ProjectConfig,
-    expected_lean_files: list[Path] | None = None,
+def _directory_target_index(
+    dir_root: Path, batch_ir: dict[Path, ProbeOutput], all_lean_files: list[Path],
+    project_cfg: ProjectConfig, expected_lean_files: list[Path] | None,
 ):
-    """Build a global directory TargetIndex and resolve joint ``--roots``."""
     excluded_files: dict[Path, str] = {}
     for lf in all_lean_files:
         if project_cfg.is_path_excluded(lf, base_dir=dir_root):
@@ -1569,38 +1586,41 @@ def _resolve_directory_roots(
         excluded_files=excluded_files,
         snapshot_fn=_file_snapshot_digest,
     )
+    return coverage, global_index
+
+
+def _incomplete_resolution(res: TargetResolution, reason: str) -> TargetResolution:
+    """Partial IR cannot establish uniqueness or absence. Preserve known exclusions and ambiguity."""
+    if res.status not in (TargetResolutionStatus.RESOLVED, TargetResolutionStatus.MISSING):
+        return res
+    return TargetResolution(
+        request_id=res.request_id, requested_name=res.requested_name,
+        status=TargetResolutionStatus.ERROR, matched_ids=[],
+        candidate_ids=list(res.matched_ids if res.status == TargetResolutionStatus.RESOLVED else res.candidate_ids),
+        reason=reason,
+    )
+
+
+def _resolve_directory_roots(
+    dir_root: Path,
+    batch_ir: dict[Path, ProbeOutput],
+    roots: list[str],
+    *,
+    all_lean_files: list[Path],
+    project_cfg: ProjectConfig,
+    expected_lean_files: list[Path] | None = None,
+):
+    """Build a global directory TargetIndex and resolve joint ``--roots``."""
+    coverage, global_index = _directory_target_index(
+        dir_root, batch_ir, all_lean_files, project_cfg, expected_lean_files,
+    )
     joint_res = resolve_joint_targets(roots, global_index, project=dir_root.name or "lean-faith")
     if not coverage.is_complete:
         inc_reason = (
             f"{INCOMPLETE_BATCH_SCOPE}: cannot resolve joint root(s) reliably because "
             f"{len(coverage.incomplete_files)} file(s) lack valid IR ({coverage.describe(dir_root)})"
         )
-        updated_res: list[TargetResolution] = []
-        for r in joint_res.resolutions:
-            if r.status == TargetResolutionStatus.RESOLVED:
-                updated_res.append(
-                    TargetResolution(
-                        request_id=r.request_id,
-                        requested_name=r.requested_name,
-                        status=TargetResolutionStatus.ERROR,
-                        matched_ids=[],
-                        candidate_ids=list(r.matched_ids),
-                        reason=inc_reason,
-                    )
-                )
-            elif r.status == TargetResolutionStatus.MISSING:
-                updated_res.append(
-                    TargetResolution(
-                        request_id=r.request_id,
-                        requested_name=r.requested_name,
-                        status=TargetResolutionStatus.ERROR,
-                        matched_ids=[],
-                        candidate_ids=list(r.candidate_ids),
-                        reason=inc_reason,
-                    )
-                )
-            else:
-                updated_res.append(r)
+        updated_res = [_incomplete_resolution(r, inc_reason) for r in joint_res.resolutions]
         cand_targets = _collect_resolution_candidate_refs(
             updated_res, [e.target for e in global_index.entries]
         )
@@ -1664,22 +1684,8 @@ def _resolve_directory_single_decl(
     expected_lean_files: list[Path] | None = None,
 ) -> tuple[list[Path], dict[Path, ProbeOutput], TargetResolution, list[str], list[TargetRef]]:
     """Resolve a single requested ``--decl`` strictly against the global directory index."""
-    excluded_files: dict[Path, str] = {}
-    for lf in all_lean_files:
-        if project_cfg.is_path_excluded(lf, base_dir=dir_root):
-            excluded_files[lf.resolve()] = "excluded by lean-faith.toml paths.exclude"
-    expected = (
-        expected_lean_files
-        if expected_lean_files is not None
-        else [lf for lf in all_lean_files if not project_cfg.is_path_excluded(lf, base_dir=dir_root)]
-    )
-    coverage = inspect_batch_ir_coverage(expected, batch_ir)
-    global_index = build_target_index_from_probes(
-        dir_root,
-        coverage.valid_probes,
-        project=dir_root.name or "lean-faith",
-        excluded_files=excluded_files,
-        snapshot_fn=_file_snapshot_digest,
+    coverage, global_index = _directory_target_index(
+        dir_root, batch_ir, all_lean_files, project_cfg, expected_lean_files,
     )
     resolutions, matched_refs = resolve_targets([requested_name], global_index, request_id_prefix="req_decl_")
     res = resolutions[0]
@@ -1688,24 +1694,7 @@ def _resolve_directory_single_decl(
             f"{INCOMPLETE_BATCH_SCOPE}: cannot resolve declaration {requested_name!r} reliably because "
             f"{len(coverage.incomplete_files)} file(s) lack valid IR ({coverage.describe(dir_root)})"
         )
-        if res.status == TargetResolutionStatus.RESOLVED:
-            res = TargetResolution(
-                request_id=res.request_id,
-                requested_name=res.requested_name,
-                status=TargetResolutionStatus.ERROR,
-                matched_ids=[],
-                candidate_ids=list(res.matched_ids),
-                reason=inc_reason,
-            )
-        elif res.status == TargetResolutionStatus.MISSING:
-            res = TargetResolution(
-                request_id=res.request_id,
-                requested_name=res.requested_name,
-                status=TargetResolutionStatus.ERROR,
-                matched_ids=[],
-                candidate_ids=list(res.candidate_ids),
-                reason=inc_reason,
-            )
+        res = _incomplete_resolution(res, inc_reason)
         cand_refs = _collect_resolution_candidate_refs([res], [e.target for e in global_index.entries])
         reason = res.reason or inc_reason
         err_msg = f"Requested declaration {requested_name!r} ({res.status.value}): {reason}"
@@ -2647,14 +2636,16 @@ def _run_external_gates_v2(
                 f"[{chk.check_id}] external check {chk.status.value} ({chk.reason_code or 'error'}): {reason_txt}",
             )
 
+        if exec_res.tool == "comparator":
+            _attach_comparator_result(report, batch)
+            return
+
         pairs: list[tuple[str, Finding]] = []
         if not (exec_res.tool_missing or exec_res.timed_out or exec_res.run_error):
             if exec_res.tool == "axiom-audit" and exec_res.payload:
                 pairs = parse_axiom_audit_json(exec_res.payload)
             elif exec_res.tool == "safeverify" and exec_res.payload:
                 pairs = parse_safeverify_json(exec_res.payload)
-            elif exec_res.tool == "comparator" and exec_res.exit_code is not None:
-                pairs = parse_comparator_output(exec_res.payload or "", exec_res.stderr, exec_res.exit_code)
         for decl_name, finding in pairs:
             _ress, _matched = resolve_targets([decl_name], _ext_idx)
             _r0 = _ress[0]
@@ -2679,7 +2670,11 @@ def _run_external_gates_v2(
     if cfg.safeverify_spec is not None and target_path.is_file():
         gate_jobs.append(("chk_ext_safeverify", "external.safeverify", run_safeverify_gate_result(cfg.safeverify_spec, target_path, lake_root)))
     if cfg.comparator_config is not None:
-        gate_jobs.append(("chk_ext_comparator", "external.comparator", run_comparator_gate_result(cfg.comparator_config, lake_root, paranoid=cfg.comparator_paranoid)))
+        comparator = run_comparator_gate_result(
+            cfg.comparator_config, lake_root, paranoid=cfg.comparator_paranoid,
+            target_ids=scope_target_ids,
+        )
+        gate_jobs.append(("chk_ext_comparator", "external.comparator", comparator))
 
     for check_id, check_kind, exec_res in gate_jobs:
         scope = GateScope(
@@ -2689,7 +2684,7 @@ def _run_external_gates_v2(
             timed_out=exec_res.timed_out, run_error=exec_res.run_error,
             elapsed_ms=exec_res.elapsed_ms, stderr=exec_res.stderr,
         )
-        batch = parse_gate(exec_res.exit_code, exec_res.payload, scope)
+        batch = exec_res.batch or parse_gate(exec_res.exit_code, exec_res.payload, scope)
         _merge_v1_from_batch(exec_res, batch)
         batches.append(batch)
     return batches
@@ -2907,52 +2902,13 @@ def _preplan_files(
             )
             file_diff_defs_targets[resolved] = ft
 
-        active_count = 0
-        _diff_scope_decls = (
-            list(scope_decls)
-            if scope_decls is not None
-            else [d.declName for d in probe.declarations]
+        active = _active_declarations(
+            resolved, probe, cfg, scope_decls, base_decls, base_fps, head_ex_to_base,
         )
-        for decl in probe.declarations:
-            spec_text, _, _ = resolve_spec_with_blueprint(
-                decl=decl,
-                file_path=resolved,
-                explicit_spec_path=cfg.spec_path,
-                inline_spec_text=cfg.inline_spec,
-                scope_decls=_diff_scope_decls,
-            )
-            fp = compute_fingerprint(decl, spec_text=spec_text)
-            base_d = (base_decls.get(decl.declName) if base_decls else None) or head_ex_to_base.get(decl.declName)
-            trust_changed = (
-                base_d is not None and compute_trust_digest(decl) != compute_trust_digest(base_d)
-            )
-            exact_fp_unchanged = (
-                base_fps is not None and base_fps.get(decl.declName) == fp
-            )
-            shifted_ex_unchanged = False
-            if not exact_fp_unchanged and decl.declName in head_ex_to_base and base_d is not None:
-                base_spec_text, _ = resolve_spec(
-                    decl=base_d,
-                    file_path=resolved,
-                    explicit_spec_path=cfg.spec_path,
-                    inline_spec_text=cfg.inline_spec,
-                    scope_decls=[d.declName for d in base_decls.values()] if base_decls else _diff_scope_decls,
-                )
-                shifted_ex_unchanged = (
-                    _example_content_fingerprint(decl, spec_text=spec_text)
-                    == _example_content_fingerprint(base_d, spec_text=base_spec_text)
-                )
-            if (
-                (exact_fp_unchanged or shifted_ex_unchanged)
-                and not trust_changed
-                and not probe.kernelTCBypass
-                and not probe.metaExecBlocked
-            ):
-                continue
-            active_count += 1
+        for decl, _, _, _, fp in active:
             _reg_decl(resolved, decl.declName, decl.prettyType, fp)
 
-        if active_count == 0 and (probe.kernelTCBypass or probe.metaExecBlocked):
+        if not active and (probe.kernelTCBypass or probe.metaExecBlocked):
             _reg_decl(resolved, f"<file:{resolved.name}>", resolved.name, f"security-block:{resolved.name}")
 
     external_scope_ids: list[str] = [t.target_id for t in targets]
@@ -4285,6 +4241,70 @@ def _audit_joint_roots_v2(
         return build_contract_error_report(run_id=run_id, provenance=provenance, policy=effective_policy, error=exc)
 
 
+def _resolution_failure(
+    run_id: str, policy: Policy, report: AuditReport, provenance: Provenance,
+    resolutions: list[TargetResolution], candidates: list[TargetRef], diagnostics: list[Diagnostic],
+) -> tuple[AuditReportV2, AuditReport]:
+    """Keep candidate identities and diagnostics when a requested target cannot be audited."""
+    try:
+        facts = validate_and_freeze(
+            [], [], resolutions, run_id=run_id, provenance=provenance,
+            targets=candidates, results=[], errors=diagnostics,
+            excluded_constants=report.excluded_constants,
+            skipped_unchanged_decls=report.skipped_unchanged_decls,
+            external_gate_notes=report.external_gate_notes,
+        )
+        return decide_report(facts, policy), report
+    except ContractValidationError as exc:
+        return build_contract_error_report(run_id=run_id, provenance=provenance, policy=policy, error=exc), report
+
+
+def _finish_path_audit(
+    run_id: str, cfg: AuditConfig, project_cfg: ProjectConfig, effective_policy: Policy,
+    v1_report: AuditReport, base_root: Path, external_target_path: Path, *,
+    target_is_file: bool, raw_records: Sequence[RawDeclRecord], plan: ExecutionPlan,
+    resolutions: Sequence[TargetResolution], extra_diags: Sequence[Diagnostic],
+    empty_reason: EmptyReason | None,
+) -> tuple[AuditReportV2, AuditReport]:
+    """Apply file suppressions and derive a decision from a completed file or directory plan."""
+    sup_pairs = [(_safe_rel_path(r.file_path, base_root), r.file_sup) for r in raw_records]
+    merged_sups = _collect_suppressions(
+        project_cfg,
+        sup_pairs,
+        extra=effective_policy.suppressions,
+        targets=plan.targets,
+    )
+    if merged_sups != list(effective_policy.suppressions):
+        effective_policy = effective_policy.model_copy(update={"suppressions": merged_sups})
+
+    provenance = _build_provenance(cfg, lean_version=v1_report.lean_version, project_cfg=project_cfg)
+    try:
+        facts = _build_facts_from_raw_records(
+            run_id=run_id,
+            base_root=base_root,
+            cfg=cfg,
+            project_cfg=project_cfg,
+            raw_records=raw_records,
+            extra_results=v1_report.results,
+            errors=v1_report.errors,
+            extra_diagnostics=extra_diags,
+            resolutions=resolutions,
+            lean_version=v1_report.lean_version,
+            excluded_constants=v1_report.excluded_constants,
+            skipped_unchanged_decls=v1_report.skipped_unchanged_decls,
+            external_gate_notes=v1_report.external_gate_notes,
+            is_diff=False,
+            empty_reason=empty_reason,
+            target_is_file=target_is_file,
+            attach_external_report=v1_report,
+            external_target_path=external_target_path,
+            pre_plan=plan,
+        )
+        return decide_report(facts, effective_policy), v1_report
+    except ContractValidationError as exc:
+        return build_contract_error_report(run_id=run_id, provenance=provenance, policy=effective_policy, error=exc), v1_report
+
+
 def audit_v2_with_v1(
     request: AuditRequest,
     policy: Policy | None = None,
@@ -4538,39 +4558,13 @@ def audit_v2_with_v1(
                     resolutions, _cand_pool
                 )
                 _provenance_err = _build_provenance(cfg, lean_version=probe.leanVersion, project_cfg=project_cfg)
-                try:
-                    _err_facts = validate_and_freeze(
-                        [],
-                        [],
-                        resolutions,
-                        run_id=run_id,
-                        provenance=_provenance_err,
-                        targets=_cand_refs,
-                        results=[],
-                        errors=extra_diags,
-                        excluded_constants=v1_report.excluded_constants,
-                        skipped_unchanged_decls=v1_report.skipped_unchanged_decls,
-                        external_gate_notes=v1_report.external_gate_notes,
-                    )
-                    return decide_report(_err_facts, effective_policy), v1_report
-                except ContractValidationError as exc:
-                    return build_contract_error_report(run_id=run_id, provenance=_provenance_err, policy=effective_policy, error=exc), v1_report
+                return _resolution_failure(
+                    run_id, effective_policy, v1_report,
+                    _provenance_err, resolutions, _cand_refs, extra_diags,
+                )
 
-        has_ext_file = bool(
-            cfg.with_axiom_audit
-            or cfg.safeverify_spec is not None
-            or cfg.comparator_config is not None
-        )
-        single_plan = _preplan_files(
-            base_root=base_root,
-            cfg=cfg,
-            project_cfg=project_cfg,
-            file_entries=[(resolved, eff_probe)],
-            is_diff=False,
-            target_is_file=True,
-            include_external_gates=has_ext_file,
-            external_target_path=resolved,
-            scope_decls=[d.declName for d in probe.declarations],
+        single_plan = plan_extracted_file_v2(
+            resolved, eff_probe, cfg, project_cfg, scope_decls=[d.declName for d in probe.declarations],
         )
         raw_records: list[RawDeclRecord] = []
         if not decl_pre_errs:
@@ -4612,42 +4606,11 @@ def audit_v2_with_v1(
                 )
             )
 
-        sup_pairs = [(_safe_rel_path(r.file_path, base_root), r.file_sup) for r in raw_records]
-        merged_sups = _collect_suppressions(
-            project_cfg,
-            sup_pairs,
-            extra=effective_policy.suppressions,
-            targets=single_plan.targets,
+        return _finish_path_audit(
+            run_id, cfg, project_cfg, effective_policy, v1_report, base_root, resolved,
+            target_is_file=True, raw_records=raw_records, plan=single_plan,
+            resolutions=resolutions, extra_diags=extra_diags, empty_reason=empty_reason,
         )
-        if merged_sups != list(effective_policy.suppressions):
-            effective_policy = effective_policy.model_copy(update={"suppressions": merged_sups})
-
-        provenance = _build_provenance(cfg, lean_version=probe.leanVersion, project_cfg=project_cfg)
-        try:
-            facts = _build_facts_from_raw_records(
-                run_id=run_id,
-                base_root=base_root,
-                cfg=cfg,
-                project_cfg=project_cfg,
-                raw_records=raw_records,
-                extra_results=v1_report.results,
-                errors=v1_report.errors,
-                extra_diagnostics=extra_diags,
-                resolutions=resolutions,
-                lean_version=probe.leanVersion,
-                excluded_constants=v1_report.excluded_constants,
-                skipped_unchanged_decls=v1_report.skipped_unchanged_decls,
-                external_gate_notes=v1_report.external_gate_notes,
-                is_diff=False,
-                empty_reason=empty_reason,
-                target_is_file=True,
-                attach_external_report=v1_report,
-                external_target_path=resolved,
-                pre_plan=single_plan,
-            )
-            return decide_report(facts, effective_policy), v1_report
-        except ContractValidationError as exc:
-            return build_contract_error_report(run_id=run_id, provenance=provenance, policy=effective_policy, error=exc), v1_report
 
     # Directory mode
     dir_root = target_path.resolve()
@@ -4661,10 +4624,19 @@ def audit_v2_with_v1(
     v1_report = AuditReport(target=str(target_path))
     provenance = _build_provenance(cfg, project_cfg=project_cfg)
 
-    if not all_lean_files:
-        empty_reason = EmptyReason.ALLOWED_EMPTY if effective_policy.allow_empty else None
+    if not lean_files:
+        empty_reason = None
         extra_diags = []
-        if not effective_policy.allow_empty:
+        if all_lean_files:
+            msg = (
+                f"All {len(all_lean_files)} .lean file(s) under '{target_path}' were excluded by "
+                "lean-faith.toml paths.exclude."
+            )
+            v1_report.errors.append(msg)
+            extra_diags.append(Diagnostic(code="all_files_excluded", message=msg, impact=DiagnosticImpact.FATAL))
+        elif effective_policy.allow_empty:
+            empty_reason = EmptyReason.ALLOWED_EMPTY
+        else:
             msg = f"No .lean files found under '{target_path}' (pass --allow-empty to permit empty directories)."
             v1_report.errors.append(msg)
             extra_diags.append(Diagnostic(code="empty_directory", message=msg, impact=DiagnosticImpact.FATAL))
@@ -4677,26 +4649,6 @@ def audit_v2_with_v1(
                 raw_records=[],
                 extra_diagnostics=extra_diags,
                 empty_reason=empty_reason,
-                target_is_file=False,
-            )
-            return decide_report(facts, effective_policy), v1_report
-        except ContractValidationError as exc:
-            return build_contract_error_report(run_id=run_id, provenance=provenance, policy=effective_policy, error=exc), v1_report
-
-    if not lean_files:
-        msg = (
-            f"All {len(all_lean_files)} .lean file(s) under '{target_path}' were excluded by "
-            "lean-faith.toml paths.exclude."
-        )
-        v1_report.errors.append(msg)
-        try:
-            facts = _build_facts_from_raw_records(
-                run_id=run_id,
-                base_root=dir_root,
-                cfg=cfg,
-                project_cfg=project_cfg,
-                raw_records=[],
-                extra_diagnostics=[Diagnostic(code="all_files_excluded", message=msg, impact=DiagnosticImpact.FATAL)],
                 target_is_file=False,
             )
             return decide_report(facts, effective_policy), v1_report
@@ -4769,40 +4721,20 @@ def audit_v2_with_v1(
             _cand_refs = _collect_resolution_candidate_refs(
                 joint_res.resolutions, [e.target for e in _g_idx.entries]
             )
-            try:
-                facts = validate_and_freeze(
-                    [],
-                    [],
-                    list(joint_res.resolutions),
-                    run_id=run_id,
-                    provenance=provenance,
-                    targets=_cand_refs,
-                    results=[],
-                    errors=_jr_diags,
-                    excluded_constants=v1_report.excluded_constants,
-                    skipped_unchanged_decls=v1_report.skipped_unchanged_decls,
-                    external_gate_notes=v1_report.external_gate_notes,
-                )
-                return decide_report(facts, effective_policy), v1_report
-            except ContractValidationError as exc:
-                return build_contract_error_report(run_id=run_id, provenance=provenance, policy=effective_policy, error=exc), v1_report
+            return _resolution_failure(
+                run_id, effective_policy, v1_report,
+                provenance, list(joint_res.resolutions), _cand_refs, _jr_diags,
+            )
         root_file = joint_res.resolved_file_path
         root_probe = next((p for fp, p in batch_ir.items() if p is not None and fp.resolve() == root_file), None)
         if root_probe is None:
             _miss_msg = f"{INCOMPLETE_BATCH_SCOPE}: batch IR extraction returned no result for {root_file}"
             v1_report.errors.append(_miss_msg)
             _miss_diags = [Diagnostic(code=INCOMPLETE_BATCH_SCOPE, message=_miss_msg, impact=DiagnosticImpact.FATAL)]
-            try:
-                facts = validate_and_freeze(
-                    [], [], list(joint_res.resolutions), run_id=run_id, provenance=provenance,
-                    targets=list(joint_res.candidate_targets), results=[], errors=_miss_diags,
-                    excluded_constants=v1_report.excluded_constants,
-                    skipped_unchanged_decls=v1_report.skipped_unchanged_decls,
-                    external_gate_notes=v1_report.external_gate_notes,
-                )
-                return decide_report(facts, effective_policy), v1_report
-            except ContractValidationError as exc:
-                return build_contract_error_report(run_id=run_id, provenance=provenance, policy=effective_policy, error=exc), v1_report
+            return _resolution_failure(
+                run_id, effective_policy, v1_report,
+                provenance, list(joint_res.resolutions), list(joint_res.candidate_targets), _miss_diags,
+            )
         jr_collector: list[JointRootRawRecord] = []
         results, errors = _audit_joint_roots(
             root_file,
@@ -4877,17 +4809,10 @@ def audit_v2_with_v1(
                 )
             ]
             _prov_err = _build_provenance(cfg, lean_version=v1_report.lean_version, project_cfg=project_cfg)
-            try:
-                _err_facts = validate_and_freeze(
-                    [], [], dir_resolutions, run_id=run_id, provenance=_prov_err,
-                    targets=_cand_refs, results=[], errors=_err_diags,
-                    excluded_constants=v1_report.excluded_constants,
-                    skipped_unchanged_decls=v1_report.skipped_unchanged_decls,
-                    external_gate_notes=v1_report.external_gate_notes,
-                )
-                return decide_report(_err_facts, effective_policy), v1_report
-            except ContractValidationError as exc:
-                return build_contract_error_report(run_id=run_id, provenance=_prov_err, policy=effective_policy, error=exc), v1_report
+            return _resolution_failure(
+                run_id, effective_policy, v1_report,
+                _prov_err, dir_resolutions, _cand_refs, _err_diags,
+            )
         eff_lean_files = matched_files
         eff_batch_ir = filtered_probes
         v1_report.excluded_constants.clear()
@@ -4966,42 +4891,11 @@ def audit_v2_with_v1(
                 )
             )
 
-    sup_pairs = [(_safe_rel_path(r.file_path, dir_root), r.file_sup) for r in dir_raw_records]
-    merged_sups = _collect_suppressions(
-        project_cfg,
-        sup_pairs,
-        extra=effective_policy.suppressions,
-        targets=dir_plan.targets,
+    return _finish_path_audit(
+        run_id, cfg, project_cfg, effective_policy, v1_report, dir_root, dir_root,
+        target_is_file=False, raw_records=dir_raw_records, plan=dir_plan,
+        resolutions=dir_resolutions, extra_diags=extra_diags, empty_reason=empty_reason,
     )
-    if merged_sups != list(effective_policy.suppressions):
-        effective_policy = effective_policy.model_copy(update={"suppressions": merged_sups})
-
-    provenance = _build_provenance(cfg, lean_version=v1_report.lean_version, project_cfg=project_cfg)
-    try:
-        facts = _build_facts_from_raw_records(
-            run_id=run_id,
-            base_root=dir_root,
-            cfg=cfg,
-            project_cfg=project_cfg,
-            raw_records=dir_raw_records,
-            extra_results=v1_report.results,
-            errors=v1_report.errors,
-            extra_diagnostics=extra_diags,
-            resolutions=dir_resolutions,
-            lean_version=v1_report.lean_version,
-            excluded_constants=v1_report.excluded_constants,
-            skipped_unchanged_decls=v1_report.skipped_unchanged_decls,
-            external_gate_notes=v1_report.external_gate_notes,
-            is_diff=False,
-            empty_reason=empty_reason,
-            target_is_file=False,
-            attach_external_report=v1_report,
-            external_target_path=dir_root,
-            pre_plan=dir_plan,
-        )
-        return decide_report(facts, effective_policy), v1_report
-    except ContractValidationError as exc:
-        return build_contract_error_report(run_id=run_id, provenance=provenance, policy=effective_policy, error=exc), v1_report
 
 
 def plan_extracted_file_v2(

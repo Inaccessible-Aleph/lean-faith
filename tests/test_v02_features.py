@@ -136,6 +136,7 @@ issue: #[0] = #[1] does not hold
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not available")
+@pytest.mark.slow
 def test_multi_decl_batched_probes_and_inline_ignore(tmp_path: Path) -> None:
     lean_file = tmp_path / "Multi.lean"
     lean_file.write_text(
@@ -174,6 +175,7 @@ theorem clean_case (a b : Nat) (ha : a > 0) (hb : b > 0) : a + b > 1 := by
     shutil.which("lean") is None or shutil.which("git") is None,
     reason="Lean 4 or git not available",
 )
+@pytest.mark.slow
 def test_declaration_level_git_diff_skips_proof_only_edits(tmp_path: Path) -> None:
     def _git(*args: str) -> None:
         subprocess.run(["git", *args], cwd=str(tmp_path), check=True, capture_output=True)

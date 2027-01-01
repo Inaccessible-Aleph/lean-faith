@@ -721,6 +721,7 @@ def test_paired_bootstrap_raises_on_invalid_params() -> None:
 
 
 @pytest.mark.skipif(shutil.which("lean") is None, reason="Lean 4 not installed")
+@pytest.mark.slow
 def test_replay_26_seed_cases_and_expected_rules(tmp_path: Path) -> None:
     """Replay all 26 offline seed cases in static and kernel modes and verify expected_rules & D3 comparison."""
     seed_dir = Path(__file__).resolve().parent.parent / "benchmarks" / "seed_cases"
@@ -775,6 +776,7 @@ def test_replay_26_seed_cases_and_expected_rules(tmp_path: Path) -> None:
     assert comp.common_scored_comparison["deltas"]["accuracy"] > 0
 
 
+@pytest.mark.slow
 def test_cli_all_three_datasets_single_all_prepare_only_and_redaction(tmp_path: Path) -> None:
     """Verify real CLI wiring for seed, mixed, and leanreviewbench (single, all, prepare-only, digest_only)."""
     runner = CliRunner()
@@ -1007,6 +1009,7 @@ def test_cli_all_three_datasets_single_all_prepare_only_and_redaction(tmp_path: 
     assert sa_data["comparisons"]["static_vs_kernel"]["common_scored_comparison"]["n_common_scored"] == 26
 
 
+@pytest.mark.slow
 def test_frozen_manifest_tamper_cases_rejected(tmp_path: Path) -> None:
     """Acceptance-fix #2: all 7 single-field manifest/checkpoint tampers block main_table."""
     from copy import deepcopy
@@ -1185,6 +1188,7 @@ def test_compare_canonical_runs_rejects_tampered_manifest_and_identity() -> None
     assert any("expected_rules_mismatch" in x and "gold_error_category_mismatch" in x for x in bad_pair.incomparable_reasons)
 
 
+@pytest.mark.slow
 def test_cli_all_without_out_or_manifest_emits_paired_comparison(tmp_path: Path) -> None:
     """Acceptance-fix #3: --ablation all --no-llm prints paired comparison even without --out or --manifest-dir."""
     from lean_faith.ir import (
@@ -1511,6 +1515,7 @@ def test_cross_review_comparator_eligibility_and_exact_ratio_deltas() -> None:
     assert f1_rev.common_scored_comparison["deltas"]["f1"] == -0.3333
 
 
+@pytest.mark.slow
 def test_cli_digest_only_clean_run_vs_real_error_redaction(tmp_path: Path) -> None:
     """Cross-review #4: integer state_counts.error does not trigger redacted_fields=['error']; real errors still do."""
     from lean_faith.ir import AuditReport, DeclAuditResult, DynamicProbeSummary, LLMVerdict

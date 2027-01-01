@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import csv
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ from typer.testing import CliRunner
 
 from lean_faith import __version__
 from lean_faith.bench_checkpoint import CanonicalBenchRun
-from lean_faith.bench_manifest import resolve_bench_modes
+from lean_faith.bench_manifest import compute_cases_digest, resolve_bench_modes
 from lean_faith.bench_metrics import (
     _validate_and_join_canonical_run,
     compare_canonical_runs,
@@ -29,6 +30,27 @@ from lean_faith.cli import _resolve_seed_cases_dir, app
 ROOT = Path(__file__).resolve().parent.parent
 ROUND1_CSLIB_ENV = "LEAN_FAITH_CSLIB_ROUND1_JSON"
 ROUND1_CSLIB_SHA256 = "41cec1f811e963219b9dc5048ed86c7b9cfb765778f279faa4fec2eb15d348ab"
+
+
+def test_published_mathlib_controls_keep_all_frozen_pairs() -> None:
+    data = ROOT / "docs/benchmarks/v1.2.0/mathlib-45"
+    manifest = json.loads((data / "manifest.json").read_bytes())
+    summary = json.loads((data / "summary.json").read_bytes())
+    cases = [json.loads(row) for row in (data / "cases.jsonl").read_bytes().splitlines()]
+    with (data / "ledger.csv").open(encoding="utf-8") as stream:
+        ledger = list(csv.DictReader(stream))
+    assert compute_cases_digest(cases) == manifest["cases_digest"] == summary["cases_digest"]
+    assert len(ledger) == len(cases) == len({row["pair_key"] for row in ledger}) == 45
+    for row, case in zip(ledger, cases, strict=True):
+        assert row["path"] == case["case_id"] and row["pair_key"] == case["pair_key"]
+        assert case["input_verified"] and case["reusable"]
+        assert "sha256:" + row["source_sha256"] == case["execution_files"][0]["sha256"]
+    for mode in ("static", "kernel"):
+        assert all(re.fullmatch(r"[a-f0-9]{64}", row[mode + "_sha256"]) for row in ledger)
+        counts = summary["arms"][mode]
+        assert sum(counts.values()) == 45
+        assert all(sum(row[mode] == state for row in ledger) == n for state, n in counts.items())
+    assert sum(r["kernel"] == r["static"] == "scored" for r in ledger) == summary["shared"] == 44
 
 
 def _extract_release_block(begin_marker: str, end_marker: str) -> str:
